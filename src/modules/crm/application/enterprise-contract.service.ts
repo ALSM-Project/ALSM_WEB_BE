@@ -377,10 +377,13 @@ export class EnterpriseContractService {
     if (directOrgId) return directOrgId;
     if (!user?.userId || !this.connection?.db) return '';
 
+    const usersCol = this.usersCol;
+    if (!usersCol || typeof usersCol.findOne !== 'function') return '';
+
     const query = Types.ObjectId.isValid(user.userId)
       ? { _id: new Types.ObjectId(user.userId) }
       : { _id: user.userId as any };
-    const userDoc = await this.usersCol.findOne(query, { projection: { organizationId: 1 } });
+    const userDoc = await usersCol.findOne(query, { projection: { organizationId: 1 } });
     return (userDoc?.organizationId || '').toString().trim();
   }
 
@@ -436,6 +439,11 @@ export class EnterpriseContractService {
   ): Promise<boolean> {
     if (!user) return false;
     if (this.isInternalProviderActor(user)) return true;
+    const userObjIdStr = user.userId ? user.userId.toString() : '';
+    const docCreatedByUserId = (doc?.createdByUserId || '').toString();
+    if (userObjIdStr && docCreatedByUserId === userObjIdStr) {
+      return true;
+    }
     return this.hasCustomerContractOwnership(doc, user, invoice);
   }
 
