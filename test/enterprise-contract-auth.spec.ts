@@ -1,0 +1,376 @@
+import { ForbiddenException, INestApplication, UnauthorizedException } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const request = require('supertest');
+import { Types } from 'mongoose';
+import { EnterpriseContractController } from '../src/modules/crm/presentation/enterprise-contract.controller';
+import { EnterpriseContractService } from '../src/modules/crm/application/enterprise-contract.service';
+import { EnterpriseContractPdfService } from '../src/modules/crm/application/enterprise-contract-pdf.service';
+import { JwtAuthGuard } from '../src/shared/security/jwt-auth.guard';
+
+describe('EnterpriseContractController & Service Authorization Regression', () => {
+  describe('HTTP Guard & Authenticated Actor Propagation', () => {
+    let app: INestApplication;
+    const mockContractService = {
+      getContractInvoice: jest.fn(),
+      signContract: jest.fn(),
+    };
+    const mockPdfService = {};
+
+    beforeAll(async () => {
+      const moduleRef = await Test.createTestingModule({
+        controllers: [EnterpriseContractController],
+        providers: [
+          { provide: EnterpriseContractService, useValue: mockContractService },
+          { provide: EnterpriseContractPdfService, useValue: mockPdfService },
+        ],
+      })
+        .overrideGuard(JwtAuthGuard)
+        .useValue({
+          canActivate: (context: any) => {
+            const req = context.switchToHttp().getRequest();
+            const authHeader = req.headers.authorization;
+            if (!authHeader || !authHeader.startsWith('Bearer ')) {
+              throw new UnauthorizedException('Access token is required');
+            }
+            req.user = {
+              userId: '507f1f77bcf86cd799439011',
+              email: 'owner@enterprise.com',
+              isPlatformAdmin: false,
+              roles: ['CUSTOMER'],
+            };
+            return true;
+          },
+        })
+        .compile();
+
+      app = moduleRef.createNestApplication();
+      await app.init();
+    });
+
+    afterAll(async () => {
+      await app.close();
+    });
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    it('rejects unauthenticated GET :id/invoice, POST :id/customer-sign, and POST :id/sign with 401', async () => {
+      const contractId = new Types.ObjectId().toHexString();
+
+      await request(app.getHttpServer())
+        .get(`/enterprise-contracts/${contractId}/invoice`)
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post(`/enterprise-contracts/${contractId}/customer-sign`)
+        .send({ signerName: 'Hacker' })
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post(`/enterprise-contracts/${contractId}/sign`)
+        .send({
+          signerRole: 'ALSM_PROVIDER',
+          signerName: 'Hacker',
+          signerTitle: 'CEO',
+          signerEmail: 'hacker@evil.com',
+        })
+        .expect(401);
+
+      expect(mockContractService.getContractInvoice).not.toHaveBeenCalled();
+      expect(mockContractService.signContract).not.toHaveBeenCalled();
+    });
+
+    it('forwards authenticated user context to getContractInvoice and signContract', async () => {
+      const contractId = new Types.ObjectId().toHexString();
+      mockContractService.getContractInvoice.mockResolvedValueOnce({ invoice: { invoiceNumber: 'INV-1' } });
+      mockContractService.signContract.mockResolvedValueOnce({ id: contractId, status: 'SIGNED' });
+
+      await request(app.getHttpServer())
+        .get(`/enterprise-contracts/${contractId}/invoice`)
+        .set('Authorization', 'Bearer valid-token')
+        .expect(200);
+
+      expect(mockContractService.getContractInvoice).toHaveBeenCalledWith(contractId, {
+        userId: '507f1f77bcf86cd799439011',
+        email: 'owner@enterprise.com',
+        isPlatformAdmin: false,
+        roles: ['CUSTOMER'],
+      });
+
+      await request(app.getHttpServer())
+        .post(`/enterprise-contracts/${contractId}/customer-sign`)
+        .set('Authorization', 'Bearer valid-token')
+        .send({ signerName: 'Nguyen Van A', signerTitle: 'Director' })
+        .expect(201);
+
+      expect(mockContractService.signContract).toHaveBeenCalledWith(
+        contractId,
+        expect.objectContaining({
+          signerRole: 'CUSTOMER',
+          signerName: 'Nguyen Van A',
+          signerEmail: 'owner@enterprise.com',
+        }),
+        expect.any(String),
+        {
+          userId: '507f1f77bcf86cd799439011',
+          email: 'owner@enterprise.com',
+          isPlatformAdmin: false,
+          roles: ['CUSTOMER'],
+        },
+      );
+
+      await request(app.getHttpServer())
+        .post(`/enterprise-contracts/${contractId}/sign`)
+        .set('Authorization', 'Bearer valid-token')
+        .send({
+          signerRole: 'CUSTOMER',
+          signerName: 'Nguyen Van A',
+          signerTitle: 'Director',
+          signerEmail: 'owner@enterprise.com',
+        })
+        .expect(201);
+
+      expect(mockContractService.signContract).toHaveBeenLastCalledWith(
+        contractId,
+        expect.objectContaining({ signerRole: 'CUSTOMER' }),
+        expect.any(String),
+        {
+          userId: '507f1f77bcf86cd799439011',
+          email: 'owner@enterprise.com',
+          isPlatformAdmin: false,
+          roles: ['CUSTOMER'],
+        },
+      );
+    });
+  });
+
+  describe('EnterpriseContractService Ownership & Role Enforcement', () => {
+    const ownerUserId = new Types.ObjectId().toHexString();
+    const otherUserId = new Types.ObjectId().toHexString();
+    const orgAId = new Types.ObjectId().toHexString();
+    const orgBId = new Types.ObjectId().toHexString();
+    const contractId = new Types.ObjectId();
+
+    const makeValidContract = () => ({
+      _id: contractId,
+      contractNumber: 'ALSM-CTR-2026-001',
+      customerUserId: ownerUserId,
+      organizationId: orgAId,
+      totalValue: 110000000,
+      serviceMode: 'SELF_SERVICE',
+      effectiveDate: '2026-11-01',
+      endDate: '2027-10-31',
+      scope: { screensQuota: 100, programsQuota: 50, storageGb: 20 },
+      commercialTerms: { subtotal: 100000000, vatRate: 10, vatAmount: 10000000, totalValue: 110000000 },
+      customer: {
+        companyName: 'CONG TY CO PHAN CONG NGHE ABC',
+        taxId: '0102182292',
+        businessAddress: '123 Le Loi, Quan 1, TP. Ho Chi Minh',
+        representativeName: 'Nguyen Van A',
+        representativeTitle: 'Tong Giam Doc',
+        contactEmail: 'owner@abc.com.vn',
+        contactPhone: '+84 28 3822 8888',
+      },
+      signingProcess: {
+        customerSigningStatus: 'PENDING',
+        providerSigningStatus: 'PENDING',
+      },
+      auditTrail: [],
+    });
+
+    let contractsCol: any;
+    let invoicesCol: any;
+    let usersCol: any;
+    let profilesCol: any;
+    let service: EnterpriseContractService;
+
+    beforeEach(() => {
+      contractsCol = {
+        findOne: jest.fn(),
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+      };
+      invoicesCol = {
+        findOne: jest.fn(),
+        insertOne: jest.fn().mockResolvedValue({ insertedId: new Types.ObjectId() }),
+      };
+      usersCol = {
+        findOne: jest.fn().mockResolvedValue(null),
+      };
+      profilesCol = {
+        findOne: jest.fn().mockResolvedValue({ signatoryConfig: { autoCounterSignEnabled: false } }),
+      };
+
+      const mockConnection = {
+        db: {
+          collection: jest.fn((name: string) => {
+            if (name === 'contracts') return contractsCol;
+            if (name === 'invoices') return invoicesCol;
+            if (name === 'users') return usersCol;
+            if (name === 'provider_company_profiles') return profilesCol;
+            return { findOne: jest.fn().mockResolvedValue(null), updateOne: jest.fn(), insertOne: jest.fn() };
+          }),
+        },
+      };
+
+      service = new EnterpriseContractService(mockConnection as never);
+    });
+
+    it('denies signContract without authenticated actor', async () => {
+      await expect(
+        service.signContract(contractId.toHexString(), {
+          signerRole: 'CUSTOMER',
+          signerName: 'Anonymous',
+          signerTitle: 'CEO',
+          signerEmail: 'anon@evil.com',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('denies cross-customer signing on another customer contract', async () => {
+      contractsCol.findOne.mockResolvedValueOnce(makeValidContract());
+      usersCol.findOne.mockResolvedValueOnce({ organizationId: orgBId });
+
+      await expect(
+        service.signContract(
+          contractId.toHexString(),
+          {
+            signerRole: 'CUSTOMER',
+            signerName: 'Attacker',
+            signerTitle: 'Director',
+            signerEmail: 'attacker@other.com',
+          },
+          '10.0.0.1',
+          { userId: otherUserId, email: 'attacker@other.com', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('denies customer from signing with signerRole ALSM_PROVIDER even on their own contract', async () => {
+      contractsCol.findOne.mockResolvedValueOnce(makeValidContract());
+
+      await expect(
+        service.signContract(
+          contractId.toHexString(),
+          {
+            signerRole: 'ALSM_PROVIDER',
+            signerName: 'Owner Forging ALSM',
+            signerTitle: 'CEO',
+            signerEmail: 'owner@abc.com.vn',
+          },
+          '10.0.0.1',
+          { userId: ownerUserId, email: 'owner@abc.com.vn', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('allows contract owner to sign as CUSTOMER and records Backend-verified actor identity', async () => {
+      const contract = makeValidContract();
+      contractsCol.findOne.mockResolvedValue(contract);
+      jest.spyOn(service, 'getContractDetail').mockResolvedValueOnce({ id: contractId.toHexString() } as any);
+
+      await service.signContract(
+        contractId.toHexString(),
+        {
+          signerRole: 'CUSTOMER',
+          signerName: 'Nguyen Van A',
+          signerTitle: 'Tong Giam Doc',
+          signerEmail: 'owner@abc.com.vn',
+        },
+        '203.0.113.10',
+        { userId: ownerUserId, email: 'owner@abc.com.vn', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+      );
+
+      expect(contractsCol.updateOne).toHaveBeenCalledTimes(1);
+      const updatePayload = contractsCol.updateOne.mock.calls[0][1];
+      expect(updatePayload.$set.signingProcess.customerSigner).toEqual(
+        expect.objectContaining({
+          authenticatedUserId: ownerUserId,
+          authenticatedEmail: 'owner@abc.com.vn',
+          ipAddress: '203.0.113.10',
+        }),
+      );
+      expect(updatePayload.$push.auditTrail).toEqual(
+        expect.objectContaining({
+          action: 'CONTRACT_SIGNED_CUSTOMER',
+          actorUserId: ownerUserId,
+          actorEmail: 'owner@abc.com.vn',
+        }),
+      );
+    });
+
+    it('allows internal staff/admin to sign as ALSM_PROVIDER', async () => {
+      const contract = makeValidContract();
+      contractsCol.findOne.mockResolvedValue(contract);
+      jest.spyOn(service, 'getContractDetail').mockResolvedValueOnce({ id: contractId.toHexString() } as any);
+
+      await service.signContract(
+        contractId.toHexString(),
+        {
+          signerRole: 'ALSM_PROVIDER',
+          signerName: 'ALSM Director',
+          signerTitle: 'General Director',
+          signerEmail: 'director@alsm.io',
+        },
+        '10.10.10.2',
+        { userId: 'staff-1', email: 'director@alsm.io', isPlatformAdmin: false, roles: ['INTERNAL_SALES'] },
+      );
+
+      expect(contractsCol.updateOne).toHaveBeenCalledTimes(1);
+      const updatePayload = contractsCol.updateOne.mock.calls[0][1];
+      expect(updatePayload.$set.signingProcess.providerSigningStatus).toBe('SIGNED');
+      expect(updatePayload.$set.signingProcess.alsmSigner).toEqual(
+        expect.objectContaining({
+          authenticatedUserId: 'staff-1',
+          authenticatedEmail: 'director@alsm.io',
+        }),
+      );
+    });
+
+    it('denies cross-customer getContractInvoice and allows owner & platform admin', async () => {
+      const contract = makeValidContract();
+      const invoice = {
+        _id: new Types.ObjectId(),
+        invoiceNumber: 'INV-2026-001',
+        contractId: contractId.toHexString(),
+        contractNumber: contract.contractNumber,
+        amountVnd: 110000000,
+        status: 'ISSUED',
+      };
+      contractsCol.findOne.mockResolvedValue(contract);
+      invoicesCol.findOne.mockResolvedValue(invoice);
+      usersCol.findOne.mockResolvedValue({ organizationId: orgBId });
+
+      await expect(
+        service.getContractInvoice(contractId.toHexString(), {
+          userId: otherUserId,
+          email: 'attacker@other.com',
+          isPlatformAdmin: false,
+          roles: ['CUSTOMER'],
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      const ownerRes = await service.getContractInvoice(contractId.toHexString(), {
+        userId: ownerUserId,
+        email: 'owner@abc.com.vn',
+        isPlatformAdmin: false,
+        roles: ['CUSTOMER'],
+      });
+      expect(ownerRes.invoiceNumber).toBe('INV-2026-001');
+
+      const adminRes = await service.getContractInvoice(contractId.toHexString(), {
+        userId: 'admin-1',
+        email: 'admin@alsm.io',
+        isPlatformAdmin: true,
+        roles: ['PLATFORM_ADMIN'],
+      });
+      expect(adminRes.invoiceNumber).toBe('INV-2026-001');
+    });
+  });
+});

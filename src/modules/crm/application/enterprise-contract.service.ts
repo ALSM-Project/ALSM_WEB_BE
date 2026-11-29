@@ -348,12 +348,103 @@ export class EnterpriseContractService {
     };
   }
 
+  private isInternalProviderActor(user?: {
+    userId?: string;
+    email?: string;
+    isPlatformAdmin?: boolean;
+    roles?: string[];
+  }): boolean {
+    if (!user) return false;
+    if (user.isPlatformAdmin) return true;
+    const staffRoles = new Set([
+      'ADMIN',
+      'PLATFORM_ADMIN',
+      'SUPER_ADMIN',
+      'STAFF',
+      'INTERNAL_SALES',
+      'SALES',
+      'CONTRACT_MANAGER',
+      'LEGAL_REVIEWER',
+    ]);
+    return (user.roles || []).some((r) => staffRoles.has(String(r).toUpperCase().trim()));
+  }
+
+  private async resolveUserOrganizationId(user?: {
+    userId?: string;
+    organizationId?: string;
+  }): Promise<string> {
+    const directOrgId = (user?.organizationId || '').toString().trim();
+    if (directOrgId) return directOrgId;
+    if (!user?.userId || !this.connection?.db) return '';
+
+    const query = Types.ObjectId.isValid(user.userId)
+      ? { _id: new Types.ObjectId(user.userId) }
+      : { _id: user.userId as any };
+    const userDoc = await this.usersCol.findOne(query, { projection: { organizationId: 1 } });
+    return (userDoc?.organizationId || '').toString().trim();
+  }
+
+  private async hasCustomerContractOwnership(
+    doc: any,
+    user?: { userId?: string; email?: string; organizationId?: string },
+    invoice?: any,
+  ): Promise<boolean> {
+    if (!user || (!user.userId && !user.email)) return false;
+
+    const emailLower = (user.email || '').toLowerCase().trim();
+    const userObjIdStr = user.userId ? user.userId.toString() : '';
+    const docCustomerEmail = (doc?.customer?.contactEmail || '').toLowerCase().trim();
+    const docSignerEmail = (doc?.signingProcess?.customerSigner?.email || '').toLowerCase().trim();
+    const invoiceCustomerEmail = (invoice?.customerEmail || '').toLowerCase().trim();
+    const docCustomerUserId = (doc?.customerUserId || '').toString();
+    const docCreatedByUserId = (doc?.createdByUserId || '').toString();
+    const invoiceCustomerUserId = (invoice?.customerUserId || '').toString();
+
+    if (
+      emailLower &&
+      (docCustomerEmail === emailLower ||
+        docSignerEmail === emailLower ||
+        invoiceCustomerEmail === emailLower)
+    ) {
+      return true;
+    }
+
+    if (
+      userObjIdStr &&
+      (docCustomerUserId === userObjIdStr ||
+        invoiceCustomerUserId === userObjIdStr ||
+        (!docCustomerUserId && docCreatedByUserId === userObjIdStr))
+    ) {
+      return true;
+    }
+
+    const docOrgId = (doc?.organizationId || invoice?.organizationId || '').toString().trim();
+    if (docOrgId) {
+      const userOrgId = await this.resolveUserOrganizationId(user);
+      if (userOrgId && userOrgId === docOrgId) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async hasContractAccess(
+    doc: any,
+    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+    invoice?: any,
+  ): Promise<boolean> {
+    if (!user) return false;
+    if (this.isInternalProviderActor(user)) return true;
+    return this.hasCustomerContractOwnership(doc, user, invoice);
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
   // 3. GET CONTRACT DETAIL (14 SECTIONS)
   // ─────────────────────────────────────────────────────────────────────────────
   async getContractDetail(
     contractIdOrNumber: string,
-    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean },
+    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
   ) {
     const query: any = {};
     if (Types.ObjectId.isValid(contractIdOrNumber)) {
@@ -368,25 +459,8 @@ export class EnterpriseContractService {
     }
 
     // Access control check for non-platform admin
-    if (user && !user.isPlatformAdmin) {
-      const emailLower = (user.email || '').toLowerCase().trim();
-      const userObjIdStr = user.userId ? user.userId.toString() : '';
-      const docCustomerEmail = (doc.customer?.contactEmail || '').toLowerCase().trim();
-      const docSignerEmail = (doc.signingProcess?.customerSigner?.email || '').toLowerCase().trim();
-      const docCustomerUserId = (doc.customerUserId || '').toString();
-      const docCreatedByUserId = (doc.createdByUserId || '').toString();
-
-      const docOrgId = (doc.organizationId || '').toString();
-      const userOrgId = ((user as any).organizationId || '').toString();
-
-      const hasAccess =
-        (emailLower && (docCustomerEmail === emailLower || docSignerEmail === emailLower)) ||
-        (userObjIdStr && (docCustomerUserId === userObjIdStr || docCreatedByUserId === userObjIdStr)) ||
-        (userOrgId && docOrgId && userOrgId === docOrgId);
-
-      if (!hasAccess) {
-        throw new ForbiddenException('Bạn không có quyền truy cập thông tin hợp đồng này.');
-      }
+    if (user && !(await this.hasContractAccess(doc, user))) {
+      throw new ForbiddenException('Bạn không có quyền truy cập thông tin hợp đồng này.');
     }
 
     let invoice = await this.invoicesCol.findOne({
@@ -1023,13 +1097,37 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 10. ELECTRONIC SIGNING (STEP 9)
   // ─────────────────────────────────────────────────────────────────────────────
-  async signContract(contractId: string, dto: SignContractDto, ipAddress: string = '127.0.0.1') {
+  async signContract(
+    contractId: string,
+    dto: SignContractDto,
+    ipAddress: string = '127.0.0.1',
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+  ) {
+    if (!actor || (!actor.userId && !actor.email)) {
+      throw new ForbiddenException('Yêu cầu xác thực danh tính người ký hợp đồng.');
+    }
+
+    if (!Types.ObjectId.isValid(contractId)) {
+      throw new NotFoundException('Contract not found.');
+    }
+
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
     if (!contract) throw new NotFoundException('Contract not found.');
 
     const isAlsm = dto.signerRole === 'ALSM_PROVIDER';
+
+    if (isAlsm) {
+      if (!this.isInternalProviderActor(actor)) {
+        throw new ForbiddenException('Bạn không có quyền ký hợp đồng với vai trò đại diện ALSM.');
+      }
+    } else {
+      const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
+      if (!ownsContract) {
+        throw new ForbiddenException('Bạn không có quyền ký hợp đồng này.');
+      }
+    }
 
     // Synchronize latest authorized signatory credentials before validation
     if (!isAlsm && dto.signerName) {
@@ -1067,7 +1165,9 @@ export class EnterpriseContractService {
     const signerRecord: any = {
       name: dto.signerName,
       title: dto.signerTitle,
-      email: dto.signerEmail,
+      email: dto.signerEmail || actor.email,
+      authenticatedUserId: actor.userId || null,
+      authenticatedEmail: actor.email || null,
       signedAt: now.toISOString(),
       signatureHash,
       ipAddress,
@@ -1136,7 +1236,8 @@ export class EnterpriseContractService {
     const auditEntry = {
       id: randomUUID(),
       action: `CONTRACT_SIGNED_${dto.signerRole}`,
-      actorUserId: signerRecord.email,
+      actorUserId: actor.userId || actor.email || signerRecord.email,
+      actorEmail: actor.email || signerRecord.email,
       actorName: signerRecord.name,
       timestamp: now.toISOString(),
       details: `Digitally signed by ${signerRecord.name} (${signerRecord.title}). Signature Hash: ${signatureHash.slice(0, 16)}... Certificate: ${signerRecord.certificateReference}`,
@@ -1783,7 +1884,10 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 12. GET CONTRACT INVOICE & PAYMENT DETAILS (VIETQR)
   // ─────────────────────────────────────────────────────────────────────────────
-  async getContractInvoice(contractIdOrNumber: string) {
+  async getContractInvoice(
+    contractIdOrNumber: string,
+    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+  ) {
     let contract: any = null;
     let invoice: any = null;
 
@@ -1823,6 +1927,10 @@ export class EnterpriseContractService {
 
     if (!contract && !invoice) {
       throw new NotFoundException('Hợp đồng hoặc hóa đơn không tồn tại.');
+    }
+
+    if (!(await this.hasContractAccess(contract, user, invoice))) {
+      throw new ForbiddenException('Bạn không có quyền truy cập hóa đơn của hợp đồng này.');
     }
 
     // Allow invoice generation and QR payment anytime during contract lifecycle
