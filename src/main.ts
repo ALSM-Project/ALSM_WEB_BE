@@ -78,11 +78,16 @@ async function bootstrap(): Promise<void> {
   }
 
   // Automatically start conversion and AI validation BullMQ worker runners
+  // unless DISABLE_IN_PROCESS_WORKERS=true (e.g. when a dedicated worker container runs dist/worker).
   try {
-    const conversionWorker = app.get(ConversionWorkerRunner);
-    conversionWorker.start();
-    const validationWorker = app.get(ValidationWorkerRunner);
-    validationWorker.start();
+    const disableInProcessWorkers =
+      String(process.env.DISABLE_IN_PROCESS_WORKERS ?? '').toLowerCase() === 'true';
+    if (!disableInProcessWorkers) {
+      const conversionWorker = app.get(ConversionWorkerRunner);
+      conversionWorker.start();
+      const validationWorker = app.get(ValidationWorkerRunner);
+      validationWorker.start();
+    }
     const contractEmailWorker = app.get(ContractNotificationEmailOutboxWorker);
     contractEmailWorker.start();
   } catch (workerErr) {

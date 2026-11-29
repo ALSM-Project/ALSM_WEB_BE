@@ -219,12 +219,6 @@ export class EnterpriseContractController {
     return this.contractService.confirmContractPayment(id, dto, user.userId);
   }
 
-  @Post(':id/simulate-payment')
-  @ApiOperation({ summary: 'Simulate invoice payment and trigger automatic Web 3 activation' })
-  async simulatePayment(@Param('id') id: string) {
-    return this.contractService.simulateContractPayment(id);
-  }
-
   @Post(':id/retry-provisioning')
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Retry Web 3 provisioning safely and idempotently' })

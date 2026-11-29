@@ -2453,64 +2453,6 @@ export class EnterpriseContractService {
     return newInvoice;
   }
 
-  async simulateContractPayment(contractIdOrNumber: string) {
-    const query: any = {};
-    if (Types.ObjectId.isValid(contractIdOrNumber)) {
-      query.$or = [{ _id: new Types.ObjectId(contractIdOrNumber) }, { contractNumber: contractIdOrNumber }];
-    } else {
-      query.contractNumber = contractIdOrNumber;
-    }
-
-    let contract = await this.contractsCol.findOne(query);
-    if (!contract) {
-      const invQuery: any = {};
-      if (Types.ObjectId.isValid(contractIdOrNumber)) {
-        invQuery.$or = [
-          { _id: new Types.ObjectId(contractIdOrNumber) },
-          { invoiceNumber: contractIdOrNumber },
-          { invoice_number: contractIdOrNumber },
-        ];
-      } else {
-        invQuery.$or = [{ invoiceNumber: contractIdOrNumber }, { invoice_number: contractIdOrNumber }];
-      }
-      const inv = await this.invoicesCol.findOne(invQuery);
-      if (inv) {
-        if (inv.contractId && Types.ObjectId.isValid(inv.contractId)) {
-          contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(inv.contractId) });
-        } else if (inv.contractNumber) {
-          contract = await this.contractsCol.findOne({ contractNumber: inv.contractNumber });
-        }
-      }
-    }
-
-    if (!contract) throw new NotFoundException('Contract not found.');
-
-    // Step 1: customer submit payment
-    await this.submitContractPayment(
-      contract._id.toString(),
-      { transactionRef: 'DEMO-SIM-TRANS-' + Date.now().toString().slice(-6), note: 'Simulated payment completed by customer in Demo Mode' },
-      'DEMO_CUSTOMER',
-      contract.customer?.contactEmail,
-    );
-
-    // Step 2: admin verify & confirm payment -> triggers activation & quota provisioning
-    const confirmResult = await this.confirmContractPayment(
-      contract._id.toString(),
-      { note: 'Demo payment automatically verified by Admin Simulator' },
-      'ADMIN_SIMULATOR',
-    );
-
-    return {
-      success: true,
-      status: 'PAID',
-      paymentStatus: 'Payment Verified',
-      contractStatus: 'Active',
-      paidAt: new Date().toISOString(),
-      activation: confirmResult.activation,
-      contract: confirmResult.contract,
-    };
-  }
-
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. RETRY PROVISIONING (ADMIN WEB 2)
   // ─────────────────────────────────────────────────────────────────────────────
