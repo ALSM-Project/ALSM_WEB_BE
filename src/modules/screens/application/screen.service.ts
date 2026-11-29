@@ -73,7 +73,14 @@ export class ScreenService {
     if (!screen) {
       screen = await this.screens.findById(screenId);
       if (screen) {
-        await this.organizationContext.resolve(userId, organizationHeader, screen.projectId);
+        const resolved = await this.organizationContext.resolve(
+          userId,
+          organizationHeader,
+          screen.projectId,
+        );
+        if (resolved.id !== screen.organizationId) {
+          throw new NotFoundException({ code: 'SCREEN_NOT_FOUND', message: 'Screen was not found' });
+        }
       }
     }
     if (!screen) {
@@ -103,8 +110,8 @@ export class ScreenService {
     organizationHeader: string | undefined,
     screenId: string,
   ): Promise<{ deleted: boolean }> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
-    await this.screens.delete(screenId, organization.id);
+    const screen = await this.getById(userId, organizationHeader, screenId);
+    await this.screens.delete(screenId, screen.organizationId);
     return { deleted: true };
   }
 }

@@ -35,13 +35,16 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm install
+        run: npm ci
 
       - name: Code Linting (ESLint)
         run: npm run lint
 
       - name: Run Automated Tests
         run: npm run test
+
+      - name: Run E2E Tests
+        run: npm run test:e2e
 
       - name: TypeScript Type Check
         run: npx tsc --noEmit

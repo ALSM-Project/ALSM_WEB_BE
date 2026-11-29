@@ -2,23 +2,21 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
-  Post,
-  UploadedFiles,
   UseGuards,
-  UseInterceptors,
 } from '@nestjs/common';
-import { FilesInterceptor } from '@nestjs/platform-express';
 import {
   ApiBearerAuth,
-  ApiConsumes,
   ApiOperation,
   ApiParam,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { CurrentUser } from '../../../shared/security/current-user.decorator';
+import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
-import { ScreenService, UploadedFileItem } from '../application/screen.service';
+import { ScreenService } from '../application/screen.service';
 
 @ApiTags('Screens & Sources')
 @ApiBearerAuth()
@@ -31,24 +29,36 @@ export class ScreensController {
   @ApiOperation({ summary: 'List all screens for a project' })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiResponse({ status: 200, description: 'List of screens' })
-  async getScreensByProject(@Param('projectId') projectId: string) {
-    return this.screenService.getScreensByProject(projectId);
+  async getScreensByProject(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+  ) {
+    return this.screenService.getScreensByProject(projectId, user.userId, organizationId);
   }
 
   @Get('screens/:screenId')
   @ApiOperation({ summary: 'Get single screen details' })
   @ApiParam({ name: 'screenId', description: 'Screen ID' })
   @ApiResponse({ status: 200, description: 'Screen details' })
-  async getScreenById(@Param('screenId') screenId: string) {
-    return this.screenService.getScreenById(screenId);
+  async getScreenById(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('screenId') screenId: string,
+  ) {
+    return this.screenService.getScreenById(screenId, user.userId, organizationId);
   }
 
   @Get('screens/:screenId/source')
   @ApiOperation({ summary: 'Get original legacy source code for a screen' })
   @ApiParam({ name: 'screenId', description: 'Screen ID' })
   @ApiResponse({ status: 200, description: 'Screen source code' })
-  async getScreenSource(@Param('screenId') screenId: string) {
-    return this.screenService.getScreenSource(screenId);
+  async getScreenSource(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('screenId') screenId: string,
+  ) {
+    return this.screenService.getScreenSource(screenId, user.userId, organizationId);
   }
 
   @Delete('projects/:projectId/screens/:screenId')
@@ -56,7 +66,12 @@ export class ScreensController {
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiParam({ name: 'screenId', description: 'Screen ID' })
   @ApiResponse({ status: 200, description: 'Screen deleted successfully' })
-  async deleteScreen(@Param('projectId') projectId: string, @Param('screenId') screenId: string) {
-    return this.screenService.deleteScreen(projectId, screenId);
+  async deleteScreen(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+    @Param('screenId') screenId: string,
+  ) {
+    return this.screenService.deleteScreen(projectId, screenId, user.userId, organizationId);
   }
 }

@@ -1,1 +1,1 @@
-{ "extends": "./tsconfig.json", "exclude": ["node_modules", "test", "dist", "storage", "evaluation", "scripts", "**/*spec.ts"] }
+{ "extends": "./tsconfig.json", "exclude": ["node_modules", "test", "dist", "storage", "storage-staging", "storage*", "evaluation", "scripts", "**/*spec.ts"] }

@@ -8,5 +8,5 @@
     "paths": { "@/*": ["src/*"] },
     "ignoreDeprecations": "5.0"
   },
-  "exclude": ["node_modules", "dist", "storage"]
+  "exclude": ["node_modules", "dist", "storage", "storage-staging", "storage*"]
 }
