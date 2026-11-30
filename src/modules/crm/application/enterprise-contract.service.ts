@@ -1358,7 +1358,14 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 11. CONTRACT ACTIVATION & AUTOMATIC WEB 3 PROVISIONING (IDEMPOTENT)
   // ─────────────────────────────────────────────────────────────────────────────
-  async activateContract(contractId: string, actorUserId: string) {
+  async activateContract(
+    contractId: string,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (!this.isInternalProviderActor(actor ?? { userId: actorUserId })) {
+      throw new ForbiddenException('Chỉ quản trị viên hoặc nhân sự nội bộ mới có quyền kích hoạt hợp đồng.');
+    }
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, { force: true });
   }
 
@@ -2072,7 +2079,12 @@ export class EnterpriseContractService {
     dto: SubmitContractPaymentDto,
     actorUserId: string,
     userEmail?: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
   ) {
+    const resolvedActor = actor ?? (actorUserId || userEmail ? { userId: actorUserId, email: userEmail } : undefined);
+    if (!resolvedActor || (!resolvedActor.userId && !resolvedActor.email)) {
+      throw new ForbiddenException('Yêu cầu xác thực người gửi xác nhận thanh toán.');
+    }
     const query: any = {};
     if (Types.ObjectId.isValid(contractId)) {
       query.$or = [{ _id: new Types.ObjectId(contractId) }, { contractNumber: contractId }];
@@ -2120,6 +2132,10 @@ export class EnterpriseContractService {
       }
     }
     if (!contract) throw new NotFoundException('Contract not found.');
+
+    if (!(await this.hasContractAccess(contract, resolvedActor))) {
+      throw new ForbiddenException('Bạn không có quyền gửi xác nhận thanh toán cho hợp đồng này.');
+    }
 
     const isCustomerSigned =
       contract.signingProcess?.customerSigningStatus === 'SIGNED' ||
@@ -2183,7 +2199,11 @@ export class EnterpriseContractService {
     contractId: string,
     dto: ConfirmContractPaymentDto,
     adminUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
   ) {
+    if (!this.isInternalProviderActor(actor)) {
+      throw new ForbiddenException('Chỉ quản trị viên hoặc nhân sự nội bộ mới có quyền xác nhận thanh toán hợp đồng.');
+    }
     const query: any = {};
     if (Types.ObjectId.isValid(contractId)) {
       query.$or = [{ _id: new Types.ObjectId(contractId) }, { contractNumber: contractId }];
@@ -2572,7 +2592,14 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. RETRY PROVISIONING (ADMIN WEB 2)
   // ─────────────────────────────────────────────────────────────────────────────
-  async retryProvisioning(contractId: string, actorUserId: string) {
+  async retryProvisioning(
+    contractId: string,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (!this.isInternalProviderActor(actor)) {
+      throw new ForbiddenException('Chỉ quản trị viên hoặc nhân sự nội bộ mới có quyền retry provisioning.');
+    }
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, {
       force: true,
       reason: 'Admin manual retry provisioning',

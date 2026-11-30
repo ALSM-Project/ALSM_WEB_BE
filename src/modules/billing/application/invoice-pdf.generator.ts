@@ -1,13 +1,18 @@
-/**
- * Pure TypeScript PDF 1.4 generator for ALSM invoices and receipts.
- * Generates standards-compliant, dependency-free binary PDF documents.
- */
+import * as PDFDocModule from 'pdfkit';
+import { resolveUnicodePdfFonts } from '../../../shared/pdf/pdf-font-resolver';
+
+const PDFDocument = (PDFDocModule as unknown as { default?: typeof PDFDocModule }).default ?? PDFDocModule;
 
 export interface InvoicePdfData {
   invoiceNumber: string;
   planName: string;
   planTier: string;
   amountVnd: number;
+  subtotalVnd?: number;
+  taxAmountVnd?: number;
+  totalAmountVnd?: number;
+  taxRate?: number;
+  vatRate?: number;
   status: string;
   billingPeriodStart: Date | string;
   billingPeriodEnd: Date | string;
@@ -16,12 +21,16 @@ export interface InvoicePdfData {
   organizationName?: string;
   customerName?: string;
   customerEmail?: string;
+  paymentDetails?: {
+    bankName?: string;
+    accountNumber?: string;
+    accountName?: string;
+    referenceCode?: string;
+  };
 }
 
-export function generateInvoicePdfBuffer(data: InvoicePdfData): Buffer {
-  const sanitize = (val?: string | null) => (val || '').replace(/[()\\]/g, '');
-  const formatMoney = (amount: number) =>
-    new Intl.NumberFormat('vi-VN').format(amount) + ' VND';
+export async function generateInvoicePdfBuffer(data: InvoicePdfData): Promise<Buffer> {
+  const formatMoney = (amount: number) => `${new Intl.NumberFormat('vi-VN').format(amount)} VND`;
 
   const formatDate = (date?: Date | string | null) => {
     if (!date) return 'N/A';
@@ -33,112 +42,137 @@ export function generateInvoicePdfBuffer(data: InvoicePdfData): Buffer {
     }
   };
 
-  const orgName = sanitize(data.organizationName || 'ALSM Enterprise Client');
-  const custName = sanitize(data.customerName || 'Enterprise Administrator');
-  const custEmail = sanitize(data.customerEmail || 'enterprise@company.com');
-  const invNumber = sanitize(data.invoiceNumber);
-  const planName = sanitize(data.planName);
-  const planTier = sanitize(data.planTier);
-  const status = sanitize(data.status).toUpperCase();
+  const orgName = data.organizationName || 'ALSM Enterprise Client';
+  const custName = data.customerName || 'Enterprise Administrator';
+  const custEmail = data.customerEmail || 'enterprise@company.com';
+  const invNumber = data.invoiceNumber;
+  const planName = data.planName || 'Enterprise Modernization';
+  const planTier = data.planTier || 'ENTERPRISE';
+  const status = (data.status || 'ISSUED').toUpperCase();
   const period = `${formatDate(data.billingPeriodStart)} to ${formatDate(data.billingPeriodEnd)}`;
-  const payMethod = sanitize(data.paymentMethod || 'Bank Wire / QR Payment');
-  const subtotal = data.amountVnd;
-  const vat = Math.round(subtotal * 0.1);
-  const total = subtotal + vat;
+  const payMethod = data.paymentMethod || 'Bank Wire / QR Payment';
 
-  // Build PDF stream commands
-  const ops: string[] = [];
+  const vatRatePercent =
+    typeof data.vatRate === 'number'
+      ? data.vatRate
+      : typeof data.taxRate === 'number'
+        ? Math.round(data.taxRate * 100)
+        : 10;
 
-  // Title / Brand Header
-  ops.push('BT /F1 18 Tf 50 800 Td (ALSM SOFTWARE - ENTERPRISE MODERNIZATION) Tj ET');
-  ops.push('BT /F1 10 Tf 50 782 Td (Application Legacy Screen Modernization Platform | https://alsm.io) Tj ET');
+  const total =
+    typeof data.totalAmountVnd === 'number'
+      ? data.totalAmountVnd
+      : data.amountVnd;
+  const subtotal =
+    typeof data.subtotalVnd === 'number'
+      ? data.subtotalVnd
+      : Math.round(total / (1 + vatRatePercent / 100));
+  const vat =
+    typeof data.taxAmountVnd === 'number'
+      ? data.taxAmountVnd
+      : Math.max(0, total - subtotal);
 
-  // Separator Line
-  ops.push('0.2 w 50 770 m 545 770 l S');
+  const bankName = data.paymentDetails?.bankName || 'MB Bank (Military Commercial Joint Stock Bank)';
+  const accountNumber = data.paymentDetails?.accountNumber || '0899886249';
+  const accountName = data.paymentDetails?.accountName || 'ALSM TECHNOLOGY SOLUTIONS';
+  const referenceCode = data.paymentDetails?.referenceCode || `ALSM ${invNumber}`;
 
-  // Invoice Title & Status
-  ops.push('BT /F1 16 Tf 50 740 Td (OFFICIAL INVOICE & RECEIPT) Tj ET');
-  ops.push(`BT /F1 11 Tf 400 740 Td (Status: [ ${status} ]) Tj ET`);
+  const fonts = await resolveUnicodePdfFonts();
 
-  // Invoice Details
-  ops.push(`BT /F1 10 Tf 50 715 Td (Invoice Number:  ${invNumber}) Tj ET`);
-  ops.push(`BT /F1 10 Tf 50 700 Td (Date of Issue:   ${formatDate(data.billingPeriodStart)}) Tj ET`);
-  ops.push(`BT /F1 10 Tf 50 685 Td (Billing Period:  ${period}) Tj ET`);
-  ops.push(`BT /F1 10 Tf 400 715 Td (Payment Method: ${payMethod}) Tj ET`);
-  if (data.paidAt) {
-    ops.push(`BT /F1 10 Tf 400 700 Td (Paid On:        ${formatDate(data.paidAt)}) Tj ET`);
-  }
+  return new Promise<Buffer>((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 50, pdfVersion: '1.4' });
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
 
-  // Customer / Organization Box
-  ops.push('0.5 w 50 665 m 545 665 l S');
-  ops.push('BT /F1 11 Tf 50 645 Td (BILL TO:) Tj ET');
-  ops.push(`BT /F1 10 Tf 50 630 Td (Organisation: ${orgName}) Tj ET`);
-  ops.push(`BT /F1 10 Tf 50 615 Td (Attention:    ${custName} <${custEmail}>) Tj ET`);
-  ops.push('0.5 w 50 600 m 545 600 l S');
+    doc.font(fonts.bold).fontSize(18).text('ALSM SOFTWARE - ENTERPRISE MODERNIZATION');
+    doc
+      .font(fonts.regular)
+      .fontSize(10)
+      .fillColor('#475569')
+      .text('Application Legacy Screen Modernization Platform | https://alsm.io');
+    doc.moveDown(0.5);
+    doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#cbd5e1').stroke();
+    doc.moveDown(0.8);
 
-  // Line items header
-  ops.push('BT /F1 10 Tf 55 585 Td (NO) Tj ET');
-  ops.push('BT /F1 10 Tf 90 585 Td (DESCRIPTION / SERVICE) Tj ET');
-  ops.push('BT /F1 10 Tf 350 585 Td (QTY) Tj ET');
-  ops.push('BT /F1 10 Tf 440 585 Td (AMOUNT (VND)) Tj ET');
-  ops.push('0.2 w 50 575 m 545 575 l S');
+    const headerY = doc.y;
+    doc.font(fonts.bold).fontSize(15).fillColor('#0f172a').text('HÓA ĐƠN & BIÊN NHẬN / OFFICIAL INVOICE', 50, headerY);
+    doc.font(fonts.bold).fontSize(11).text(`Trạng thái: [ ${status} ]`, 370, headerY + 3, { align: 'right', width: 175 });
+    doc.moveDown(1);
 
-  // Item row 1
-  ops.push('BT /F1 10 Tf 55 555 Td (1) Tj ET');
-  ops.push(`BT /F1 10 Tf 90 555 Td (${planName} (${planTier}) Modernization License) Tj ET`);
-  ops.push('BT /F1 10 Tf 350 555 Td (1) Tj ET');
-  ops.push(`BT /F1 10 Tf 440 555 Td (${formatMoney(subtotal)}) Tj ET`);
+    doc.font(fonts.regular).fontSize(10).fillColor('#1e293b');
+    doc.text(`Số hóa đơn (Invoice No.): ${invNumber}`);
+    doc.text(`Ngày phát hành (Issue Date): ${formatDate(data.billingPeriodStart)}`);
+    doc.text(`Kỳ thanh toán (Billing Period): ${period}`);
+    doc.text(`Phương thức (Payment Method): ${payMethod}`);
+    if (data.paidAt) {
+      doc.text(`Ngày thanh toán (Paid On): ${formatDate(data.paidAt)}`);
+    }
 
-  ops.push('0.2 w 50 535 m 545 535 l S');
+    doc.moveDown(0.6);
+    doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#94a3b8').stroke();
+    doc.moveDown(0.6);
 
-  // Summary Totals
-  ops.push(`BT /F1 10 Tf 330 515 Td (Subtotal:) Tj ET`);
-  ops.push(`BT /F1 10 Tf 440 515 Td (${formatMoney(subtotal)}) Tj ET`);
+    doc.font(fonts.bold).fontSize(11).text('THÔNG TIN KHÁCH HÀNG / BILL TO:');
+    doc.font(fonts.regular).fontSize(10);
+    doc.text(`Tổ chức / Đơn vị: ${orgName}`);
+    doc.text(`Người đại diện: ${custName} <${custEmail}>`);
 
-  ops.push(`BT /F1 10 Tf 330 495 Td (VAT (10%):) Tj ET`);
-  ops.push(`BT /F1 10 Tf 440 495 Td (${formatMoney(vat)}) Tj ET`);
+    doc.moveDown(0.6);
+    doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#94a3b8').stroke();
+    doc.moveDown(0.6);
 
-  ops.push('0.5 w 330 485 m 545 485 l S');
-  ops.push(`BT /F1 12 Tf 330 465 Td (TOTAL DUE:) Tj ET`);
-  ops.push(`BT /F1 12 Tf 440 465 Td (${formatMoney(total)}) Tj ET`);
+    const tableTop = doc.y;
+    doc.font(fonts.bold).fontSize(10);
+    doc.text('STT', 50, tableTop, { width: 35 });
+    doc.text('MÔ TẢ DỊCH VỤ / DESCRIPTION', 90, tableTop, { width: 250 });
+    doc.text('SL', 350, tableTop, { width: 40, align: 'right' });
+    doc.text('THÀNH TIỀN (VND)', 400, tableTop, { width: 145, align: 'right' });
+    doc.moveDown(0.4);
+    doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#cbd5e1').stroke();
+    doc.moveDown(0.5);
 
-  // Banking instructions if pending or reference
-  ops.push('0.2 w 50 435 m 545 435 l S');
-  ops.push('BT /F1 10 Tf 50 415 Td (BANKING & PAYMENT REFERENCE DETAILS:) Tj ET');
-  ops.push('BT /F1 9 Tf 50 398 Td (Beneficiary Bank:  MB Bank (Military Commercial Joint Stock Bank)) Tj ET');
-  ops.push('BT /F1 9 Tf 50 383 Td (Account Number:    090123456789) Tj ET');
-  ops.push('BT /F1 9 Tf 50 368 Td (Account Name:      CONG TY CO PHAN ALSM SOFTWARE) Tj ET');
-  ops.push(`BT /F1 9 Tf 50 353 Td (Payment Reference: ALSM${invNumber.replace(/\\D/g, '') || 'INV'}) Tj ET`);
+    const rowY = doc.y;
+    doc.font(fonts.regular).fontSize(10);
+    doc.text('1', 50, rowY, { width: 35 });
+    doc.text(`${planName} (${planTier}) Modernization License`, 90, rowY, { width: 250 });
+    doc.text('1', 350, rowY, { width: 40, align: 'right' });
+    doc.text(formatMoney(subtotal), 400, rowY, { width: 145, align: 'right' });
+    doc.moveDown(1.2);
+    doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#cbd5e1').stroke();
+    doc.moveDown(0.8);
 
-  // Footer Note
-  ops.push('0.2 w 50 200 m 545 200 l S');
-  ops.push('BT /F1 8 Tf 50 185 Td (This electronic invoice is generated automatically by ALSM Enterprise Modernization Platform.) Tj ET');
-  ops.push('BT /F1 8 Tf 50 170 Td (For support or enterprise queries, contact billing@alsm.io or support@alsm.io) Tj ET');
+    const sumX = 310;
+    doc.font(fonts.regular).fontSize(10);
+    doc.text('Tạm tính (Subtotal):', sumX, doc.y, { width: 120 });
+    doc.text(formatMoney(subtotal), 430, doc.y - 12, { width: 115, align: 'right' });
+    doc.moveDown(0.4);
+    doc.text(`Thuế GTGT (VAT ${vatRatePercent}%):`, sumX, doc.y, { width: 120 });
+    doc.text(formatMoney(vat), 430, doc.y - 12, { width: 115, align: 'right' });
+    doc.moveDown(0.4);
+    doc.moveTo(sumX, doc.y).lineTo(545, doc.y).strokeColor('#64748b').stroke();
+    doc.moveDown(0.4);
+    doc.font(fonts.bold).fontSize(12);
+    doc.text('TỔNG CỘNG (TOTAL):', sumX, doc.y, { width: 130 });
+    doc.text(formatMoney(total), 430, doc.y - 14, { width: 115, align: 'right' });
 
-  const contentStream = ops.join('\n');
-  const streamLen = Buffer.byteLength(contentStream);
+    doc.moveDown(1.5);
+    doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#cbd5e1').stroke();
+    doc.moveDown(0.6);
 
-  let body = '%PDF-1.4\n';
-  const offsets: number[] = [];
+    doc.font(fonts.bold).fontSize(10).text('THÔNG TIN CHUYỂN KHOẢN / BANKING DETAILS:');
+    doc.font(fonts.regular).fontSize(9.5);
+    doc.text(`Ngân hàng (Beneficiary Bank): ${bankName}`);
+    doc.text(`Số tài khoản (Account Number): ${accountNumber}`);
+    doc.text(`Chủ tài khoản (Account Name): ${accountName}`);
+    doc.text(`Nội dung chuyển khoản (Reference): ${referenceCode}`);
 
-  function addObj(str: string) {
-    offsets.push(Buffer.byteLength(body));
-    body += str + '\n';
-  }
+    doc.moveDown(2);
+    doc.font(fonts.italic).fontSize(8.5).fillColor('#64748b');
+    doc.text('Hóa đơn điện tử được tạo tự động bởi hệ thống ALSM Enterprise Modernization Platform.');
+    doc.text('Liên hệ hỗ trợ: billing@alsm.io | support@alsm.io');
 
-  addObj('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj');
-  addObj('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj');
-  addObj('3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj');
-  addObj('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj');
-  addObj(`5 0 obj\n<< /Length ${streamLen} >>\nstream\n${contentStream}\nendstream\nendobj`);
-
-  const xrefOffset = Buffer.byteLength(body);
-  let xref = 'xref\n0 6\n0000000000 65535 f \n';
-  for (const off of offsets) {
-    xref += String(off).padStart(10, '0') + ' 00000 n \n';
-  }
-  body += xref;
-  body += 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xrefOffset + '\n%%EOF';
-
-  return Buffer.from(body);
+    doc.end();
+  });
 }

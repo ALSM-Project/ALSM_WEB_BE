@@ -451,31 +451,42 @@ export class BillingService implements OnModuleInit {
       }
     }
 
-    const subtotalVnd = invoice.amountVnd;
-    const taxRate = 0.1;
-    const taxAmountVnd = Math.round(subtotalVnd * taxRate);
-    const totalAmountVnd = subtotalVnd + taxAmountVnd;
+    const hasPrecomputedVat =
+      typeof (invoice as any).subtotalVnd === 'number' ||
+      typeof (invoice as any).taxAmountVnd === 'number' ||
+      Boolean((invoice as any).contractId || (invoice as any).contractNumber);
+    const vatRatePercent = typeof (invoice as any).vatRate === 'number' ? (invoice as any).vatRate : 10;
+    const taxRate = vatRatePercent / 100;
+    const subtotalVnd = hasPrecomputedVat
+      ? ((invoice as any).subtotalVnd ?? Math.round(invoice.amountVnd / (1 + taxRate)))
+      : invoice.amountVnd;
+    const taxAmountVnd = hasPrecomputedVat
+      ? ((invoice as any).taxAmountVnd ?? Math.max(0, invoice.amountVnd - subtotalVnd))
+      : Math.round(subtotalVnd * taxRate);
+    const totalAmountVnd = hasPrecomputedVat ? invoice.amountVnd : subtotalVnd + taxAmountVnd;
 
     const lineItems = [
       {
         description: `${invoice.planName} (${invoice.planTier}) Modernization License & Platform Access`,
         quantity: 1,
-        unitPriceVnd: invoice.amountVnd,
-        amountVnd: invoice.amountVnd,
+        unitPriceVnd: subtotalVnd,
+        amountVnd: subtotalVnd,
       },
     ];
 
-    const refCode = `ALSM${invoice.invoiceNumber.replace(/\D/g, '') || 'INV'}`;
+    const accountNumber = '0899886249';
+    const accountName = 'ALSM TECHNOLOGY SOLUTIONS';
+    const refCode = (invoice as any).referenceCode || `ALSM ${invoice.invoiceNumber}`;
     const paymentDetails = {
       bankName: 'MB Bank (Military Commercial Joint Stock Bank)',
-      accountNumber: '090123456789',
-      accountName: 'CONG TY CO PHAN ALSM SOFTWARE',
+      accountNumber,
+      accountName,
       referenceCode: refCode,
       qrDataUrl: await generateCleanBankQrDataUrl({
         bankBin: '970422',
-        accountNumber: '0899886249',
-        accountName: 'CONG TY CO PHAN ALSM SOFTWARE',
-        amount: invoice.amountVnd,
+        accountNumber,
+        accountName,
+        amount: totalAmountVnd,
         message: refCode,
       }),
     };
@@ -496,7 +507,7 @@ export class BillingService implements OnModuleInit {
 
   async downloadInvoicePdf(userOrUserId: AuthenticatedUser | string, invoiceId: string) {
     const detail = await this.getInvoiceById(userOrUserId, invoiceId);
-    const buffer = generateInvoicePdfBuffer(detail);
+    const buffer = await generateInvoicePdfBuffer(detail);
     return {
       buffer,
       invoiceNumber: detail.invoiceNumber,

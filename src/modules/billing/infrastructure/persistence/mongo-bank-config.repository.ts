@@ -35,24 +35,34 @@ export class MongoBankConfigRepository implements IBankConfigRepository {
   }
 
   async seedDefaults(defaultConfig: BankConfigProps): Promise<void> {
-    const count = await this.model.countDocuments().exec();
-    if (count === 0) {
-      await this.model.create({
-        bankId: defaultConfig.bankId,
-        bankName: defaultConfig.bankName,
-        accountNumber: defaultConfig.accountNumber,
-        accountName: defaultConfig.accountName,
-        isActive: true,
-      });
-    } else {
-      // Ensure STK 0899886249 is saved if previous document had old dummy account
+    try {
       const existing = await this.model.findOne({ isActive: true }).exec();
-      if (existing && existing.accountNumber !== defaultConfig.accountNumber) {
+      if (!existing) {
+        await this.model
+          .findOneAndUpdate(
+            { isActive: true },
+            {
+              $setOnInsert: {
+                bankId: defaultConfig.bankId,
+                bankName: defaultConfig.bankName,
+                accountNumber: defaultConfig.accountNumber,
+                accountName: defaultConfig.accountName,
+                isActive: true,
+              },
+            },
+            { upsert: true, new: true },
+          )
+          .exec();
+      } else if (existing.accountNumber !== defaultConfig.accountNumber) {
         existing.accountNumber = defaultConfig.accountNumber;
         existing.bankId = defaultConfig.bankId;
         existing.bankName = defaultConfig.bankName;
         existing.accountName = defaultConfig.accountName;
         await existing.save();
+      }
+    } catch (err: any) {
+      if (err?.code !== 11000) {
+        throw err;
       }
     }
   }

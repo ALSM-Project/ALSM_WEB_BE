@@ -44,23 +44,36 @@ export class MongoPlanRepository implements IPlanRepository {
   }
 
   async seedDefaults(defaults: PlanProps[]): Promise<void> {
-    const count = await this.model.countDocuments().exec();
-    if (count === 0) {
-      const docsToInsert = defaults.map((d, index) => ({
-        tier: d.tier,
-        name: d.name,
-        description: d.description,
-        monthlyPriceVnd: d.monthlyPriceVnd,
-        annualPriceVnd: d.annualPriceVnd,
-        isPopular: d.isPopular,
-        maxProjects: d.maxProjects,
-        maxScreensPerMonth: d.maxScreensPerMonth,
-        storageGb: d.storageGb,
-        features: d.features,
-        sortOrder: index + 1,
-        isActive: true,
-      }));
-      await this.model.insertMany(docsToInsert);
+    if (!defaults.length) return;
+    const ops = defaults.map((d, index) => ({
+      updateOne: {
+        filter: { tier: d.tier },
+        update: {
+          $setOnInsert: {
+            tier: d.tier,
+            name: d.name,
+            description: d.description,
+            monthlyPriceVnd: d.monthlyPriceVnd,
+            annualPriceVnd: d.annualPriceVnd,
+            isPopular: d.isPopular,
+            maxProjects: d.maxProjects,
+            maxScreensPerMonth: d.maxScreensPerMonth,
+            storageGb: d.storageGb,
+            features: d.features,
+            sortOrder: index + 1,
+            isActive: true,
+          },
+        },
+        upsert: true,
+      },
+    }));
+
+    try {
+      await this.model.bulkWrite(ops, { ordered: false });
+    } catch (err: any) {
+      if (err?.code !== 11000) {
+        throw err;
+      }
     }
   }
 
