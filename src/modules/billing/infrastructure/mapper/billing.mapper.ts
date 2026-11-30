@@ -48,10 +48,13 @@ export class InvoiceMapper {
       contractNumber: raw.contractNumber,
       invoiceNumber: raw.invoiceNumber || raw.invoice_number || '',
       planTier: raw.planTier || ('ENTERPRISE' as any),
-      planName: raw.planName || (raw.contractNumber ? `Hợp đồng ${raw.contractNumber}` : 'Enterprise Modernization Plan'),
-      subtotalVnd: raw.subtotalVnd ?? raw.subtotal ?? (raw.amount ? Math.round(raw.amount / 1.1) : 0),
+      planName:
+        raw.planName ||
+        (raw.contractNumber ? `Hợp đồng ${raw.contractNumber}` : 'Enterprise Modernization Plan'),
+      subtotalVnd: raw.subtotalVnd ?? raw.subtotal,
       vatRate: raw.vatRate ?? 10,
-      taxAmountVnd: raw.taxAmountVnd ?? raw.taxAmount ?? (raw.amount ? Math.round(raw.amount - raw.amount / 1.1) : 0),
+      taxAmountVnd: raw.taxAmountVnd ?? raw.taxAmount,
+      totalAmountVnd: raw.totalAmountVnd,
       amountVnd: raw.amountVnd ?? raw.amount ?? 0,
       currency: raw.currency || 'VND',
       status: raw.status || ('ISSUED' as any),

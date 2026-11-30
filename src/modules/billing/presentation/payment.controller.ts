@@ -32,6 +32,7 @@ import {
   CassoWebhookPayload,
   CassoWebhookResponseDto,
   CreatePaymentDto,
+  UpdateBankConfigDto,
   PaymentOrderResponseDto,
   PaymentStatusResponseDto,
 } from './billing.dto';
@@ -60,8 +61,11 @@ export class PaymentController {
     summary: 'Update active payment bank configuration',
     description: 'Updates active company receiving bank account and QR details in MongoDB.',
   })
-  async updateBankConfig(@Body() body: any) {
-    return this.paymentService.updateBankConfig(body);
+  async updateBankConfig(
+    @Body() body: UpdateBankConfigDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.paymentService.updateBankConfig(body, user.userId);
   }
 
   // ─── Create Payment Order + QR ───────────────────────────
@@ -181,9 +185,7 @@ export class PaymentController {
     // Validate the webhook auth (supports secure-token header, authorization header, and test call passthrough)
     const isValid = this.paymentService.validateCassoWebhook(authHeader, secureToken, isTestCall);
     if (!isValid) {
-      this.logger.warn(
-        `Invalid Casso webhook authorization. Received secure-token: ${secureToken ? secureToken.substring(0, 10) + '...' : 'none'}, authorization: ${authHeader ? authHeader.substring(0, 10) + '...' : 'none'}`,
-      );
+      this.logger.warn(`Invalid Casso webhook authorization. Provider credentials did not match.`);
       throw new UnauthorizedException('Invalid webhook authorization');
     }
 
@@ -205,20 +207,5 @@ export class PaymentController {
   @ApiOperation({ summary: 'Get recent Casso webhook audit logs' })
   async getCassoWebhookLogs() {
     return this.paymentService.getWebhookLogs();
-  }
-
-  @Post('/webhook/casso/test-simulate')
-  @ApiOperation({ summary: 'Manually simulate an incoming Casso webhook transaction for testing' })
-  async simulateCassoWebhook(
-    @Body() body: { referenceCode: string; amount?: number; description?: string },
-  ) {
-    const amount = body.amount || 12100;
-    const desc = body.description || `ALSM ${body.referenceCode}`;
-    const tx = {
-      id: Math.floor(100000 + Math.random() * 900000),
-      amount,
-      description: desc,
-    } as any;
-    return this.paymentService.handleCassoWebhook([tx], 'MANUAL_SIMULATION');
   }
 }

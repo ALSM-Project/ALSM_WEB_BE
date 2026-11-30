@@ -142,14 +142,6 @@ export interface CassoTransaction {
   currency?: string;
 }
 
-export const DEFAULT_BANK_CONFIG = {
-  bankId: 'MB',
-  bankName: 'MBBank (Ngan hang Quan doi)',
-  accountNumber: '0899886249',
-  accountName: 'CONG TY COPHAN ALSM SOFTWARE',
-};
-export const VIETQR_BANK_CONFIG = DEFAULT_BANK_CONFIG;
-
 // ─── Quote Request Status (UC-32) ───────────────────────────
 export enum QuoteRequestStatus {
   PENDING = 'PENDING',

@@ -5,20 +5,23 @@ export type BankConfigDocument = BankConfig & Document;
 
 @Schema({ timestamps: true, collection: 'bank_configs' })
 export class BankConfig {
-  @Prop({ required: true, default: 'MB' })
+  @Prop({ required: true })
   bankId!: string;
 
-  @Prop({ required: true, default: 'MBBank (Ngan hang Quan doi)' })
+  @Prop({ required: true })
   bankName!: string;
 
-  @Prop({ required: true, default: '0899886249' })
+  @Prop({ required: true })
   accountNumber!: string;
 
-  @Prop({ required: true, default: 'CONG TY COPHAN ALSM SOFTWARE' })
+  @Prop({ required: true })
   accountName!: string;
 
   @Prop({ default: true })
   isActive!: boolean;
+
+  @Prop() approvedBy?: string;
+  @Prop() approvedAt?: Date;
 }
 
 export const BankConfigSchema = SchemaFactory.createForClass(BankConfig);

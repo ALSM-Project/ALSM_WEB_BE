@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { RbacService } from './rbac.service';
@@ -57,6 +57,18 @@ export class RbacSeedService implements OnApplicationBootstrap {
     await this.ensurePermission('billing.quotes.manage', 'Manage Enterprise Quotes', 'billing', 'Approve or update enterprise quote requests');
     await this.ensurePermission('billing.usage.view', 'View Usage', 'billing', 'View organization usage stats and quotas');
     await this.ensurePermission('billing.invoices.view', 'View Invoices', 'billing', 'View historical invoices and billing records');
+    await this.ensurePermission(
+      'billing.payments.confirm',
+      'Confirm invoice payments',
+      'billing',
+      'Verify payment and authorize contract activation',
+    );
+    await this.ensurePermission(
+      'billing.payments.configure',
+      'Manage receiving bank',
+      'billing',
+      'Approve the company receiving bank configuration',
+    );
     // Conversions
     await this.ensurePermission('conversions.view', 'View Conversions', 'conversions', 'View conversion projects and queue');
     await this.ensurePermission('conversions.queue.view', 'View Conversion Queue', 'conversions', 'View queue and conversion job items');
@@ -522,7 +534,13 @@ export class RbacSeedService implements OnApplicationBootstrap {
     }).exec();
 
     if (!existing) {
+      try {
       await this.rbacService.createRole(normalizedKey, name, description, isSystem);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && (error as { code?: number }).code !== 11000)
+          throw error;
+        if (!(await this.roleModel.findOne({ $or: [{ id: normalizedKey }] }).exec())) throw error;
+      }
       this.logger.log(`Seeded role ${normalizedKey}`);
     } else if (isSystem && !existing.isSystem) {
       // Ensure system role flag is enforced in database
@@ -539,7 +557,14 @@ export class RbacSeedService implements OnApplicationBootstrap {
     const normalizedKey = key.trim().toLowerCase().replace(/\s+/g, '.');
     const existing = this.existingPermissions.get(normalizedKey) ?? this.existingPermissions.get(key);
     if (!existing) {
+      try {
       await this.rbacService.createPermission(normalizedKey, label, group, description);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && (error as { code?: number }).code !== 11000)
+          throw error;
+        if (!(await this.rbacService.getPermissions()).some((p) => p.key === normalizedKey))
+          throw error;
+      }
       this.existingPermissions.set(normalizedKey, { label, group, description });
       this.logger.log(`Seeded permission ${normalizedKey}`);
     } else {
@@ -548,10 +573,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
   }
 
   private async grantRolePermissions(roleId: string, permissionKeys: string[]): Promise<void> {
-    const current = await this.rbacService.getRolePermissions(roleId);
-    const missing = permissionKeys.filter((k) => !current.includes(k));
-    if (missing.length > 0) {
-      await this.rbacService.updateRolePermissions(roleId, [...current, ...missing]);
-    }
+    await this.rbacService.ensureRolePermissions(roleId, permissionKeys);
   }
 }

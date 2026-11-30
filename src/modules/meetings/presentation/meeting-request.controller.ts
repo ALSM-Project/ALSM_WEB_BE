@@ -21,6 +21,7 @@ import {
   AssignSalesDto,
   CancelMeetingDto,
   ConfirmMeetingDto,
+  ConvertMeetingToOpportunityDto,
   CreateEnterpriseQuoteFromMeetingDto,
   CreateMeetingRequestDto,
   ListMeetingRequestsQueryDto,
@@ -201,6 +202,20 @@ export class MeetingRequestController {
     @Body() dto: RecordOutcomeDto,
   ) {
     return this.meetingRequestService.recordOutcome(id, dto, {
+      userId: user.userId,
+      email: user.email,
+    });
+  }
+
+  @Post(':id/convert-to-opportunity')
+  @RequirePermissions('billing.quotes.manage')
+  @ApiOperation({ summary: 'Convert a consultation into a sales opportunity' })
+  async convertToOpportunity(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ConvertMeetingToOpportunityDto,
+  ) {
+    return this.meetingRequestService.convertToOpportunity(id, dto, {
       userId: user.userId,
       email: user.email,
     });

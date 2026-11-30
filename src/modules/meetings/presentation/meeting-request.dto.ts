@@ -10,6 +10,7 @@ import {
   IsOptional,
   IsString,
   Min,
+  MaxLength,
 } from 'class-validator';
 import {
   ConsultationType,
@@ -337,6 +338,22 @@ export class AddInternalNoteDto {
   @IsString()
   @IsNotEmpty()
   content!: string;
+}
+
+export class ConvertMeetingToOpportunityDto {
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  title?: string;
+
+  @IsNumber()
+  @IsOptional()
+  @Min(0)
+  estimatedValue?: number;
+
+  @IsString()
+  @IsOptional()
+  notes?: string;
 }
 
 export class CreateEnterpriseQuoteFromMeetingDto {

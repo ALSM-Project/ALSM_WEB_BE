@@ -36,6 +36,7 @@ import {
 import { GoogleCalendarService } from '../../../shared/google/google-calendar.service';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { Lead } from '../../crm/infrastructure/lead.schema';
+import { LeadStatus } from '../../crm/domain/lead.types';
 import { User } from '../../users/infrastructure/user.schema';
 import { NotificationsService } from '../../notifications/notifications.service';
 
@@ -697,7 +698,7 @@ export class MeetingRequestService {
       ],
       notes: `${dto.notes ? `${dto.notes}\n\n` : ''}Requirements:\nLegacy System: ${meeting.requirements.legacySystemType}\nEstimated Screens: ${meeting.requirements.estimatedScreens}\nTimeline: ${meeting.requirements.expectedTimeline || 'TBD'}\nOutcome: ${meeting.outcome?.summary || 'Qualified during consultation.'}`,
       organizationId: meeting.customer.organizationId || new Types.ObjectId(actor.userId),
-      status: 'QUALIFIED',
+      status: LeadStatus.ASSIGNED,
     });
 
     const savedLead = await lead.save();
