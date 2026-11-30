@@ -46,6 +46,15 @@ export class RbacService {
     }));
   }
 
+  /** Startup grants are additive and idempotent, never a delete/replace operation. */
+  async ensureRolePermissions(roleId: string, keys: string[]): Promise<void> {
+    if (this.rbacRepo.ensureRolePermissions)
+      return this.rbacRepo.ensureRolePermissions(roleId, keys);
+    const current = await this.rbacRepo.findRolePermissions(roleId);
+    const merged = Array.from(new Set([...current, ...keys]));
+    if (merged.length !== current.length) await this.rbacRepo.updateRolePermissions(roleId, merged);
+  }
+
   async getRoleById(id: string): Promise<IRoleResponse> {
     const role = await this.rbacRepo.findRoleById(id);
     if (!role) {

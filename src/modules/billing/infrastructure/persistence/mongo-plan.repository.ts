@@ -44,23 +44,22 @@ export class MongoPlanRepository implements IPlanRepository {
   }
 
   async seedDefaults(defaults: PlanProps[]): Promise<void> {
-    const count = await this.model.countDocuments().exec();
-    if (count === 0) {
-      const docsToInsert = defaults.map((d, index) => ({
-        tier: d.tier,
-        name: d.name,
-        description: d.description,
-        monthlyPriceVnd: d.monthlyPriceVnd,
-        annualPriceVnd: d.annualPriceVnd,
-        isPopular: d.isPopular,
-        maxProjects: d.maxProjects,
-        maxScreensPerMonth: d.maxScreensPerMonth,
-        storageGb: d.storageGb,
-        features: d.features,
-        sortOrder: index + 1,
-        isActive: true,
-      }));
-      await this.model.insertMany(docsToInsert);
+    await this.model.init();
+    for (const [index, plan] of defaults.entries()) {
+      const { id: _id, ...fields } = plan;
+      const filter = { tier: plan.tier };
+      try {
+        await this.model
+          .updateOne(
+            filter,
+            { $setOnInsert: { ...fields, sortOrder: index + 1, isActive: true } },
+            { upsert: true },
+          )
+          .exec();
+      } catch (error) {
+        if ((error as { code?: number }).code !== 11000 || !(await this.model.exists(filter)))
+          throw error;
+      }
     }
   }
 

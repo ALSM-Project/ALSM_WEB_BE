@@ -116,16 +116,26 @@ export class WorkforceService implements OnModuleInit {
 
     if (!internalOrg) {
       this.logger.log('Creating ALSM Internal Organization...');
-      internalOrg = await this.orgModel.create({
-        name: INTERNAL_ORG_NAME,
-        type: OrganizationType.INTERNAL,
-        domain: INTERNAL_ORG_DOMAIN,
-        contactEmail: 'admin@alsm.internal',
-        status: 'ACTIVE',
-        engagementType: 'ALSM Enterprise Modernization Operations',
-        serviceMode: 'ALSM_MANAGED',
-        members: [],
-      });
+      const bootstrapId = new Types.ObjectId('414c534d494e5445524e414c');
+      try {
+        internalOrg = await this.orgModel.create({
+          _id: bootstrapId,
+          name: INTERNAL_ORG_NAME,
+          type: OrganizationType.INTERNAL,
+          domain: INTERNAL_ORG_DOMAIN,
+          contactEmail: 'admin@alsm.internal',
+          status: 'ACTIVE',
+          engagementType: 'ALSM Enterprise Modernization Operations',
+          serviceMode: 'ALSM_MANAGED',
+          members: [],
+        });
+      } catch (error) {
+        if ((error as { code?: number }).code !== 11000) throw error;
+        internalOrg = await this.orgModel
+          .findOne({ _id: bootstrapId, type: OrganizationType.INTERNAL })
+          .exec();
+        if (!internalOrg) throw error;
+      }
     } else if (internalOrg.type !== OrganizationType.INTERNAL) {
       internalOrg.type = OrganizationType.INTERNAL;
       await internalOrg.save();
