@@ -197,7 +197,7 @@ export class EnterpriseContractPdfService {
       `Chức vụ: ${docData.partyA.representativeTitle}`,
       `Điện thoại liên hệ: ${docData.partyA.phone}`,
       `Thư điện tử (Email): ${docData.partyA.email}`,
-      `Tài khoản thanh toán: ${docData.partyA.bankAccount || '0899886249 mở tại Ngân hàng TMCP Quân Đội (MB Bank)'}`,
+      `Tài khoản thanh toán: ${docData.partyA.bankAccount || 'Chờ xác nhận thông tin ngân hàng bởi quản trị viên'}`,
     ].join('\n');
     doc.font(fonts.regular).fontSize(10).fillColor(secondaryColor).text(partyAText, { lineGap: 2.5, indent: 15 });
     doc.moveDown(0.6);

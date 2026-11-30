@@ -78,13 +78,13 @@ export class ProviderCompanyProfile {
   @Prop({ trim: true })
   contactPhone?: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ trim: true, default: '' })
   bankName!: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ trim: true, default: '' })
   bankAccountNumber!: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ trim: true, default: '' })
   bankAccountHolder!: string;
 
   @Prop({ trim: true })

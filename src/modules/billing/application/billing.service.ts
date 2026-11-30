@@ -17,7 +17,8 @@ import { User, UserDocument } from '../../users/infrastructure/user.schema';
 import { Organization, OrganizationDocument } from '../../organizations/infrastructure/organization.schema';
 import { ListInvoicesQueryDto } from '../presentation/billing.dto';
 import { generateInvoicePdfBuffer } from './invoice-pdf.generator';
-import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
+import { InvoicePaymentService } from './invoice-payment.service';
+import { invoiceFinancials } from '../domain/invoice-financials';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
@@ -72,6 +73,7 @@ export class BillingService implements OnModuleInit {
     @Optional()
     @InjectModel(Organization.name)
     private readonly orgModel?: Model<OrganizationDocument>,
+    @Optional() private readonly invoicePayments?: InvoicePaymentService,
   ) {}
 
   async onModuleInit() {
@@ -394,12 +396,17 @@ export class BillingService implements OnModuleInit {
     }
 
     const userId = typeof userOrUserId === 'string' ? userOrUserId : userOrUserId.userId;
-    const userEmail = typeof userOrUserId === 'object' ? (userOrUserId.email || '').toLowerCase().trim() : undefined;
-    const isPlatformAdmin = typeof userOrUserId === 'object' && Boolean(
-      userOrUserId.isPlatformAdmin ||
-      (userOrUserId as any).roles?.includes('ADMIN') ||
-      (userOrUserId as any).role === 'ADMIN'
-    );
+    const userEmail =
+      typeof userOrUserId === 'object'
+        ? (userOrUserId.email || '').toLowerCase().trim()
+        : undefined;
+    const isPlatformAdmin =
+      typeof userOrUserId === 'object' &&
+      Boolean(
+        userOrUserId.isPlatformAdmin ||
+        (userOrUserId as any).roles?.includes('ADMIN') ||
+        (userOrUserId as any).role === 'ADMIN',
+      );
 
     const invoice = await this.invoiceRepo.findById(invoiceId);
     if (!invoice) {
@@ -451,40 +458,31 @@ export class BillingService implements OnModuleInit {
       }
     }
 
-    const subtotalVnd = invoice.amountVnd;
-    const taxRate = 0.1;
-    const taxAmountVnd = Math.round(subtotalVnd * taxRate);
-    const totalAmountVnd = subtotalVnd + taxAmountVnd;
-
-    const lineItems = [
-      {
-        description: `${invoice.planName} (${invoice.planTier}) Modernization License & Platform Access`,
-        quantity: 1,
-        unitPriceVnd: invoice.amountVnd,
-        amountVnd: invoice.amountVnd,
-      },
-    ];
-
-    const refCode = `ALSM${invoice.invoiceNumber.replace(/\D/g, '') || 'INV'}`;
-    const paymentDetails = {
-      bankName: 'MB Bank (Military Commercial Joint Stock Bank)',
-      accountNumber: '090123456789',
-      accountName: 'CONG TY CO PHAN ALSM SOFTWARE',
-      referenceCode: refCode,
-      qrDataUrl: await generateCleanBankQrDataUrl({
-        bankBin: '970422',
-        accountNumber: '0899886249',
-        accountName: 'CONG TY CO PHAN ALSM SOFTWARE',
-        amount: invoice.amountVnd,
-        message: refCode,
-      }),
-    };
+    const financials = invoiceFinancials(invoice);
+    const { subtotalVnd, taxAmountVnd, totalAmountVnd } = financials;
+    const taxRate = financials.vatRate === undefined ? undefined : financials.vatRate / 100;
+    const lineItems = invoice.items || [];
+    const refCode = invoice.invoiceNumber;
+    const paymentDetails = this.invoicePayments
+      ? await this.invoicePayments.details(totalAmountVnd, financials.currency, refCode)
+      : {
+          status: 'UNAVAILABLE',
+          message: 'Receiving bank configuration pending administrator confirmation.',
+          referenceCode: refCode,
+          amountVnd: totalAmountVnd,
+          currency: financials.currency,
+        };
 
     return {
       ...invoice,
+      ...financials,
       organizationName: organizationName || 'ALSM Enterprise Client',
-      customerName: customerName || (typeof userOrUserId === 'object' ? userOrUserId.email : 'Enterprise Customer'),
-      customerEmail: customerEmail || (typeof userOrUserId === 'object' ? userOrUserId.email : 'enterprise@company.com'),
+      customerName:
+        customerName ||
+        (typeof userOrUserId === 'object' ? userOrUserId.email : 'Enterprise Customer'),
+      customerEmail:
+        customerEmail ||
+        (typeof userOrUserId === 'object' ? userOrUserId.email : 'enterprise@company.com'),
       subtotalVnd,
       taxRate,
       taxAmountVnd,
@@ -496,7 +494,7 @@ export class BillingService implements OnModuleInit {
 
   async downloadInvoicePdf(userOrUserId: AuthenticatedUser | string, invoiceId: string) {
     const detail = await this.getInvoiceById(userOrUserId, invoiceId);
-    const buffer = generateInvoicePdfBuffer(detail);
+    const buffer = await generateInvoicePdfBuffer(detail);
     return {
       buffer,
       invoiceNumber: detail.invoiceNumber,

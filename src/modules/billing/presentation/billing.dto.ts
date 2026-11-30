@@ -192,6 +192,24 @@ export class CancelSubscriptionDto {
   feedback?: string;
 }
 
+export class UpdateBankConfigDto {
+  @IsString()
+  @Matches(/^\d{6}$/)
+  bankId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  bankName!: string;
+
+  @IsString()
+  @Matches(/^\d{4,34}$/)
+  accountNumber!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  accountName!: string;
+}
+
 export class CreatePaymentDto {
   @ApiProperty({
     enum: PlanTier,

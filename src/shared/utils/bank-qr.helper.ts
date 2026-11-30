@@ -28,9 +28,18 @@ function crc16(str: string): string {
  * without any VietQR/Napas gateway wrapping or branding.
  */
 export function generateEmvcoQrPayload(options: BankQrOptions): string {
+  if (!/^\d{6}$/.test(options.bankBin) || !/^\d{4,34}$/.test(options.accountNumber)) {
+    throw new Error('An explicitly configured bank BIN and account are required.');
+  }
+  if (
+    options.amount !== undefined &&
+    (!Number.isSafeInteger(options.amount) || options.amount < 0)
+  ) {
+    throw new Error('Payment amount must be a non-negative integer.');
+  }
   const pad = (id: string, val: string) => `${id}${val.length.toString().padStart(2, '0')}${val}`;
-  const sub00 = pad('00', options.bankBin || '970422');
-  const sub01 = pad('01', options.accountNumber || '0899886249');
+  const sub00 = pad('00', options.bankBin);
+  const sub01 = pad('01', options.accountNumber);
   const tag01 = pad('01', sub00 + sub01);
   const tag00 = pad('00', 'A000000727');
   const tag02 = pad('02', 'QRIBFTTA');

@@ -4,6 +4,8 @@ import {
   SubscriptionProps,
 } from '../../domain/billing.repository.interface';
 
+import { invoiceFinancials } from '../../domain/invoice-financials';
+
 export class BillingPresenter {
   static toSubscriptionResponse(sub: SubscriptionProps | null) {
     if (!sub) return null;
@@ -24,8 +26,9 @@ export class BillingPresenter {
   }
 
   static toInvoiceResponse(inv: any) {
-    const amount = inv.amount ?? inv.amountVnd ?? inv.totalAmountVnd ?? 0;
-    const currency = inv.currency || (inv.amountVnd ? 'VND' : 'USD');
+    const money = invoiceFinancials(inv);
+    const amount = money.totalAmountVnd;
+    const currency = money.currency;
     const items = inv.items || inv.lineItems || (inv.planName ? [
       {
         id: '1',
@@ -43,7 +46,7 @@ export class BillingPresenter {
       contractNumber: inv.contractNumber,
       planName: inv.planName,
       amount,
-      amountVnd: inv.amountVnd ?? amount,
+      ...money,
       currency,
       status: (inv.status || 'PENDING').toUpperCase(),
       date: inv.createdAt || inv.billingPeriodStart || new Date().toISOString(),
@@ -56,8 +59,8 @@ export class BillingPresenter {
       customerName: inv.customerName,
       customerEmail: inv.customerEmail,
       items,
-      subtotal: inv.subtotalVnd ?? inv.subtotal ?? (amount * 0.9),
-      tax: inv.taxAmountVnd ?? inv.tax ?? (amount * 0.1),
+      subtotal: money.subtotalVnd,
+      tax: money.taxAmountVnd,
       downloadUrl: `/api/v1/billing/invoices/${inv.id || inv._id}/receipt.pdf`,
       createdAt: inv.createdAt,
     };
@@ -68,10 +71,7 @@ export class BillingPresenter {
   }
 
   static toInvoiceDetailResponse(inv: any) {
-    const subtotal = inv.amountVnd || 0;
-    const taxRate = inv.taxRate ?? 0.1;
-    const taxAmount = inv.taxAmountVnd ?? Math.round(subtotal * taxRate);
-    const totalAmount = inv.totalAmountVnd ?? (subtotal + taxAmount);
+    const money = invoiceFinancials(inv);
 
     return {
       ...this.toInvoiceResponse(inv),
@@ -80,19 +80,9 @@ export class BillingPresenter {
       userId: inv.userId,
       customerName: inv.customerName || 'Enterprise Customer',
       customerEmail: inv.customerEmail || 'enterprise@company.com',
-      currency: 'VND',
-      subtotalVnd: subtotal,
-      taxRate,
-      taxAmountVnd: taxAmount,
-      totalAmountVnd: totalAmount,
-      lineItems: inv.lineItems || [
-        {
-          description: `${inv.planName || 'Modernization'} (${inv.planTier || 'ENTERPRISE'}) License`,
-          quantity: 1,
-          unitPriceVnd: subtotal,
-          amountVnd: subtotal,
-        },
-      ],
+      ...money,
+      taxRate: money.vatRate === undefined ? undefined : money.vatRate / 100,
+      lineItems: inv.lineItems || inv.items || [],
       paymentDetails: inv.paymentDetails,
       downloadUrl: `/api/v1/billing/invoices/${inv.id}/receipt.pdf`,
     };
