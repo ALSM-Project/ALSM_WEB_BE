@@ -68,7 +68,8 @@ jobs:
           mkdir -p release
 
           if git ls-files | grep -Ei \
-            '(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.(pem|p12|pfx|key))$'; then
+            '(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.(pem|p12|pfx|key))$' | \
+            grep -Eiv '(^|/)\.env(\.[^/]*)?\.example$'; then
             echo "::error::Potential secret file tracked in repository"
             exit 1
           fi
