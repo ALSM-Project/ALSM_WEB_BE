@@ -21,11 +21,14 @@ interface TestRecord {
   createdAt: Date;
 }
 
-describe('Keyset Pagination MongoDB Integration & Explain Stats', () => {
+// Opt in only against a disposable local database. Never use the application URI.
+const uri = process.env.KEYSET_TEST_MONGODB_URI;
+const integration = uri ? describe : describe.skip;
+
+integration('Keyset Pagination MongoDB Integration & Explain Stats', () => {
   let conn: Connection;
   let TestModel: mongoose.Model<TestRecord>;
-  const dbName = `alsm_keyset_test_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-  const mongoUri = `mongodb://127.0.0.1:27017/${dbName}`;
+  const mongoUri = uri || `mongodb://127.0.0.1:27017/alsm_keyset_test_${Date.now()}`;
 
   beforeAll(async () => {
     conn = await mongoose
