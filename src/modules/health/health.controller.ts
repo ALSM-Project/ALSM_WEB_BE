@@ -13,8 +13,26 @@ export class HealthController {
     private readonly config: ConfigService,
   ) {}
 
+  @Get('live')
+  live(): { status: string } {
+    return { status: 'ok' };
+  }
+
+  @Get('ready')
+  async ready(): Promise<{
+    status: string;
+    environment: string;
+    services: { mongodb: string; redis: string };
+  }> {
+    return this.health();
+  }
+
   @Get()
-  async health(): Promise<{ status: string; services: { mongodb: string; redis: string } }> {
+  async health(): Promise<{
+    status: string;
+    environment: string;
+    services: { mongodb: string; redis: string };
+  }> {
     const mongodb = this.mongo.readyState === 1 ? 'up' : 'down';
     let redis = 'down';
     const client = new Redis({
@@ -36,11 +54,12 @@ export class HealthController {
       client.disconnect();
     }
 
-    const isDev = process.env.NODE_ENV !== 'production';
-    const status = mongodb === 'up' && (redis === 'up' || isDev) ? 'ok' : 'degraded';
-    const body = { status, services: { mongodb, redis } };
+    const appEnv = this.config.get<string>('APP_ENV') || process.env.APP_ENV || process.env.NODE_ENV || 'development';
+    const isStrictEnv = process.env.NODE_ENV === 'production' || appEnv === 'staging' || appEnv === 'production';
+    const status = mongodb === 'up' && (redis === 'up' || !isStrictEnv) ? 'ok' : 'degraded';
+    const body = { status, environment: appEnv, services: { mongodb, redis } };
 
-    if (mongodb === 'down' || (!isDev && redis === 'down')) {
+    if (mongodb === 'down' || (isStrictEnv && redis === 'down')) {
       throw new ServiceUnavailableException({
         code: 'DEPENDENCY_UNAVAILABLE',
         message: 'One or more essential dependencies are unavailable',

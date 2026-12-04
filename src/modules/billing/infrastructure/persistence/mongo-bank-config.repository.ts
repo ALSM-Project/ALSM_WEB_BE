@@ -1,8 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { BankConfigProps, IBankConfigRepository } from '../../domain/billing.repository.interface';
-import { DEFAULT_BANK_CONFIG } from '../../domain/billing.types';
 import { BankConfig, BankConfigDocument } from '../bank-config.schema';
 
 @Injectable()
@@ -20,46 +19,37 @@ export class MongoBankConfigRepository implements IBankConfigRepository {
       accountNumber: doc.accountNumber,
       accountName: doc.accountName,
       isActive: doc.isActive,
+      approvedBy: doc.approvedBy,
+      approvedAt: doc.approvedAt,
     };
   }
 
   async getActiveConfig(): Promise<BankConfigProps> {
-    let doc = await this.model.findOne({ isActive: { $ne: false } }).exec();
+    if ((await this.model.countDocuments({ isActive: { $ne: false } }).exec()) > 1) {
+      throw new ServiceUnavailableException(
+        'Multiple receiving bank configurations require administrator reconciliation.',
+      );
+    }
+    const doc = await this.model.findOne({ isActive: { $ne: false } }).exec();
     if (!doc) {
-      doc = await this.model.create({
-        ...DEFAULT_BANK_CONFIG,
-        isActive: true,
+      throw new ServiceUnavailableException({
+        code: 'BANK_CONFIG_NOT_CONFIGURED',
+        message: 'An administrator must confirm the receiving bank configuration.',
       });
     }
     return this.toDomain(doc);
   }
 
-  async seedDefaults(defaultConfig: BankConfigProps): Promise<void> {
-    const count = await this.model.countDocuments().exec();
-    if (count === 0) {
-      await this.model.create({
-        bankId: defaultConfig.bankId,
-        bankName: defaultConfig.bankName,
-        accountNumber: defaultConfig.accountNumber,
-        accountName: defaultConfig.accountName,
-        isActive: true,
-      });
-    } else {
-      // Ensure STK 0899886249 is saved if previous document had old dummy account
-      const existing = await this.model.findOne({ isActive: true }).exec();
-      if (existing && existing.accountNumber !== defaultConfig.accountNumber) {
-        existing.accountNumber = defaultConfig.accountNumber;
-        existing.bankId = defaultConfig.bankId;
-        existing.bankName = defaultConfig.bankName;
-        existing.accountName = defaultConfig.accountName;
-        await existing.save();
-      }
-    }
+  async seedDefaults(_defaultConfig: BankConfigProps): Promise<void> {
+    // Never seed or overwrite receiving accounts. An administrator must confirm them.
   }
 
   async updateConfig(props: Partial<BankConfigProps>): Promise<BankConfigProps> {
+    if (await this.model.countDocuments({ isActive: { $ne: false } }).exec() > 1) {
+      throw new ConflictException('Multiple receiving bank configurations require administrator reconciliation.');
+    }
     const doc = await this.model
-      .findOneAndUpdate({ isActive: true }, { $set: props }, { new: true, upsert: true })
+      .findOneAndUpdate({ isActive: { $ne: false } }, { $set: props }, { new: true, upsert: true })
       .exec();
     return this.toDomain(doc);
   }

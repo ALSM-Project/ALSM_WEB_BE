@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { RbacService } from './rbac.service';
@@ -29,22 +29,15 @@ export class RbacSeedService implements OnApplicationBootstrap {
       (await this.rbacService.getPermissions()).map((p) => [p.key, p]),
     );
     // 1. System Roles
-    await this.ensureRole('SYSTEM_ADMIN', 'Platform Admin', 'Platform administrator with unrestricted access', true);
     await this.ensureRole('ADMIN', 'Platform Administrator', 'Platform administrator with unrestricted access', true);
     await this.ensureRole('TEAM_LEAD', 'Team Lead', 'Internal team lead managing staff, conversions, and operations', true);
     await this.ensureRole('SALES_MANAGER', 'Sales Manager', 'Sales manager managing leads, quotes, and commercial metrics', true);
-    await this.ensureRole('SALES_VP', 'VP of Sales', 'Executive reviewer for discounts above Sales Manager authority', true);
     await this.ensureRole('INTERNAL_SALES', 'Internal Sales', 'Internal sales representative managing quotes and client leads', true);
     await this.ensureRole('INTERNAL_SUPPORT', 'Internal Support', 'Customer and operational support staff', true);
     await this.ensureRole('CONVERSION_STAFF', 'Conversion Staff', 'Modernization and conversion execution staff', true);
-    await this.ensureRole('SALES_REP', 'Sales Representative', 'Sales executive legacy alias', true);
     await this.ensureRole('ENTERPRISE_MEMBER', 'Enterprise Member', 'Enterprise client member', true);
     await this.ensureRole('PARTNER', 'Partner User', 'External partner organization representative with read-only modernization access', true);
     await this.ensureRole('ORGANIZATION_OWNER', 'Organization Owner', 'Enterprise partner owner with full workspace and organization governance rights', true);
-    await this.ensureRole('PROJECT_MANAGER', 'Project Manager', 'Partner project manager overseeing projects, files, and deliveries', true);
-    await this.ensureRole('DEVELOPER', 'Developer', 'Technical modernize engineer managing code conversions and results', true);
-    await this.ensureRole('VIEWER', 'Viewer', 'Read-only viewer for modernization projects and deliverables', true);
-    await this.ensureRole('ORGANIZATION_MEMBER', 'Organization Member', 'Standard enterprise client organization member', true);
 
     // 2. Authoritative Permission Catalog
     // Users & Access
@@ -64,6 +57,18 @@ export class RbacSeedService implements OnApplicationBootstrap {
     await this.ensurePermission('billing.quotes.manage', 'Manage Enterprise Quotes', 'billing', 'Approve or update enterprise quote requests');
     await this.ensurePermission('billing.usage.view', 'View Usage', 'billing', 'View organization usage stats and quotas');
     await this.ensurePermission('billing.invoices.view', 'View Invoices', 'billing', 'View historical invoices and billing records');
+    await this.ensurePermission(
+      'billing.payments.confirm',
+      'Confirm invoice payments',
+      'billing',
+      'Verify payment and authorize contract activation',
+    );
+    await this.ensurePermission(
+      'billing.payments.configure',
+      'Manage receiving bank',
+      'billing',
+      'Approve the company receiving bank configuration',
+    );
     // Conversions
     await this.ensurePermission('conversions.view', 'View Conversions', 'conversions', 'View conversion projects and queue');
     await this.ensurePermission('conversions.queue.view', 'View Conversion Queue', 'conversions', 'View queue and conversion job items');
@@ -207,6 +212,9 @@ export class RbacSeedService implements OnApplicationBootstrap {
     await this.ensurePermission('conversations.view', 'View Conversations', 'communication', 'View communication threads and project dialogues');
     await this.ensurePermission('conversations.create', 'Create Conversation', 'communication', 'Initiate project communication threads');
     await this.ensurePermission('support_requests.create', 'Create Support Request', 'support', 'Submit operational and conversion support tickets');
+    await this.ensurePermission('feedback.view', 'View Support Feedback', 'support', 'Review customer feedback and ratings');
+    await this.ensurePermission('feedback.manage', 'Manage Support Feedback', 'support', 'Update status and notes on customer feedback');
+    await this.ensurePermission('feedback.summary.view', 'View Feedback Summary', 'support', 'View aggregated feedback ratings and analytics');
 
     // 3. Grant Permissions to System Roles
     const allCatalogPermissionKeys = [
@@ -265,6 +273,9 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'organizations.impersonate',
       'organizations.view',
       'organizations.manage',
+      'feedback.view',
+      'feedback.manage',
+      'feedback.summary.view',
       'organizations.delete',
       'company_profile.view',
       'company_profile.manage',
@@ -300,7 +311,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.download',
     ];
 
-    await this.grantRolePermissions('SYSTEM_ADMIN', allCatalogPermissionKeys);
     await this.grantRolePermissions('ADMIN', allCatalogPermissionKeys);
 
     await this.grantRolePermissions('TEAM_LEAD', [
@@ -365,18 +375,11 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'sales.discounts.view',
       'sales.discounts.approve',
       'sales.discounts.reject',
+      'sales.discounts.executive.review',
       'meetings.create',
       'meetings.view',
       'partner.view',
       'partner_project.view',
-    ]);
-
-    await this.grantRolePermissions('SALES_VP', [
-      'sales.discounts.view',
-      'sales.discounts.executive.review',
-      'sales.reports.view',
-      'sales.team-performance.view',
-      'sales.contracts.review',
     ]);
 
     await this.grantRolePermissions('INTERNAL_SALES', [
@@ -414,6 +417,10 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_project.view',
       'partner_project.view_progress',
       'conversion_result.view',
+      'conversations.view',
+      'conversations.create',
+      'feedback.view',
+      'feedback.manage',
     ]);
 
     await this.grantRolePermissions('CONVERSION_STAFF', [
@@ -442,14 +449,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'conversion_result.view_generated_code',
       'conversion_result.export',
       'conversion_result.notify_partner',
-    ]);
-
-    await this.grantRolePermissions('SALES_REP', [
-      'billing.quotes.manage',
-      'billing.usage.view',
-      'sales.discounts.view',
-      'meetings.create',
-      'meetings.view',
     ]);
 
     await this.grantRolePermissions('ENTERPRISE_MEMBER', [
@@ -507,94 +506,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.download',
     ]);
 
-    await this.grantRolePermissions('PROJECT_MANAGER', [
-      'organization.view',
-      'organization.members.view',
-      'projects.view',
-      'projects.create',
-      'projects.update',
-      'projects.members.manage',
-      'project_files.view',
-      'project_files.upload',
-      'project_files.download',
-      'conversion.execute',
-      'conversion.view',
-      'conversion.history.view',
-      'conversion.results.view',
-      'conversion_requests.view',
-      'conversion_requests.create',
-      'conversion_requests.update',
-      'project_progress.view',
-      'project_deliverables.view',
-      'project_deliverables.download',
-      'service_usage.view',
-      'quotas.view',
-      'conversations.view',
-      'conversations.create',
-      'meetings.view',
-      'meetings.create',
-      'support_requests.create',
-      'partner_portal.dashboard.view',
-      'partner_portal.project.view',
-      'partner_portal.download',
-    ]);
-
-    await this.grantRolePermissions('DEVELOPER', [
-      'organization.view',
-      'projects.view',
-      'project_files.view',
-      'project_files.upload',
-      'project_files.download',
-      'conversion.execute',
-      'conversion.view',
-      'conversion.history.view',
-      'conversion.results.view',
-      'conversion_requests.view',
-      'project_progress.view',
-      'project_deliverables.download',
-      'service_usage.view',
-      'conversations.view',
-      'meetings.view',
-      'support_requests.create',
-      'partner_portal.dashboard.view',
-      'partner_portal.project.view',
-      'partner_portal.download',
-    ]);
-
-    await this.grantRolePermissions('VIEWER', [
-      'organization.view',
-      'projects.view',
-      'project_files.view',
-      'project_files.download',
-      'conversion.view',
-      'conversion.history.view',
-      'conversion.results.view',
-      'project_progress.view',
-      'project_deliverables.view',
-      'project_deliverables.download',
-      'service_usage.view',
-      'conversations.view',
-      'meetings.view',
-      'partner_portal.dashboard.view',
-      'partner_portal.project.view',
-      'partner_portal.download',
-    ]);
-
-    await this.grantRolePermissions('ORGANIZATION_MEMBER', [
-      'organization.view',
-      'projects.view',
-      'project_files.view',
-      'project_files.download',
-      'conversion.view',
-      'conversion.results.view',
-      'service_usage.view',
-      'conversations.view',
-      'meetings.view',
-      'partner_portal.dashboard.view',
-      'partner_portal.project.view',
-      'partner_portal.download',
-    ]);
-
     await this.grantRolePermissions('PARTNER', [
       'partner.view',
       'partner_project.view',
@@ -623,7 +534,13 @@ export class RbacSeedService implements OnApplicationBootstrap {
     }).exec();
 
     if (!existing) {
+      try {
       await this.rbacService.createRole(normalizedKey, name, description, isSystem);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && (error as { code?: number }).code !== 11000)
+          throw error;
+        if (!(await this.roleModel.findOne({ $or: [{ id: normalizedKey }] }).exec())) throw error;
+      }
       this.logger.log(`Seeded role ${normalizedKey}`);
     } else if (isSystem && !existing.isSystem) {
       // Ensure system role flag is enforced in database
@@ -640,7 +557,14 @@ export class RbacSeedService implements OnApplicationBootstrap {
     const normalizedKey = key.trim().toLowerCase().replace(/\s+/g, '.');
     const existing = this.existingPermissions.get(normalizedKey) ?? this.existingPermissions.get(key);
     if (!existing) {
+      try {
       await this.rbacService.createPermission(normalizedKey, label, group, description);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && (error as { code?: number }).code !== 11000)
+          throw error;
+        if (!(await this.rbacService.getPermissions()).some((p) => p.key === normalizedKey))
+          throw error;
+      }
       this.existingPermissions.set(normalizedKey, { label, group, description });
       this.logger.log(`Seeded permission ${normalizedKey}`);
     } else {
@@ -649,10 +573,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
   }
 
   private async grantRolePermissions(roleId: string, permissionKeys: string[]): Promise<void> {
-    const current = await this.rbacService.getRolePermissions(roleId);
-    const missing = permissionKeys.filter((k) => !current.includes(k));
-    if (missing.length > 0) {
-      await this.rbacService.updateRolePermissions(roleId, [...current, ...missing]);
-    }
+    await this.rbacService.ensureRolePermissions(roleId, permissionKeys);
   }
 }

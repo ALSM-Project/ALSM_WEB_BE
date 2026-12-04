@@ -67,6 +67,7 @@ export class MongoRbacRepository implements IRbacRepository {
     description: string;
     isSystem: boolean;
   }): Promise<IRole> {
+    await this.roleModel.init();
     const created = new this.roleModel(data);
     const saved = await created.save();
     const ts = saved as unknown as TimestampsDoc;
@@ -78,6 +79,24 @@ export class MongoRbacRepository implements IRbacRepository {
       createdAt: ts.createdAt,
       updatedAt: ts.updatedAt,
     };
+  }
+
+  async ensureRolePermissions(roleId: string, keys: string[]): Promise<void> {
+    await this.rolePermissionModel.init();
+    for (const permissionKey of new Set(keys)) {
+      const filter = { roleId, permissionKey };
+      try {
+        await this.rolePermissionModel
+          .updateOne(filter, { $setOnInsert: filter }, { upsert: true })
+          .exec();
+      } catch (error) {
+        if (
+          (error as { code?: number }).code !== 11000 ||
+          !(await this.rolePermissionModel.exists(filter))
+        )
+          throw error;
+      }
+    }
   }
 
   async updateRole(
@@ -151,6 +170,7 @@ export class MongoRbacRepository implements IRbacRepository {
     group: string;
     description: string;
   }): Promise<IPermission> {
+    await this.permissionModel.init();
     const created = new this.permissionModel(data);
     const saved = await created.save();
     const ts = saved as unknown as TimestampsDoc;

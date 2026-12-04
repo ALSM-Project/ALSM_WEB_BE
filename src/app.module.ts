@@ -1,5 +1,6 @@
 import { MeetingRequest, MeetingRequestSchema } from './modules/meetings/infrastructure/meeting-request.schema';
 import { MeetingRequestService } from './modules/meetings/application/meeting-request.service';
+import { CustomerMeetingsService } from './modules/meetings/application/customer-meetings.service';
 import { MeetingRequestController } from './modules/meetings/presentation/meeting-request.controller';
 import { TaxLookupController } from './modules/organizations/presentation/tax-lookup.controller';
 import { OrganizationMembersController } from './modules/organizations/presentation/organization-members.controller';
@@ -98,6 +99,7 @@ import { ActivateCrmLeadService } from './modules/crm/application/activate-crm-l
 import { ReviewDiscountService } from './modules/crm/application/review-discount.service';
 import { AdminModule } from './modules/admin/admin.module';
 import { BankAccountModule } from './modules/bank-accounts/bank-account.module';
+import { SupportEngagementModule } from './modules/support-engagement/support-engagement.module';
 import { WorkforceModule } from './modules/workforce/workforce.module';
 
 import { CurrentSessionGuard } from './shared/security/current-session.guard';
@@ -398,6 +400,7 @@ import { Payment, PaymentSchema } from './modules/billing/infrastructure/payment
 import { Plan, PlanSchema } from './modules/billing/infrastructure/plan.schema';
 import { BankConfig, BankConfigSchema } from './modules/billing/infrastructure/bank-config.schema';
 import { BillingService } from './modules/billing/application/billing.service';
+import { InvoicePaymentService } from './modules/billing/application/invoice-payment.service';
 import { PaymentService } from './modules/billing/application/payment.service';
 import { UsageService } from './modules/billing/application/usage.service';
 import { BillingController } from './modules/billing/presentation/billing.controller';
@@ -521,6 +524,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     AdminModule,
     BankAccountModule,
     WorkforceModule,
+    SupportEngagementModule,
   ],
   controllers: [
     SalesController,
@@ -583,7 +587,10 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     RegisterProspectService,
     AcceptContractInvitationService,
     { provide: CONTRACT_AGGREGATE_REPOSITORY, useClass: MongoContractAggregateRepository },
-    { provide: CONTRACT_NOTIFICATION_EMAIL_OUTBOX_REPOSITORY, useClass: MongoContractNotificationEmailOutboxRepository },
+    {
+      provide: CONTRACT_NOTIFICATION_EMAIL_OUTBOX_REPOSITORY,
+      useClass: MongoContractNotificationEmailOutboxRepository,
+    },
     ContractNotificationEmailOutboxWorker,
     { provide: CONTRACT_AGGREGATE_UNIT_OF_WORK, useClass: MongoContractAggregateUnitOfWork },
     ContractAggregateService,
@@ -788,6 +795,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     MongoErrorLogRepository,
     ConversionWorkerRunner,
     BillingService,
+    InvoicePaymentService,
     PaymentService,
     UsageService,
     PendingPaymentCheckJob,
@@ -805,7 +813,10 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     { provide: SESSION_REPOSITORY, useClass: MongoSessionRepository },
     { provide: AUDIT_REPOSITORY, useClass: MongoAuditRepository },
     { provide: PROJECT_REPOSITORY, useClass: MongoProjectRepository },
-    { provide: RESOURCE_TRANSFER_REQUEST_REPOSITORY, useClass: MongoResourceTransferRequestRepository },
+    {
+      provide: RESOURCE_TRANSFER_REQUEST_REPOSITORY,
+      useClass: MongoResourceTransferRequestRepository,
+    },
     ResourceTransferApprovalService,
     { provide: CONVERSION_JOB_REPOSITORY, useClass: MongoConversionJobRepository },
     {
@@ -828,6 +839,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     ListMeetingsService,
     ManageMeetingService,
     MeetingRequestService,
+    CustomerMeetingsService,
     OrganizationUsageService,
     TaxIdLookupAdapter,
     { provide: TAX_LOOKUP_PROVIDER, useClass: TaxIdLookupAdapter },

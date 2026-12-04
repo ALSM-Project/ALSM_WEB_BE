@@ -46,6 +46,7 @@ export interface InvoiceProps {
   taxAmountVnd?: number;
   amountVnd: number;
   currency?: string;
+  totalAmountVnd?: number;
   status: InvoiceStatus;
   billingPeriodStart: Date;
   billingPeriodEnd: Date;
@@ -158,6 +159,8 @@ export interface BankConfigProps {
   accountNumber: string;
   accountName: string;
   isActive?: boolean;
+  approvedBy?: string;
+  approvedAt?: Date;
 }
 
 export interface IPlanRepository {

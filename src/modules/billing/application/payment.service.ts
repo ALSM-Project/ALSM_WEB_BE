@@ -1,17 +1,20 @@
-import { Inject, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleInit,
+} from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ModuleRef } from '@nestjs/core';
 import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
 import { EnterpriseContractService } from '../../crm/application/enterprise-contract.service';
 import { ConfigService } from '@nestjs/config';
-import {
-  CassoTransaction,
-  DEFAULT_BANK_CONFIG,
-  PaymentStatus,
-  PlanTier,
-} from '../domain/billing.types';
+import { CassoTransaction, PaymentStatus, PlanTier } from '../domain/billing.types';
 import { BillingService } from './billing.service';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import {
   BANK_CONFIG_REPOSITORY,
   IBankConfigRepository,
@@ -79,11 +82,6 @@ export class PaymentService implements OnModuleInit {
   }
 
   async onModuleInit() {
-    try {
-      await this.bankConfigRepo.seedDefaults(DEFAULT_BANK_CONFIG);
-    } catch (err) {
-      this.logger.error('Failed to seed payment bank config in MongoDB:', err);
-    }
 
     // ─── START AUTOMATIC CASSO BANK TRANSACTION SYNC (Every 1 minute = 60000ms) ───
     const cassoKey = this.configService.get<string>('CASSO_API_KEY');
@@ -102,6 +100,12 @@ export class PaymentService implements OnModuleInit {
   async syncCassoTransactions(force = false) {
     const cassoApiKey = this.configService.get<string>('CASSO_API_KEY');
     if (!cassoApiKey || this.isSyncingCasso) return { synced: 0, matched: 0 };
+
+    try {
+      await this.requireApprovedBank();
+    } catch {
+      return { synced: 0, matched: 0, reason: 'BANK_CONFIRMATION_REQUIRED' };
+    }
 
     // Throttle calls to minimum 15 seconds unless forced
     const now = Date.now();
@@ -180,29 +184,58 @@ export class PaymentService implements OnModuleInit {
 
   // ─── Bank Config Get / Update ─────────────────────────────
 
+  private async requireApprovedBank() { // 72 hours expiry (bỏ giới hạn 15 phút)
+
+    // Fetch active bank account configuration from MongoDB
+    const bank = await this.bankConfigRepo.getActiveConfig();
+    if (
+      !bank.approvedAt ||
+      !bank.approvedBy ||
+      !/^\d{6}$/.test(bank.bankId) ||
+      !/^\d{4,34}$/.test(bank.accountNumber) ||
+      !bank.accountName
+    ) {
+      throw new ForbiddenException('Receiving bank account must be confirmed by an administrator.');
+    }
+    return bank;
+  }
+
+  // ─── Bank Config Get / Update ─────────────────────────────
+
   async getBankConfig() {
     return this.bankConfigRepo.getActiveConfig();
   }
 
-  async updateBankConfig(props: Partial<BankConfigProps>) {
-    return this.bankConfigRepo.updateConfig(props);
+  async updateBankConfig(props: Partial<BankConfigProps>, actorUserId?: string) {
+    const permissions = actorUserId
+      ? await this.moduleRef
+          .get(EffectivePermissionsService, { strict: false })
+          .getEffectivePermissions(actorUserId)
+      : [];
+    if (!actorUserId || !permissions.includes('billing.payments.configure'))
+      throw new ForbiddenException('Receiving bank configuration permission is required.');
+    return this.bankConfigRepo.updateConfig({
+      bankId: props.bankId,
+      bankName: props.bankName,
+      accountNumber: props.accountNumber,
+      accountName: props.accountName,
+      isActive: true,
+      approvedBy: actorUserId,
+      approvedAt: new Date(),
+    });
   }
 
   // ─── Casso Webhook Validation ─────────────────────────────
 
-  validateCassoWebhook(authHeader?: string, secureToken?: string, isTestCall = false): boolean {
+  validateCassoWebhook(authHeader?: string, secureToken?: string, _isTestCall = false): boolean {
     const expectedKey = this.configService.get<string>('CASSO_API_KEY');
-    if (!expectedKey) return true; // dev mode default
+    if (!expectedKey) return false; // dev mode default
 
     const candidate = (secureToken || authHeader || '').replace(/^Apikey\s+/i, '').trim();
     const cleanExpected = expectedKey.replace(/[\r\n\s]/g, '').trim();
     const cleanCandidate = candidate.replace(/[\r\n\s]/g, '').trim();
 
     if (cleanCandidate && cleanCandidate === cleanExpected) {
-      return true;
-    }
-
-    if (isTestCall) {
       return true;
     }
 
@@ -225,11 +258,9 @@ export class PaymentService implements OnModuleInit {
     const expiresAt = new Date(Date.now() + 72 * 60 * 60 * 1000); // 72 hours expiry (bỏ giới hạn 15 phút)
 
     // Fetch active bank account configuration from MongoDB
-    const bank = await this.bankConfigRepo.getActiveConfig();
-    const addInfo = encodeURIComponent(referenceCode);
-    const accountName = encodeURIComponent(bank.accountName);
+    const bank = await this.requireApprovedBank();
     const qrDataUrl = await generateCleanBankQrDataUrl({
-      bankBin: bank.bankId || '970422',
+      bankBin: bank.bankId,
       accountNumber: bank.accountNumber,
       accountName: bank.accountName,
       amount: amountVnd,
@@ -295,6 +326,7 @@ export class PaymentService implements OnModuleInit {
     clientIp?: string,
     headers?: Record<string, string>,
   ) {
+    await this.requireApprovedBank();
     let matchedCount = 0;
     const matchedDetails: any[] = [];
     let processingError: string | undefined;
@@ -350,7 +382,9 @@ export class PaymentService implements OnModuleInit {
         // 2. Check for Enterprise Contracts or Contract Invoices
         if (!isTxMatched) {
           try {
-            const enterpriseContractService = this.moduleRef.get(EnterpriseContractService, { strict: false });
+            const enterpriseContractService = this.moduleRef.get(EnterpriseContractService, {
+              strict: false,
+            });
             if (enterpriseContractService) {
               let rawRef: string | null = null;
 
@@ -385,10 +419,10 @@ export class PaymentService implements OnModuleInit {
               }
 
               if (rawRef) {
-                const confirmRes = await enterpriseContractService.confirmContractPayment(
+                const confirmRes = await enterpriseContractService.confirmBankTransfer(
                   rawRef,
-                  { note: `Auto-reconciled via Casso Bank Webhook (TxID: ${tx.id}, Amount: ${tx.amount} VND)` },
-                  'CASSO_WEBHOOK',
+                  tx.amount,
+                  String(tx.id),
                 );
                 if (confirmRes?.success) {
                   matchedCount++;
@@ -416,10 +450,10 @@ export class PaymentService implements OnModuleInit {
       id: Math.random().toString(36).substring(2, 10),
       timestamp: new Date().toISOString(),
       clientIp,
-      headers: headers ? { 'secure-token': headers['secure-token'], 'authorization': headers['authorization'] } : undefined,
+      headers: headers ? { providerAuthenticated: true } : undefined,
       transactionsCount: transactions.length,
       matchedCount,
-      transactions: transactions.map(t => ({ id: t.id, amount: t.amount, desc: t.description })),
+      transactions: transactions.map((t) => ({ id: t.id, amount: t.amount, desc: t.description })),
       matchedDetails,
       error: processingError,
     };

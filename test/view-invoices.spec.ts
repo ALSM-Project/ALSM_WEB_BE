@@ -304,12 +304,12 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
       expect(detail.id).toBe(mockInvoiceId);
       expect(detail.invoiceNumber).toBe('INV-2026-0001');
       expect(detail.amountVnd).toBe(150000000);
-      expect(detail.subtotalVnd).toBe(150000000);
-      expect(detail.taxAmountVnd).toBe(15000000); // 10% VAT
-      expect(detail.totalAmountVnd).toBe(165000000);
-      expect(detail.lineItems.length).toBeGreaterThan(0);
+      expect(detail.subtotalVnd).toBeUndefined();
+      expect(detail.taxAmountVnd).toBeUndefined();
+      expect(detail.totalAmountVnd).toBe(150000000);
+      expect(detail.lineItems).toEqual([]);
       expect(detail.paymentDetails).toBeDefined();
-      expect(detail.paymentDetails?.bankName).toContain('MB Bank');
+      expect(detail.paymentDetails?.status).toBe('UNAVAILABLE');
     });
 
     it('should reject non-member with 403 ForbiddenException', async () => {

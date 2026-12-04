@@ -5,10 +5,19 @@ services:
     env_file:
       - .env
     environment:
-      - REDIS_HOST=redis
+      REDIS_HOST: redis
+      # Dedicated worker container handles conversion & AI validation jobs;
+      # keep queue producer enabled in API while disabling in-process worker runners.
+      CONVERSION_WORKER_ENABLED: "true"
+      VALIDATION_WORKER_ENABLED: "true"
+      DISABLE_IN_PROCESS_WORKERS: "true"
+      STORAGE_ROOT: /app/storage
 
     ports:
       - "3000:${PORT:-3000}"
+
+    volumes:
+      - storage_data:/app/storage
 
     depends_on:
       redis:
@@ -26,7 +35,19 @@ services:
     env_file:
       - .env
     environment:
-      - REDIS_HOST=redis
+      REDIS_HOST: redis
+      CONVERSION_WORKER_ENABLED: "true"
+      VALIDATION_WORKER_ENABLED: "true"
+      STORAGE_ROOT: /app/storage
+      PYTHON_EXECUTABLE: python3
+      TOOL_CONVERT_DIR: /app/tools/convert2fe
+      JAVA_EXECUTABLE: java
+      TOOL2JAVA_JAR_PATH: /app/tools/cobol2java/akaBatch-1.0.jar
+
+    volumes:
+      - storage_data:/app/storage
+      - ../ALSM_TOOL/py/convert2fe:/app/tools/convert2fe:ro
+      - ../ALSM_TOOL_BE/target:/app/tools/cobol2java:ro
 
     depends_on:
       redis:
@@ -57,3 +78,4 @@ services:
 
 volumes:
   redis_data:
+  storage_data:

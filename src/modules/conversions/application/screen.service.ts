@@ -1,8 +1,12 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import * as fs from 'fs';
+import * as path from 'path';
 import { ScreenDocument, ScreenSourceType, ScreenStatus } from '../infrastructure/screen.schema';
 import { ConversionJob, ConversionJobDocument } from '../infrastructure/conversion-job.schema';
+import { OrganizationContextService } from '../../organizations/application/organization-context.service';
+import { ProjectService } from '../../projects/application/project.service';
 
 export interface UploadedFileItem {
   originalname: string;
@@ -17,9 +21,22 @@ export class ScreenService {
     private readonly screenModel: Model<ScreenDocument>,
     @InjectModel(ConversionJob.name)
     private readonly conversionJobModel: Model<ConversionJobDocument>,
+    private readonly organizationContext: OrganizationContextService,
+    private readonly projects: ProjectService,
   ) {}
 
-  async getScreensByProject(projectId: string) {
+  private async assertProjectAccess(
+    projectId: string,
+    userId?: string,
+    organizationHeader?: string,
+  ): Promise<void> {
+    if (!userId) return;
+    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    await this.projects.getForOrganization(projectId, organization.id);
+  }
+
+  async getScreensByProject(projectId: string, userId?: string, organizationHeader?: string) {
+    await this.assertProjectAccess(projectId, userId, organizationHeader);
     const screens = await this.screenModel.find({ projectId }).sort({ createdAt: -1 }).exec();
 
     // Check completed conversion jobs
@@ -74,7 +91,7 @@ export class ScreenService {
       .exec();
   }
 
-  async getScreenById(screenId: string) {
+  async getScreenById(screenId: string, userId?: string, organizationHeader?: string) {
     let screen: ScreenDocument | null = null;
     if (Types.ObjectId.isValid(screenId)) {
       screen = await this.screenModel.findById(screenId).exec();
@@ -93,6 +110,9 @@ export class ScreenService {
         code: 'SCREEN_NOT_FOUND',
         message: `Screen with identifier ${screenId} was not found`,
       });
+    }
+    if (screen.projectId) {
+      await this.assertProjectAccess(screen.projectId, userId, organizationHeader);
     }
 
     const docCleanName = screen.name ? screen.name.replace(/\.(bms|dspf|cob|cbl|cpy)$/i, '') : '';
@@ -114,6 +134,69 @@ export class ScreenService {
     }
 
     return this.toResponseDto(screen);
+  }
+
+  async getScreenSource(screenId: string, userId?: string, organizationHeader?: string) {
+    let screen: ScreenDocument | null = null;
+    if (Types.ObjectId.isValid(screenId)) {
+      screen = await this.screenModel.findById(screenId).exec();
+    }
+    if (!screen) {
+      const clean = screenId.replace(/\.(bms|dspf|cob|cbl|cpy)$/i, '');
+      const nameRegex = new RegExp(`^${clean}(\\.(bms|dspf|cob|cbl|cpy))?$`, 'i');
+      screen = await this.screenModel
+        .findOne({
+          $or: [{ name: screenId }, { name: nameRegex }, { inputReference: screenId }],
+        })
+        .exec();
+    }
+    if (!screen) {
+      throw new NotFoundException({
+        code: 'SCREEN_NOT_FOUND',
+        message: `Screen with identifier ${screenId} was not found`,
+      });
+    }
+    if (screen.projectId) {
+      await this.assertProjectAccess(screen.projectId, userId, organizationHeader);
+    }
+
+    let sourceContent = (screen as any).content || '';
+    if (!sourceContent) {
+      const storageRoot = path.resolve(process.env.STORAGE_ROOT || './storage');
+      if (screen.inputReference) {
+        const directPath = path.join(storageRoot, screen.inputReference, screen.name);
+        if (fs.existsSync(directPath)) {
+          sourceContent = fs.readFileSync(directPath, 'utf8');
+        }
+      }
+      if (!sourceContent && screen.projectId) {
+        const projDir = path.join(storageRoot, 'sources', screen.projectId);
+        if (fs.existsSync(projDir)) {
+          const findFile = (dir: string): string | null => {
+            const entries = fs.readdirSync(dir, { withFileTypes: true });
+            for (const entry of entries) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                const found = findFile(full);
+                if (found) return found;
+              } else if (entry.isFile() && entry.name.toLowerCase() === screen.name.toLowerCase()) {
+                return fs.readFileSync(full, 'utf8');
+              }
+            }
+            return null;
+          };
+          sourceContent = findFile(projDir) || '';
+        }
+      }
+    }
+
+    return {
+      screenId: screen._id.toString(),
+      name: screen.name,
+      sourceType: screen.sourceType,
+      content: sourceContent,
+      linesOfCode: sourceContent ? sourceContent.split('\n').length : 0,
+    };
   }
 
   async uploadConversionSources(projectId: string, files: UploadedFileItem[]) {
@@ -148,23 +231,31 @@ export class ScreenService {
     };
   }
 
-  async deleteScreen(projectId: string, screenId: string) {
+  async deleteScreen(
+    projectId: string,
+    screenId: string,
+    userId?: string,
+    organizationHeader?: string,
+  ) {
+    await this.assertProjectAccess(projectId, userId, organizationHeader);
     let screen: ScreenDocument | null = null;
     if (Types.ObjectId.isValid(screenId)) {
-      screen = await this.screenModel.findById(screenId).exec();
+      screen = await this.screenModel.findOne({ _id: screenId, projectId }).exec();
     }
     if (!screen) {
       screen = await this.screenModel
         .findOne({
+          projectId,
           $or: [{ name: screenId }, { inputReference: screenId }],
         })
         .exec();
     }
 
     if (screen) {
-      // Purge all records with matching ID, matching file name, or matching inputReference
+      // Purge all matching records scoped to this projectId only
       await this.screenModel
         .deleteMany({
+          projectId,
           $or: [
             { _id: screen._id },
             { name: screen.name },
@@ -180,7 +271,7 @@ export class ScreenService {
       if (Types.ObjectId.isValid(screenId)) {
         deleteConditions.push({ _id: screenId });
       }
-      await this.screenModel.deleteMany({ $or: deleteConditions }).exec();
+      await this.screenModel.deleteMany({ projectId, $or: deleteConditions }).exec();
     }
     return { deleted: true, id: screenId };
   }

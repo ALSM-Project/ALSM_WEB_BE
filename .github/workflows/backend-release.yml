@@ -1,0 +1,123 @@
+name: Backend Verified Source Release
+
+on:
+  workflow_run:
+    workflows:
+      - Backend CI Pipeline
+    types:
+      - completed
+    branches:
+      - develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'develop' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Verify commit and develop head
+        shell: bash
+        env:
+          VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -Eeuo pipefail
+
+          test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"
+          test "${#VERIFIED_SHA}" -eq 40
+
+          REMOTE_SHA="$(
+            git ls-remote \
+              https://github.com/${GITHUB_REPOSITORY}.git \
+              refs/heads/develop |
+              awk '$2=="refs/heads/develop" {print $1}'
+          )"
+
+          test "$REMOTE_SHA" = "$VERIFIED_SHA"
+
+          echo "VERIFIED_COMMIT=PASS"
+
+      - name: Package verified source
+        shell: bash
+        env:
+          VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
+          VERIFIED_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+
+          mkdir -p release
+
+          if git ls-files | grep -Ei \
+            '(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.(pem|p12|pfx|key))$' | \
+            grep -Eiv '(^|/)\.env(\.[^/]*)?\.example$'; then
+            echo "::error::Potential secret file tracked in repository"
+            exit 1
+          fi
+
+          git archive \
+            --format=tar.gz \
+            --prefix=backend/ \
+            "$VERIFIED_SHA" \
+            > release/backend-source.tar.gz
+
+          (
+            cd release
+            sha256sum backend-source.tar.gz \
+              > SHA256SUMS
+          )
+
+          printf '%s\n' "$VERIFIED_SHA" \
+            > release/COMMIT_SHA
+
+          printf '%s\n' "$VERIFIED_RUN_ID" \
+            > release/CI_RUN_ID
+
+          echo "SOURCE_PACKAGE=PASS"
+
+      - name: Publish verified release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFIED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -Eeuo pipefail
+
+          TAG="alsm-backend-${VERIFIED_SHA}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "RELEASE_ALREADY_EXISTS=YES"
+            exit 0
+          fi
+
+          gh release create "$TAG" \
+            release/backend-source.tar.gz \
+            release/SHA256SUMS \
+            release/COMMIT_SHA \
+            release/CI_RUN_ID \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$VERIFIED_SHA" \
+            --title "ALSM Backend ${VERIFIED_SHA:0:12}" \
+            --notes "Verified Backend source release after successful Backend CI Pipeline." \
+            --latest=false
+
+          echo "BACKEND_VERIFIED_RELEASE=PASS"

@@ -31,14 +31,17 @@ export class Invoice {
   @Prop({ required: true })
   planName!: string;
 
-  @Prop({ default: 0 })
+  @Prop()
   subtotalVnd?: number;
 
   @Prop({ default: 10 })
   vatRate?: number;
 
-  @Prop({ default: 0 })
+  @Prop()
   taxAmountVnd?: number;
+
+  @Prop()
+  totalAmountVnd?: number;
 
   /** Amount in VND */
   @Prop({ required: true })

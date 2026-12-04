@@ -41,10 +41,24 @@ const INTERNAL_ORG_NAME = 'ALSM Corporation (Internal Operations)';
 const INTERNAL_ORG_DOMAIN = 'alsm.internal';
 
 const INTERNAL_ROLES = new Set([
+  'ADMIN',
+  'PLATFORM_ADMIN',
+  'TEAM_LEAD',
+  'STAFF',
+  'CONVERSION_STAFF',
+  'ENGINEER',
+  'SUPPORT',
+  'INTERNAL_SALES',
+  'INTERNAL_SUPPORT',
+  'SALES_MANAGER',
+  'VP_OF_SALES',
+  'SYSTEM_ADMIN',
   'Platform Administrator',
+  'Platform Admin',
   'System Admin',
   'Team Lead',
   'conversion staff',
+  'Conversion Staff',
   'Internal Sales',
   'Internal Support',
   'Sales Manager',
@@ -104,16 +118,26 @@ export class WorkforceService implements OnModuleInit {
 
     if (!internalOrg) {
       this.logger.log('Creating ALSM Internal Organization...');
-      internalOrg = await this.orgModel.create({
-        name: INTERNAL_ORG_NAME,
-        type: OrganizationType.INTERNAL,
-        domain: INTERNAL_ORG_DOMAIN,
-        contactEmail: 'admin@alsm.internal',
-        status: 'ACTIVE',
-        engagementType: 'ALSM Enterprise Modernization Operations',
-        serviceMode: 'ALSM_MANAGED',
-        members: [],
-      });
+      const bootstrapId = new Types.ObjectId('414c534d494e5445524e414c');
+      try {
+        internalOrg = await this.orgModel.create({
+          _id: bootstrapId,
+          name: INTERNAL_ORG_NAME,
+          type: OrganizationType.INTERNAL,
+          domain: INTERNAL_ORG_DOMAIN,
+          contactEmail: 'admin@alsm.internal',
+          status: 'ACTIVE',
+          engagementType: 'ALSM Enterprise Modernization Operations',
+          serviceMode: 'ALSM_MANAGED',
+          members: [],
+        });
+      } catch (error) {
+        if ((error as { code?: number }).code !== 11000) throw error;
+        internalOrg = await this.orgModel
+          .findOne({ _id: bootstrapId, type: OrganizationType.INTERNAL })
+          .exec();
+        if (!internalOrg) throw error;
+      }
     } else if (internalOrg.type !== OrganizationType.INTERNAL) {
       internalOrg.type = OrganizationType.INTERNAL;
       await internalOrg.save();
@@ -161,35 +185,61 @@ export class WorkforceService implements OnModuleInit {
 
       // Check if membership already exists for this user in any org
       const existing = await this.membershipModel.findOne({ userId: user._id }).exec();
-      if (existing) {
-        continue;
-      }
 
-      const hasInternalRole = roles.some((r) => INTERNAL_ROLES.has(r));
+      const hasInternalRole = roles.some((r) => INTERNAL_ROLES.has(r) || INTERNAL_ROLES.has(r.toUpperCase()));
       const hasInternalEmail =
         email.endsWith('@alsm.internal') || email.endsWith('@alsm.dev');
 
       if (user.isPlatformAdmin || hasInternalRole || hasInternalEmail) {
         // INTERNAL WORKFORCE
+        const roleName = roles.includes('ADMIN') || user.isPlatformAdmin
+          ? 'Platform Administrator'
+          : roles.includes('TEAM_LEAD') || roles.includes('Team Lead')
+          ? 'Team Lead'
+          : roles.includes('CONVERSION_STAFF') || roles.includes('conversion staff')
+          ? 'Conversion Staff'
+          : roles[0] || 'Staff';
+
+        const departmentName = roles.includes('ADMIN') || user.isPlatformAdmin
+          ? 'Executive & Administration'
+          : roles.includes('TEAM_LEAD') || roles.includes('Team Lead')
+          ? 'Modernization Engineering'
+          : 'Conversion Operations';
+
+        if (existing) {
+          if (
+            existing.memberType !== WorkforceMemberType.INTERNAL_EMPLOYEE ||
+            existing.organizationId.toString() !== internalOrg.id
+          ) {
+            existing.organizationId = internalOrg._id;
+            existing.memberType = WorkforceMemberType.INTERNAL_EMPLOYEE;
+            existing.role = roleName;
+            existing.status = user.isActive ? MembershipStatus.ACTIVE : MembershipStatus.OFFBOARDED;
+            existing.department = departmentName;
+            existing.employmentStatus = user.isActive ? EmploymentStatus.ACTIVE : EmploymentStatus.OFFBOARDED;
+            await existing.save();
+            createdCount++;
+          }
+          continue;
+        }
+
         const codeNum = (createdCount + 1).toString().padStart(4, '0');
         await this.membershipModel.create({
           userId: user._id,
           organizationId: internalOrg._id,
           memberType: WorkforceMemberType.INTERNAL_EMPLOYEE,
-          role: roles[0] || (user.isPlatformAdmin ? 'Platform Administrator' : 'Staff'),
+          role: roleName,
           status: user.isActive ? MembershipStatus.ACTIVE : MembershipStatus.OFFBOARDED,
           employeeCode: `ALSM-EMP-${codeNum}`,
-          department: hasInternalRole
-            ? 'Conversion Operations'
-            : user.isPlatformAdmin
-            ? 'Executive & Administration'
-            : 'Engineering',
+          department: departmentName,
           employmentStatus: user.isActive
             ? EmploymentStatus.ACTIVE
             : EmploymentStatus.OFFBOARDED,
           joinedAt: user.createdAt || new Date(),
         });
         createdCount++;
+      } else if (existing) {
+        continue;
       } else if (partnerEmails.has(email) || roles.includes('Partner User')) {
         // PARTNER WORKFORCE
         const matchedPartner = allPartners.find(
@@ -284,6 +334,7 @@ export class WorkforceService implements OnModuleInit {
   ): Promise<WorkforceSearchResponseDto> {
     const internalOrg = await this.getInternalOrganization();
     const portal = query.portal || 'WEB2';
+
 
     const membershipFilter: Record<string, unknown> = {};
 
@@ -445,7 +496,7 @@ export class WorkforceService implements OnModuleInit {
   async getInternalEmployees(): Promise<WorkforceEmployeeDto[]> {
     const res = await this.searchEmployees(
       { userId: '000000000000000000000000', isPlatformAdmin: true },
-      { portal: 'WEB2', status: MembershipStatus.ACTIVE, limit: 20 },
+      { portal: 'WEB2', status: MembershipStatus.ACTIVE, limit: 100 },
     );
     return res.items;
   }

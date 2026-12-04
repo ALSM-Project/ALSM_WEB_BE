@@ -36,6 +36,7 @@ import {
 import { GoogleCalendarService } from '../../../shared/google/google-calendar.service';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { Lead } from '../../crm/infrastructure/lead.schema';
+import { LeadStatus } from '../../crm/domain/lead.types';
 import { User } from '../../users/infrastructure/user.schema';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
@@ -440,6 +441,7 @@ export class MeetingRequestService {
     });
 
     const updated = await meeting.save();
+
     return updated;
   }
 
@@ -532,6 +534,21 @@ export class MeetingRequestService {
       },
     });
 
+    if (this.notificationsService) {
+      void this.notificationsService
+        .createForEmails({
+          recipientEmails: [meeting.customer.email, ...(meeting.scheduling.attendeeEmails || [])],
+          type: 'MEETING_SCHEDULED',
+          title: `Meeting Confirmed: ${meeting.topic}`,
+          message: `Your consultation meeting is scheduled for ${start.toLocaleString()}.`,
+          eventKey: `meeting_request:confirmed:${meeting.id}`,
+          resourceType: 'MEETING_REQUEST',
+          resourceId: meeting.id,
+          link: '/workspace/contact',
+        })
+        .catch(() => undefined);
+    }
+
     return updated;
   }
 
@@ -585,7 +602,22 @@ export class MeetingRequestService {
       createdAt: new Date(),
     });
 
-    return meeting.save();
+    const saved = await meeting.save();
+    if (this.notificationsService) {
+      void this.notificationsService
+        .createForEmails({
+          recipientEmails: [meeting.customer.email, ...(meeting.scheduling.attendeeEmails || [])],
+          type: 'MEETING_RESCHEDULED',
+          title: `Meeting Rescheduled: ${meeting.topic}`,
+          message: `Your consultation meeting has been rescheduled to ${start.toLocaleString()}.`,
+          eventKey: `meeting_request:rescheduled:${meeting.id}:${Date.now()}`,
+          resourceType: 'MEETING_REQUEST',
+          resourceId: meeting.id,
+          link: '/workspace/contact',
+        })
+        .catch(() => undefined);
+    }
+    return saved;
   }
 
   /**
@@ -624,7 +656,22 @@ export class MeetingRequestService {
       createdAt: new Date(),
     });
 
-    return meeting.save();
+    const saved = await meeting.save();
+    if (this.notificationsService) {
+      void this.notificationsService
+        .createForEmails({
+          recipientEmails: [meeting.customer.email, ...(meeting.scheduling.attendeeEmails || [])],
+          type: 'MEETING_CANCELLED',
+          title: `Meeting Cancelled: ${meeting.topic}`,
+          message: `Your consultation meeting "${meeting.topic}" has been cancelled. Reason: ${dto.reason}`,
+          eventKey: `meeting_request:cancelled:${meeting.id}:${Date.now()}`,
+          resourceType: 'MEETING_REQUEST',
+          resourceId: meeting.id,
+          link: '/workspace/contact',
+        })
+        .catch(() => undefined);
+    }
+    return saved;
   }
 
   /**
@@ -694,7 +741,7 @@ export class MeetingRequestService {
       ],
       notes: `${dto.notes ? `${dto.notes}\n\n` : ''}Requirements:\nLegacy System: ${meeting.requirements.legacySystemType}\nEstimated Screens: ${meeting.requirements.estimatedScreens}\nTimeline: ${meeting.requirements.expectedTimeline || 'TBD'}\nOutcome: ${meeting.outcome?.summary || 'Qualified during consultation.'}`,
       organizationId: meeting.customer.organizationId || new Types.ObjectId(actor.userId),
-      status: 'QUALIFIED',
+      status: LeadStatus.ASSIGNED,
     });
 
     const savedLead = await lead.save();

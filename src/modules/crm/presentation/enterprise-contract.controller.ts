@@ -164,14 +164,22 @@ export class EnterpriseContractController {
   }
 
   @Get(':id/invoice')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Get invoice and dynamic VietQR details for contract' })
-  async getInvoice(@Param('id') id: string) {
-    return this.contractService.getContractInvoice(id);
+  async getInvoice(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.contractService.getContractInvoice(id, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/customer-sign')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Customer execute electronic contract signing' })
   async customerSign(
+    @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
     @Body() dto: Partial<SignContractDto>,
     @Req() req: any,
@@ -181,10 +189,15 @@ export class EnterpriseContractController {
       signerRole: 'CUSTOMER',
       signerName: dto.signerName || 'Customer Signatory',
       signerTitle: dto.signerTitle || 'Representative',
-      signerEmail: dto.signerEmail || 'customer@enterprise.com',
+      signerEmail: dto.signerEmail || user?.email || 'customer@enterprise.com',
       authMethod: dto.authMethod || 'Enterprise Multi-Factor + OTP',
     };
-    return this.contractService.signContract(id, signDto, ip.toString());
+    return this.contractService.signContract(id, signDto, ip.toString(), {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post('generate-from-package')
@@ -219,12 +232,6 @@ export class EnterpriseContractController {
     return this.contractService.confirmContractPayment(id, dto, user.userId);
   }
 
-  @Post(':id/simulate-payment')
-  @ApiOperation({ summary: 'Simulate invoice payment and trigger automatic Web 3 activation' })
-  async simulatePayment(@Param('id') id: string) {
-    return this.contractService.simulateContractPayment(id);
-  }
-
   @Post(':id/retry-provisioning')
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Retry Web 3 provisioning safely and idempotently' })
@@ -234,14 +241,21 @@ export class EnterpriseContractController {
   }
 
   @Post(':id/sign')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Execute electronic signing with cryptographic evidence & certificate' })
   async signContract(
+    @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
     @Body() dto: SignContractDto,
     @Req() req: any,
   ) {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
-    return this.contractService.signContract(id, dto, ip.toString());
+    return this.contractService.signContract(id, dto, ip.toString(), {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/activate')
@@ -291,15 +305,21 @@ export class EnterpriseContractController {
   }
 
   @Get(':id/pdf')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Download or view official enterprise contract document in court-admissible PDF format' })
   async downloadPdf(
+    @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
     @Res() res: Response,
     @Query('format') format?: string,
     @Query('locale') locale?: 'vi' | 'en' | 'vi-en',
     @Query('download') download?: string,
   ) {
-    const contract = await this.contractService.getContractDetail(id);
+    const contract = await this.contractService.getContractDetail(id, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+    });
     if (!contract) {
       return res.status(404).send('Contract not found.');
     }

@@ -43,7 +43,7 @@
     "test": "node --max-old-space-size=4096 node_modules/jest/bin/jest.js --runInBand",
     "test:offline": "node scripts/test-offline.cjs",
     "test:watch": "jest --watch",
-    "test:e2e": "jest --config ./test/jest-e2e.json --passWithNoTests",
+    "test:e2e": "jest --config ./test/jest-e2e.json",
     "eval:ai:validate": "ts-node evaluation/ai-validation/src/validate-dataset.cli.ts",
     "eval:ai:score": "ts-node evaluation/ai-validation/src/score.cli.ts",
     "eval:ai:bms": "ts-node evaluation/ai-validation/src/bms-eval.cli.ts",
@@ -55,7 +55,8 @@
     "eval:ai:review:prepare": "ts-node evaluation/ai-validation/src/human-review-prepare.cli.ts",
     "eval:ai:review:validate": "ts-node evaluation/ai-validation/src/human-review-validate.cli.ts",
     "eval:ai:review:compare": "ts-node evaluation/ai-validation/src/human-review-compare.cli.ts",
-    "eval:ai:review:finalize": "ts-node evaluation/ai-validation/src/human-review-finalize.cli.ts"
+    "eval:ai:review:finalize": "ts-node evaluation/ai-validation/src/human-review-finalize.cli.ts",
+    "test:staging-regression": "node test/staging-payment-regression.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.6",

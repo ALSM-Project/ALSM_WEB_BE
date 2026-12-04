@@ -7,7 +7,11 @@ import { PaymentService } from '../../billing/application/payment.service';
 import { createHash, randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { MailService } from '../../../shared/mail/mail.service';
-import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
+import { InvoicePaymentService } from '../../billing/application/invoice-payment.service';
+import {
+  invoiceFinancials,
+  contractInvoiceFinancials,
+} from '../../billing/domain/invoice-financials';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import {
   CreateEnterpriseContractDto,
@@ -30,6 +34,7 @@ import { EnterpriseContractValidator } from '../domain/enterprise-contract-valid
 import { numberToVietnameseWords } from './enterprise-contract-pdf.service';
 import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
 import { executeNativeCollectionKeyset } from '../../../shared/database/mongo-keyset-pagination';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 
 export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
   articleNumber: a.articleNumber,
@@ -51,6 +56,8 @@ export class EnterpriseContractService {
     @Optional() private readonly mailService?: MailService,
     @Optional() private readonly config?: ConfigService,
     @Optional() private readonly moduleRef?: ModuleRef,
+    @Optional() private readonly paymentPermissions?: EffectivePermissionsService,
+    @Optional() private readonly invoicePayments?: InvoicePaymentService,
   ) {}
 
   private get contractsCol() {
@@ -246,7 +253,7 @@ export class EnterpriseContractService {
       });
     }
 
-    const query = andConditions.length > 1 ? { $and: andConditions } : (andConditions[0] || {});
+    const query = andConditions.length > 1 ? { $and: andConditions } : andConditions[0] || {};
 
     const filterHash = computeQueryFingerprint({
       tab: tabUpper,
@@ -336,10 +343,13 @@ export class EnterpriseContractService {
           alsm: doc.signingProcess?.providerSigningStatus === 'SIGNED' || doc.status === 'ACTIVE',
           customer: isSigned,
         },
-        invoiceId: (isSigned && inv) ? inv._id.toString() : null,
-        invoiceNumber: (isSigned && inv) ? (inv.invoiceNumber || inv.invoice_number) : null,
-        paymentStatus: isPaid ? 'PAID' : (isSigned ? (inv?.status || 'PENDING') : 'NOT_ISSUED'),
-        contractStatus: (doc.status === 'ACTIVE' || doc.activationStatus === 'COMPLETED') ? 'Active' : summary.contractStatus,
+        invoiceId: isSigned && inv ? inv._id.toString() : null,
+        invoiceNumber: isSigned && inv ? inv.invoiceNumber || inv.invoice_number : null,
+        paymentStatus: isPaid ? 'PAID' : isSigned ? inv?.status || 'PENDING' : 'NOT_ISSUED',
+        contractStatus:
+          doc.status === 'ACTIVE' || doc.activationStatus === 'COMPLETED'
+            ? 'Active'
+            : summary.contractStatus,
         customerSigningStatus:
           doc.signingProcess?.customerSigningStatus ||
           (summary.signingStatus?.customer ? 'SIGNED' : 'NOT_SIGNED'),
@@ -355,12 +365,111 @@ export class EnterpriseContractService {
     };
   }
 
+  private isInternalProviderActor(user?: {
+    userId?: string;
+    email?: string;
+    isPlatformAdmin?: boolean;
+    roles?: string[];
+  }): boolean {
+    if (!user) return false;
+    if (user.isPlatformAdmin) return true;
+    const staffRoles = new Set([
+      'ADMIN',
+      'PLATFORM_ADMIN',
+      'SUPER_ADMIN',
+      'STAFF',
+      'INTERNAL_SALES',
+      'SALES',
+      'CONTRACT_MANAGER',
+      'LEGAL_REVIEWER',
+    ]);
+    return (user.roles || []).some((r) => staffRoles.has(String(r).toUpperCase().trim()));
+  }
+
+  private async resolveUserOrganizationId(user?: {
+    userId?: string;
+    organizationId?: string;
+  }): Promise<string> {
+    const directOrgId = (user?.organizationId || '').toString().trim();
+    if (directOrgId) return directOrgId;
+    if (!user?.userId || !this.connection?.db) return '';
+
+    const usersCol = this.usersCol;
+    if (!usersCol || typeof usersCol.findOne !== 'function') return '';
+
+    const query = Types.ObjectId.isValid(user.userId)
+      ? { _id: new Types.ObjectId(user.userId) }
+      : { _id: user.userId as any };
+    const userDoc = await usersCol.findOne(query, { projection: { organizationId: 1 } });
+    return (userDoc?.organizationId || '').toString().trim();
+  }
+
+  private async hasCustomerContractOwnership(
+    doc: any,
+    user?: { userId?: string; email?: string; organizationId?: string },
+    invoice?: any,
+  ): Promise<boolean> {
+    if (!user || (!user.userId && !user.email)) return false;
+
+    const emailLower = (user.email || '').toLowerCase().trim();
+    const userObjIdStr = user.userId ? user.userId.toString() : '';
+    const docCustomerEmail = (doc?.customer?.contactEmail || '').toLowerCase().trim();
+    const docSignerEmail = (doc?.signingProcess?.customerSigner?.email || '').toLowerCase().trim();
+    const invoiceCustomerEmail = (invoice?.customerEmail || '').toLowerCase().trim();
+    const docCustomerUserId = (doc?.customerUserId || '').toString();
+    const docCreatedByUserId = (doc?.createdByUserId || '').toString();
+    const invoiceCustomerUserId = (invoice?.customerUserId || '').toString();
+
+    if (
+      emailLower &&
+      (docCustomerEmail === emailLower ||
+        docSignerEmail === emailLower ||
+        invoiceCustomerEmail === emailLower)
+    ) {
+      return true;
+    }
+
+    if (
+      userObjIdStr &&
+      (docCustomerUserId === userObjIdStr ||
+        invoiceCustomerUserId === userObjIdStr ||
+        (!docCustomerUserId && docCreatedByUserId === userObjIdStr))
+    ) {
+      return true;
+    }
+
+    const docOrgId = (doc?.organizationId || invoice?.organizationId || '').toString().trim();
+    if (docOrgId) {
+      const userOrgId = await this.resolveUserOrganizationId(user);
+      if (userOrgId && userOrgId === docOrgId) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async hasContractAccess(
+    doc: any,
+    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+    invoice?: any,
+  ): Promise<boolean> {
+    if (!user) return false;
+    if (this.isInternalProviderActor(user)) return true;
+    const userObjIdStr = user.userId ? user.userId.toString() : '';
+    const docCreatedByUserId = (doc?.createdByUserId || '').toString();
+    if (userObjIdStr && docCreatedByUserId === userObjIdStr) {
+      return true;
+    }
+    return this.hasCustomerContractOwnership(doc, user, invoice);
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
   // 3. GET CONTRACT DETAIL (14 SECTIONS)
   // ─────────────────────────────────────────────────────────────────────────────
   async getContractDetail(
     contractIdOrNumber: string,
-    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean },
+    user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
   ) {
     const query: any = {};
     if (Types.ObjectId.isValid(contractIdOrNumber)) {
@@ -375,25 +484,8 @@ export class EnterpriseContractService {
     }
 
     // Access control check for non-platform admin
-    if (user && !user.isPlatformAdmin) {
-      const emailLower = (user.email || '').toLowerCase().trim();
-      const userObjIdStr = user.userId ? user.userId.toString() : '';
-      const docCustomerEmail = (doc.customer?.contactEmail || '').toLowerCase().trim();
-      const docSignerEmail = (doc.signingProcess?.customerSigner?.email || '').toLowerCase().trim();
-      const docCustomerUserId = (doc.customerUserId || '').toString();
-      const docCreatedByUserId = (doc.createdByUserId || '').toString();
-
-      const docOrgId = (doc.organizationId || '').toString();
-      const userOrgId = ((user as any).organizationId || '').toString();
-
-      const hasAccess =
-        (emailLower && (docCustomerEmail === emailLower || docSignerEmail === emailLower)) ||
-        (userObjIdStr && (docCustomerUserId === userObjIdStr || docCreatedByUserId === userObjIdStr)) ||
-        (userOrgId && docOrgId && userOrgId === docOrgId);
-
-      if (!hasAccess) {
-        throw new ForbiddenException('Bạn không có quyền truy cập thông tin hợp đồng này.');
-      }
+    if (user && !(await this.hasContractAccess(doc, user))) {
+      throw new ForbiddenException('Bạn không có quyền truy cập thông tin hợp đồng này.');
     }
 
     let invoice = await this.invoicesCol.findOne({
@@ -566,9 +658,11 @@ export class EnterpriseContractService {
     const providerEmail =
       providerProfile?.contactEmail || providerProfile?.signatoryConfig?.signerEmail || 'contracts@alsm.io';
     const providerPhone = providerProfile?.contactPhone || '+84 24 7300 8899';
-    const providerBankName = providerProfile?.bankName || 'Ngân hàng TMCP Ngoại thương Việt Nam (Vietcombank)';
-    const providerBankAccount = providerProfile?.bankAccountNumber || '1029384756';
-    const providerBankHolder = providerProfile?.bankAccountHolder || 'CONG TY CP CONG NGHE HIEN DAI HOA PHAN MEM ALSM';
+    const receivingBank = await this.invoicePayments?.details(0, 'VND', contractNumber);
+    const providerBankName = receivingBank?.status === 'READY' ? receivingBank.bankName : '';
+    const providerBankAccount =
+      receivingBank?.status === 'READY' ? receivingBank.accountNumber : '';
+    const providerBankHolder = receivingBank?.status === 'READY' ? receivingBank.accountName : '';
     const providerLogo = providerProfile?.companyLogo || '/assets/logo.png';
     const providerVersion = providerProfile?.version || 1;
 
@@ -611,12 +705,15 @@ export class EnterpriseContractService {
     const customerRepTitle = dto.customer.representativeTitle || orgLegal?.representativeTitle;
     const customerEmail = dto.customer.contactEmail || orgLegal?.contactEmail || orgDoc?.contactEmail;
 
-    const defaultBank =
-      (await this.connection.db!.collection('bank_accounts').findOne({ isDefault: true, status: 'active' })) ||
-      (await this.connection.db!.collection('bank_accounts').findOne({ status: 'active' }));
-    const defaultBankInfo = defaultBank
-      ? `${defaultBank.bankName} — Số tài khoản: ${defaultBank.accountNumberLast4 ? `****${defaultBank.accountNumberLast4}` : providerBankAccount} (${defaultBank.accountHolderName})`
-      : `${providerBankName} — Số tài khoản: ${providerBankAccount} (${providerBankHolder})`;
+    const defaultBankInfo =
+      receivingBank?.status === 'READY'
+        ? providerBankName +
+          ' — Số tài khoản: ' +
+          providerBankAccount +
+          ' (' +
+          providerBankHolder +
+          ')'
+        : 'Chờ xác nhận thông tin ngân hàng bởi quản trị viên';
 
     // Validate Statutory & Commercial Data Completeness
     const validation = EnterpriseContractValidator.validate({
@@ -645,7 +742,10 @@ export class EnterpriseContractService {
         ? new Types.ObjectId(dto.organizationId)
         : dto.organizationId,
       organizationName: orgName,
-      leadId: dto.leadId && Types.ObjectId.isValid(dto.leadId) ? new Types.ObjectId(dto.leadId) : undefined,
+      leadId:
+        dto.leadId && Types.ObjectId.isValid(dto.leadId)
+          ? new Types.ObjectId(dto.leadId)
+          : undefined,
       plan: dto.planTier,
       effectiveDate: dto.effectiveDate,
       endDate: dto.endDate,
@@ -717,7 +817,8 @@ export class EnterpriseContractService {
         screensQuota: dto.scope.screensQuota || 100,
         programsQuota: dto.scope.programsQuota || 50,
         storageGb: dto.scope.storageGb || 20,
-        targetTechnology: dto.scope.targetTechnology || 'React 19 + TypeScript + Spring Boot 3 Java 21',
+        targetTechnology:
+          dto.scope.targetTechnology || 'React 19 + TypeScript + Spring Boot 3 Java 21',
         sourceCodeType: dto.scope.sourceCodeType || 'IBM 3270 BMS / AS400 DSPF & COBOL Logic',
         supportTier: dto.scope.supportTier || 'Enterprise Premium SLA (4h)',
         slaCommitment: dto.scope.slaCommitment || '99.9% Uptime with Deterministic AST Validation',
@@ -740,14 +841,19 @@ export class EnterpriseContractService {
         totalValue: finalTotal,
         currency: dto.commercialTerms.currency || 'VND',
         paymentStructure: dto.commercialTerms.paymentStructure || 'MILESTONE_BASED',
-        bankAccountInfo: dto.commercialTerms.bankAccountInfo || defaultBankInfo,
-        paymentTermsDays: dto.commercialTerms.paymentTermsDays || 'Net 15 days upon milestone invoice',
+        bankAccountInfo: defaultBankInfo,
+        paymentTermsDays:
+          dto.commercialTerms.paymentTermsDays || 'Net 15 days upon milestone invoice',
       },
       totalValue: finalTotal,
       currency: dto.commercialTerms.currency || 'VND',
       clauses,
       milestones,
-      paymentSchedule: this.generatePaymentSchedule(milestones, finalTotal, dto.commercialTerms.currency || 'VND'),
+      paymentSchedule: this.generatePaymentSchedule(
+        milestones,
+        finalTotal,
+        dto.commercialTerms.currency || 'VND',
+      ),
       signingProcess: {
         providerSigningStatus: 'SIGNED',
         customerSigningStatus: 'NOT_SIGNED',
@@ -771,7 +877,9 @@ export class EnterpriseContractService {
           details: `Contract draft ${contractNumber} initialized for ${dto.customer.companyName}.${validation.isValid ? '' : ' Marked NEEDS_INFORMATION pending statutory validation.'}`,
         },
       ],
-      createdByUserId: Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : actorUserId,
+      createdByUserId: Types.ObjectId.isValid(actorUserId)
+        ? new Types.ObjectId(actorUserId)
+        : actorUserId,
       createRequestId: (dto as any).createRequestId || (dto as any).requestId || randomUUID(),
       createRequestFingerprint: documentFingerprint,
       revision: 1,
@@ -1030,13 +1138,43 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 10. ELECTRONIC SIGNING (STEP 9)
   // ─────────────────────────────────────────────────────────────────────────────
-  async signContract(contractId: string, dto: SignContractDto, ipAddress: string = '127.0.0.1') {
+  async signContract(
+    contractId: string,
+    dto: SignContractDto,
+    ipAddress: string = '127.0.0.1',
+    actor?: {
+      userId?: string;
+      email?: string;
+      isPlatformAdmin?: boolean;
+      roles?: string[];
+      organizationId?: string;
+    },
+  ) {
+    if (!actor || (!actor.userId && !actor.email)) {
+      throw new ForbiddenException('Yêu cầu xác thực danh tính người ký hợp đồng.');
+    }
+
+    if (!Types.ObjectId.isValid(contractId)) {
+      throw new NotFoundException('Contract not found.');
+    }
+
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
     if (!contract) throw new NotFoundException('Contract not found.');
 
     const isAlsm = dto.signerRole === 'ALSM_PROVIDER';
+
+    if (isAlsm) {
+      if (!this.isInternalProviderActor(actor)) {
+        throw new ForbiddenException('Bạn không có quyền ký hợp đồng với vai trò đại diện ALSM.');
+      }
+    } else {
+      const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
+      if (!ownsContract) {
+        throw new ForbiddenException('Bạn không có quyền ký hợp đồng này.');
+      }
+    }
 
     // Synchronize latest authorized signatory credentials before validation
     if (!isAlsm && dto.signerName) {
@@ -1074,7 +1212,9 @@ export class EnterpriseContractService {
     const signerRecord: any = {
       name: dto.signerName,
       title: dto.signerTitle,
-      email: dto.signerEmail,
+      email: dto.signerEmail || actor.email,
+      authenticatedUserId: actor.userId || null,
+      authenticatedEmail: actor.email || null,
       signedAt: now.toISOString(),
       signatureHash,
       ipAddress,
@@ -1143,7 +1283,8 @@ export class EnterpriseContractService {
     const auditEntry = {
       id: randomUUID(),
       action: `CONTRACT_SIGNED_${dto.signerRole}`,
-      actorUserId: signerRecord.email,
+      actorUserId: actor.userId || actor.email || signerRecord.email,
+      actorEmail: actor.email || signerRecord.email,
       actorName: signerRecord.name,
       timestamp: now.toISOString(),
       details: `Digitally signed by ${signerRecord.name} (${signerRecord.title}). Signature Hash: ${signatureHash.slice(0, 16)}... Certificate: ${signerRecord.certificateReference}`,
@@ -1178,10 +1319,15 @@ export class EnterpriseContractService {
         });
 
         if (!existingInvoice) {
-          const subtotal = contract.commercialTerms?.subtotal || Math.round((contract.totalValue || 0) / 1.1);
-          const vatRate = contract.commercialTerms?.vatRate || 10;
-          const taxAmount = contract.commercialTerms?.vatAmount || Math.round((contract.totalValue || 0) - subtotal);
-          const total = contract.commercialTerms?.totalValue || contract.totalValue || 0;
+          const approvedMoney = contractInvoiceFinancials(
+            contract as Parameters<typeof contractInvoiceFinancials>[0],
+          );
+          const {
+            subtotalVnd: subtotal,
+            vatRate,
+            taxAmountVnd: taxAmount,
+            totalAmountVnd: total,
+          } = approvedMoney;
 
           // Default payment deadline: 72 hours
           const PAYMENT_DUE_HOURS = 72;
@@ -1221,7 +1367,7 @@ export class EnterpriseContractService {
           updatedAt: now,
         };
 
-        await this.invoicesCol.insertOne(newInvoice);
+          await this.invoicesCol.insertOne(newInvoice);
 
         // Send Email Notification
         if (this.mailService && signerRecord.email) {
@@ -1237,21 +1383,27 @@ export class EnterpriseContractService {
             })
             .catch((e) => console.warn('Failed to send contract signed email notification:', e));
         }
-      } else {
+        } else {
         invoiceNumber = existingInvoice.invoiceNumber || invoiceNumber;
       }
-    } catch (invErr) {
+      } catch (invErr) {
       console.warn('Auto invoice creation non-fatal error:', invErr);
+      }
     }
+
+  // Auto-sync CRM Lead to Closed Won when contract is signed on Web 3
+  if (bothSigned) {
+    await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email);
   }
 
-  return this.getContractDetail(contractId);
-}
+    return this.getContractDetail(contractId);
+  }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 11. CONTRACT ACTIVATION & AUTOMATIC WEB 3 PROVISIONING (IDEMPOTENT)
   // ─────────────────────────────────────────────────────────────────────────────
   async activateContract(contractId: string, actorUserId: string) {
+    await this.requirePaymentConfirmationPermission(actorUserId);
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, { force: true });
   }
 
@@ -1572,6 +1724,9 @@ export class EnterpriseContractService {
         .catch((e) => console.warn('Failed to send Web 3 activation email:', e));
     }
 
+    // Auto-sync CRM Lead to Closed Won & Converted Customer
+    await this.syncLeadToClosedWon(contract, now, 'ALSM Web 3 Activation Engine', orgId);
+
     return {
       success: true,
       contractId: contract._id.toString(),
@@ -1588,10 +1743,210 @@ export class EnterpriseContractService {
     };
   }
 
+  /**
+   * Automatically synchronize CRM Lead to CLOSED_WON & CONVERTED
+   * whenever an electronic contract is executed or activated on Web 3.
+   */
+  private async syncLeadToClosedWon(
+    contract: any,
+    now: Date,
+    actorNameOrEmail: string,
+    orgId?: any,
+  ) {
+    try {
+      const customerEmail =
+        contract.customer?.contactEmail ||
+        contract.signingProcess?.customerSigner?.email ||
+        contract.parties?.customer?.contactEmail;
+
+      const customerCompany =
+        contract.customer?.companyName ||
+        contract.organizationName ||
+        contract.parties?.customer?.legalName;
+
+      const queryCandidates: any[] = [];
+      if (contract.leadId && Types.ObjectId.isValid(contract.leadId)) {
+        queryCandidates.push({ _id: new Types.ObjectId(contract.leadId) });
+      } else if (contract.leadId) {
+        queryCandidates.push({ _id: contract.leadId });
+      }
+
+      if (customerEmail) {
+        const cleanEmail = customerEmail.toLowerCase().trim();
+        queryCandidates.push({ contactEmail: cleanEmail });
+        queryCandidates.push({ email: cleanEmail });
+      }
+
+      if (customerCompany) {
+        queryCandidates.push({ company: customerCompany });
+        queryCandidates.push({ companyName: customerCompany });
+      }
+
+      if (queryCandidates.length === 0) return;
+
+      const matchedLead = await this.leadsCol.findOne({
+        $or: queryCandidates,
+        stage: { $ne: 'WON' },
+      });
+
+      if (!matchedLead) {
+        // Lead may already be WON; verify contract is recorded in its contracts list
+        const wonLead = await this.leadsCol.findOne({ $or: queryCandidates });
+        if (wonLead) {
+          const hasContract = (wonLead.contracts || []).some(
+            (c: any) =>
+              c.id === contract._id.toString() ||
+              c.contractNumber === contract.contractNumber,
+          );
+          if (!hasContract) {
+            await this.leadsCol.updateOne(
+              { _id: wonLead._id },
+              {
+                $push: {
+                  contracts: {
+                    id: contract._id.toString(),
+                    contractNumber: contract.contractNumber,
+                    title: contract.title,
+                    status: 'FULLY_SIGNED',
+                    annualValue:
+                      contract.totalValue ||
+                      contract.commercialTerms?.totalValue ||
+                      0,
+                    signedAt: now,
+                    createdAt: contract.createdAt || now,
+                  },
+                } as any,
+              },
+            );
+          }
+        }
+        return;
+      }
+
+      const effectiveOrgId =
+        orgId ||
+        contract.organizationId ||
+        matchedLead.convertedOrganizationId ||
+        matchedLead.organizationId;
+
+      const companyTitle =
+        customerCompany || matchedLead.company || 'Enterprise Customer';
+
+      const updateSet: any = {
+        stage: 'WON',
+        status: 'CONVERTED',
+        convertedAt: now,
+        updatedAt: now,
+      };
+
+      if (effectiveOrgId) {
+        updateSet.convertedOrganizationId = Types.ObjectId.isValid(effectiveOrgId)
+          ? new Types.ObjectId(effectiveOrgId)
+          : effectiveOrgId;
+      }
+
+      updateSet['provisioning'] = {
+        status: 'COMPLETED',
+        organizationId: effectiveOrgId ? effectiveOrgId.toString() : 'AUTO_PROVISIONED',
+        organizationName: companyTitle,
+        domain: customerEmail ? customerEmail.split('@')[1] : undefined,
+        adminEmail: customerEmail || matchedLead.contactEmail,
+        adminLinked: true,
+        completedAt: now,
+      };
+
+      const existingContracts = matchedLead.contracts || [];
+      const contractAlreadyListed = existingContracts.some(
+        (c: any) =>
+          c.id === contract._id.toString() ||
+          c.contractNumber === contract.contractNumber,
+      );
+
+      const pushOps: any = {
+        interactions: {
+          id: randomUUID(),
+          type: 'EMAIL',
+          summary: `Hợp đồng ${contract.contractNumber} đã ký trên Web 3 — Pipeline tự động cập nhật Closed Won`,
+          notes: `Khách hàng hoàn tất ký số điện tử trên Web 3 (${actorNameOrEmail}). Pipeline CRM tự động chuyển sang Closed Won và kích hoạt tài khoản khách hàng.`,
+          performedBy: actorNameOrEmail || 'Hệ thống E-Sign Web 3',
+          createdAt: now,
+          timestamp: now,
+        },
+      };
+
+      if (!contractAlreadyListed) {
+        pushOps.contracts = {
+          id: contract._id.toString(),
+          contractNumber: contract.contractNumber,
+          title: contract.title,
+          status: 'FULLY_SIGNED',
+          annualValue:
+            contract.totalValue ||
+            contract.commercialTerms?.totalValue ||
+            0,
+          signedAt: now,
+          createdAt: contract.createdAt || now,
+        };
+      }
+
+      await this.leadsCol.updateOne(
+        { _id: matchedLead._id },
+        {
+          $set: updateSet,
+          $push: pushOps,
+        },
+      );
+
+      // Back-populate contract.leadId if it was missing
+      if (!contract.leadId) {
+        await this.contractsCol.updateOne(
+          { _id: contract._id },
+          { $set: { leadId: matchedLead._id } },
+        );
+      }
+
+      // Record audit entry in audit_logs
+      try {
+        await this.connection.db!.collection('audit_logs').insertOne({
+          _id: new Types.ObjectId(),
+          actorUserId: Types.ObjectId.isValid(contract.createdByUserId)
+            ? new Types.ObjectId(contract.createdByUserId)
+            : new Types.ObjectId(),
+          organizationId: effectiveOrgId && Types.ObjectId.isValid(effectiveOrgId)
+            ? new Types.ObjectId(effectiveOrgId)
+            : undefined,
+          action: 'LEAD_CONVERTED_TO_CUSTOMER',
+          resourceType: 'LEAD',
+          resourceId: matchedLead._id.toString(),
+          metadata: {
+            customerOrganizationId: effectiveOrgId ? effectiveOrgId.toString() : '',
+            contractId: contract._id.toString(),
+            contractNumber: contract.contractNumber,
+            reason: 'AUTOMATED_WEB3_SIGNATURE_WON',
+          },
+          createdAt: now,
+        });
+      } catch {
+        // non-fatal
+      }
+    } catch (err) {
+      console.warn('syncLeadToClosedWon non-fatal error:', err);
+    }
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
   // 12. GET CONTRACT INVOICE & PAYMENT DETAILS (VIETQR)
   // ─────────────────────────────────────────────────────────────────────────────
-  async getContractInvoice(contractIdOrNumber: string) {
+  async getContractInvoice(
+    contractIdOrNumber: string,
+    user?: {
+      userId?: string;
+      email?: string;
+      isPlatformAdmin?: boolean;
+      roles?: string[];
+      organizationId?: string;
+    },
+  ) {
     let contract: any = null;
     let invoice: any = null;
 
@@ -1633,6 +1988,10 @@ export class EnterpriseContractService {
       throw new NotFoundException('Hợp đồng hoặc hóa đơn không tồn tại.');
     }
 
+    if (!(await this.hasContractAccess(contract, user, invoice))) {
+      throw new ForbiddenException('Bạn không có quyền truy cập hóa đơn của hợp đồng này.');
+    }
+
     // Allow invoice generation and QR payment anytime during contract lifecycle
     const isBothSigned =
       contract &&
@@ -1652,10 +2011,15 @@ export class EnterpriseContractService {
     if (!invoice && contract) {
       const now = new Date();
       const invoiceNumber = `INV-${contract.contractNumber.replace('ALSM-CTR-', '')}`;
-      const subtotal = contract.commercialTerms?.subtotal || Math.round((contract.totalValue || 0) / 1.1);
-      const vatRate = contract.commercialTerms?.vatRate || 10;
-      const taxAmount = contract.commercialTerms?.vatAmount || Math.round((contract.totalValue || 0) - subtotal);
-      const total = contract.commercialTerms?.totalValue || contract.totalValue || 0;
+      const approvedMoney = contractInvoiceFinancials(
+        contract as Parameters<typeof contractInvoiceFinancials>[0],
+      );
+      const {
+        subtotalVnd: subtotal,
+        vatRate,
+        taxAmountVnd: taxAmount,
+        totalAmountVnd: total,
+      } = approvedMoney;
 
       const newInvoice = {
         _id: new Types.ObjectId(),
@@ -1710,18 +2074,16 @@ export class EnterpriseContractService {
       }
     }
 
-    const bankId = '970422'; // MB Bank BIN
-    const accountNumber = '0899886249';
-    const accountName = 'ALSM TECHNOLOGY SOLUTIONS';
-    const refCode = `ALSM ${invoice.invoiceNumber}`;
-    const amount = invoice.amount || 0;
-    const qrDataUrl = await generateCleanBankQrDataUrl({
-      bankBin: bankId,
-      accountNumber,
-      accountName,
-      amount,
-      message: refCode,
-    });
+    const money = invoiceFinancials(invoice as Parameters<typeof invoiceFinancials>[0]);
+    const refCode = invoice.invoiceNumber;
+    const payment = this.invoicePayments
+      ? await this.invoicePayments.details(money.totalAmountVnd, money.currency, refCode)
+      : {
+          status: 'UNAVAILABLE',
+          referenceCode: refCode,
+          amountVnd: money.totalAmountVnd,
+          currency: money.currency,
+        };
 
     // ─── DEBUG LOGGING: getContractInvoice response ───────────────
     const responsePayload = {
@@ -1729,23 +2091,19 @@ export class EnterpriseContractService {
       invoiceNumber: invoice.invoiceNumber,
       contractId: contract._id.toString(),
       contractNumber: contract.contractNumber,
-      organizationName: invoice.organizationName || contract.customer?.companyName || contract.organizationName,
+      organizationName:
+        invoice.organizationName || contract.customer?.companyName || contract.organizationName,
       customerName: invoice.customerName,
       customerEmail: invoice.customerEmail,
-      amountVnd: invoice.amount,
-      subtotalVnd: invoice.subtotalVnd || Math.round(invoice.amount / 1.1),
-      taxAmountVnd: invoice.taxAmountVnd || Math.round(invoice.amount - (invoice.subtotalVnd || invoice.amount / 1.1)),
-      vatRate: invoice.vatRate || 10,
-      currency: invoice.currency || 'VND',
-      status: invoice.status,
+      ...money,
       dueDate: invoice.dueDate,
       items: invoice.items || [],
       paymentMethod: invoice.paymentMethod,
-      qrDataUrl,
-      bankName: 'MB Bank (Military Commercial Joint Stock Bank)',
-      accountNumber,
-      accountName,
-      referenceCode: refCode,
+      ...payment,
+      paymentInstructionsStatus: payment.status,
+      status: invoice.status,
+      paymentDetails: payment,
+      qrDataUrl: 'qrDataUrl' in payment ? payment.qrDataUrl : undefined,
       paidAt: invoice.paidAt || null,
       serviceMode: contract.serviceMode,
       screensQuota: contract.scope?.screensQuota || 1000,
@@ -1759,6 +2117,33 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 13. SUBMIT & CONFIRM PAYMENT & SIMULATION WORKFLOW
   // ─────────────────────────────────────────────────────────────────────────────
+  private async requirePaymentActor(userId: string) {
+    if (!Types.ObjectId.isValid(userId))
+      throw new ForbiddenException('A current authenticated payment actor is required.');
+    const user = await this.usersCol.findOne({ _id: new Types.ObjectId(userId) });
+    if (
+      !user ||
+      user.isActive !== true ||
+      user.isLocked === true ||
+      user.isEmailVerified !== true
+    ) {
+      throw new ForbiddenException('A current active payment actor is required.');
+    }
+    return user;
+  }
+
+  private async requirePaymentConfirmationPermission(userId: string): Promise<void> {
+    const user = await this.requirePaymentActor(userId);
+    if (user.isPlatformAdmin === true) return;
+    const permissions = (await this.paymentPermissions?.getEffectivePermissions(userId)) ?? [];
+    if (!permissions.includes('billing.payments.confirm')) {
+      throw new ForbiddenException({
+        code: 'PAYMENT_CONFIRMATION_FORBIDDEN',
+        message: 'Finance payment confirmation permission is required.',
+      });
+    }
+  }
+
   async submitContractPayment(
     contractId: string,
     dto: SubmitContractPaymentDto,
@@ -1775,30 +2160,32 @@ export class EnterpriseContractService {
     let contract = await this.contractsCol.findOne(query);
     if (!contract) {
       let inv = await this.invoicesCol.findOne({
-        $or: [
-          { invoiceNumber: contractId },
-          { invoice_number: contractId },
-        ],
+        $or: [{ invoiceNumber: contractId }, { invoice_number: contractId }],
       });
 
       // Normalized fallback if hyphens or prefixes (DEMO, ALSM) were omitted by bank
       if (!inv) {
         const cleanInput = contractId.replace(/[^A-Z0-9]/gi, '').toUpperCase();
         const allInvoices = await this.invoicesCol.find({}).toArray();
-        inv = allInvoices.find((candidate: any) => {
-          const cleanInv = (candidate.invoiceNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          const cleanCtr = (candidate.contractNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          const strippedInv = cleanInv.replace(/^(DEMO|ALSM)/, '');
-          const strippedCtr = cleanCtr.replace(/^(ALSM)/, '');
-          return (
-            cleanInv === cleanInput ||
-            cleanCtr === cleanInput ||
-            cleanInv.includes(cleanInput) ||
-            cleanInput.includes(cleanInv) ||
-            (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
-            (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
-          );
-        }) || null;
+        inv =
+          allInvoices.find((candidate: any) => {
+            const cleanInv = (candidate.invoiceNumber || '')
+              .replace(/[^A-Z0-9]/gi, '')
+              .toUpperCase();
+            const cleanCtr = (candidate.contractNumber || '')
+              .replace(/[^A-Z0-9]/gi, '')
+              .toUpperCase();
+            const strippedInv = cleanInv.replace(/^(DEMO|ALSM)/, '');
+            const strippedCtr = cleanCtr.replace(/^(ALSM)/, '');
+            return (
+              cleanInv === cleanInput ||
+              cleanCtr === cleanInput ||
+              cleanInv.includes(cleanInput) ||
+              cleanInput.includes(cleanInv) ||
+              (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
+              (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
+            );
+          }) || null;
         if (inv) {
         }
       }
@@ -1812,6 +2199,22 @@ export class EnterpriseContractService {
       }
     }
     if (!contract) throw new NotFoundException('Contract not found.');
+    // Resolve identity from persistence, never from payment payload/header claims.
+    const actor = await this.requirePaymentActor(actorUserId);
+    const linkedCustomer = String(
+      contract.customerUserId || contract.signingProcess?.customerSigner?.authenticatedUserId || '',
+    );
+    const ownsPayment = linkedCustomer
+      ? linkedCustomer === actorUserId
+      : String(contract.customer?.contactEmail || '')
+          .trim()
+          .toLowerCase() === String(actor.email).trim().toLowerCase();
+    if (!ownsPayment) {
+      throw new ForbiddenException({
+        code: 'CONTRACT_PAYMENT_ACCESS_DENIED',
+        message: 'You do not own this contract.',
+      });
+    }
 
     const isCustomerSigned =
       contract.signingProcess?.customerSigningStatus === 'SIGNED' ||
@@ -1876,6 +2279,27 @@ export class EnterpriseContractService {
     dto: ConfirmContractPaymentDto,
     adminUserId: string,
   ) {
+    await this.requirePaymentConfirmationPermission(adminUserId);
+    return this.confirmIssuedInvoicePayment(contractId, dto, adminUserId);
+  }
+
+  /** Internal provider entry point, never exposed as an HTTP action. The webhook
+   * caller validates provider credentials and the approved receiving bank first. */
+  async confirmBankTransfer(contractId: string, amountVnd: number, transactionId: string) {
+    return this.confirmIssuedInvoicePayment(
+      contractId,
+      { note: 'Verified bank transfer: ' + transactionId },
+      'CASSO_WEBHOOK',
+      amountVnd,
+    );
+  }
+
+  private async confirmIssuedInvoicePayment(
+    contractId: string,
+    dto: ConfirmContractPaymentDto,
+    adminUserId: string,
+    receivedAmountVnd?: number,
+  ) {
     const query: any = {};
     if (Types.ObjectId.isValid(contractId)) {
       query.$or = [{ _id: new Types.ObjectId(contractId) }, { contractNumber: contractId }];
@@ -1886,30 +2310,32 @@ export class EnterpriseContractService {
     let contract = await this.contractsCol.findOne(query);
     if (!contract) {
       let inv = await this.invoicesCol.findOne({
-        $or: [
-          { invoiceNumber: contractId },
-          { invoice_number: contractId },
-        ],
+        $or: [{ invoiceNumber: contractId }, { invoice_number: contractId }],
       });
 
       // Normalized fallback if hyphens or prefixes (DEMO, ALSM) were omitted by bank
       if (!inv) {
         const cleanInput = contractId.replace(/[^A-Z0-9]/gi, '').toUpperCase();
         const allInvoices = await this.invoicesCol.find({}).toArray();
-        inv = allInvoices.find((candidate: any) => {
-          const cleanInv = (candidate.invoiceNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          const cleanCtr = (candidate.contractNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          const strippedInv = cleanInv.replace(/^(DEMO|ALSM)/, '');
-          const strippedCtr = cleanCtr.replace(/^(ALSM)/, '');
-          return (
-            cleanInv === cleanInput ||
-            cleanCtr === cleanInput ||
-            cleanInv.includes(cleanInput) ||
-            cleanInput.includes(cleanInv) ||
-            (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
-            (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
-          );
-        }) || null;
+        inv =
+          allInvoices.find((candidate: any) => {
+            const cleanInv = (candidate.invoiceNumber || '')
+              .replace(/[^A-Z0-9]/gi, '')
+              .toUpperCase();
+            const cleanCtr = (candidate.contractNumber || '')
+              .replace(/[^A-Z0-9]/gi, '')
+              .toUpperCase();
+            const strippedInv = cleanInv.replace(/^(DEMO|ALSM)/, '');
+            const strippedCtr = cleanCtr.replace(/^(ALSM)/, '');
+            return (
+              cleanInv === cleanInput ||
+              cleanCtr === cleanInput ||
+              cleanInv.includes(cleanInput) ||
+              cleanInput.includes(cleanInv) ||
+              (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
+              (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
+            );
+          }) || null;
         if (inv) {
         }
       }
@@ -1923,6 +2349,39 @@ export class EnterpriseContractService {
       }
     }
     if (!contract) throw new NotFoundException('Contract not found.');
+
+    const invoice = await this.invoicesCol.findOne({
+      $or: [{ contractId: contract._id.toString() }, { contractNumber: contract.contractNumber }],
+    });
+    if (!invoice)
+      throw new NotFoundException(
+        'The issued contract invoice is required before payment confirmation.',
+      );
+    const money = invoiceFinancials(invoice as Parameters<typeof invoiceFinancials>[0]);
+    const approvedTotal = contract.commercialTerms?.totalValue ?? contract.totalValue;
+    const approvedCurrency = contract.currency ?? contract.commercialTerms?.currency ?? 'VND';
+    if (money.totalAmountVnd !== approvedTotal || money.currency !== approvedCurrency) {
+      throw new BadRequestException({
+        code: 'PAYMENT_INVOICE_MISMATCH',
+        message: 'Invoice and approved contract totals must agree before confirmation.',
+      });
+    }
+
+    if (receivedAmountVnd !== undefined && receivedAmountVnd !== money.totalAmountVnd) {
+      throw new BadRequestException(
+        'Bank transfer amount does not equal the issued invoice total.',
+      );
+    }
+
+    const receiving = await this.invoicePayments?.details(
+      money.totalAmountVnd,
+      money.currency,
+      invoice.invoiceNumber,
+    );
+    if (receiving?.status !== 'READY')
+      throw new BadRequestException(
+        'Administrator confirmation of the receiving bank is required before confirming payment.',
+      );
 
     // Idempotency check: prevent duplicate payment confirmations and duplicate quota provisioning
     if (contract.paymentStatus === 'Payment Verified' && (contract.status === 'Active' || contract.status === 'ACTIVE') && contract.activationStatus === 'COMPLETED') {
@@ -1946,16 +2405,12 @@ export class EnterpriseContractService {
 
     await this.invoicesCol.updateOne(
       {
-        $or: [
-          { contractId: contract._id.toString() },
-          { contractNumber: contract.contractNumber },
-        ],
+        $or: [{ contractId: contract._id.toString() }, { contractNumber: contract.contractNumber }],
       },
       {
         $set: {
           status: 'PAID',
           paidAt: now,
-          amountVnd: contract.commercialTerms?.totalValue || contract.totalValue,
           verifiedBy: adminUserId,
           updatedAt: now,
         },
@@ -2054,10 +2509,12 @@ export class EnterpriseContractService {
 
     const contractDoc: any = {
       _id: new Types.ObjectId(),
+      createRequestId: randomUUID(),
       contractNumber,
       title: `${packageTitle} (${dto.serviceMode}) — ${companyName}`,
       serviceMode: dto.serviceMode,
-      contractType: dto.serviceMode === 'SELF_SERVICE' ? 'SELF_SERVICE_SUBSCRIPTION' : 'ENTERPRISE_HYBRID_MSA',
+      contractType:
+        dto.serviceMode === 'SELF_SERVICE' ? 'SELF_SERVICE_SUBSCRIPTION' : 'ENTERPRISE_HYBRID_MSA',
       organizationName: companyName,
       plan: packageTitle,
       effectiveDate,
@@ -2101,7 +2558,10 @@ export class EnterpriseContractService {
         storageGb,
         targetTechnology: 'React 19 + TypeScript + Spring Boot 3 Java',
         sourceCodeType: 'IBM 3270 BMS / AS400 DSPF & COBOL Logic',
-        supportTier: dto.packageTier === 'ENTERPRISE' ? 'Mission-Critical SLA (2h response)' : 'Standard Enterprise SLA (4h response)',
+        supportTier:
+          dto.packageTier === 'ENTERPRISE'
+            ? 'Mission-Critical SLA (2h response)'
+            : 'Standard Enterprise SLA (4h response)',
         slaCommitment: '99.9% AST Validation & Runtime Equivalence Guarantee',
         deliverables: [
           'Synthesized React 19 UI component repository with Tailwind styles',
@@ -2119,7 +2579,7 @@ export class EnterpriseContractService {
         totalValue,
         currency: 'VND',
         paymentStructure: 'FULL_OR_MILESTONE',
-        bankAccountInfo: 'MB Bank — Account: 0899886249 (ALSM TECHNOLOGY SOLUTIONS)',
+        bankAccountInfo: '',
         paymentTermsDays: 'Net 15 days upon signing',
       },
       clauses: DEFAULT_LEGAL_CLAUSES,
@@ -2145,10 +2605,47 @@ export class EnterpriseContractService {
           details: `Contract generated based on selected package: ${packageTitle} (${dto.serviceMode}). Quota: ${screensQuota} screens, ${programsQuota} programs. Total Value: ${totalValue.toLocaleString('en-US')} VND.`,
         },
       ],
-      createdByUserId: Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : actorUserId,
+      createdByUserId: Types.ObjectId.isValid(actorUserId)
+        ? new Types.ObjectId(actorUserId)
+        : actorUserId,
       createdAt: now,
       updatedAt: now,
     };
+
+    // Pre-associate CRM Lead if an open lead exists for this customer
+    try {
+      const existingLead = await this.leadsCol.findOne({
+        $or: [
+          { contactEmail: contactEmail.toLowerCase().trim() },
+          { email: contactEmail.toLowerCase().trim() },
+          { company: companyName },
+          { companyName: companyName },
+        ],
+        stage: { $ne: 'WON' },
+      });
+      if (existingLead) {
+        contractDoc.leadId = existingLead._id;
+        await this.leadsCol.updateOne(
+          { _id: existingLead._id },
+          {
+            $set: { stage: 'PROPOSAL', updatedAt: now },
+            $push: {
+              contracts: {
+                id: contractDoc._id.toString(),
+                contractNumber,
+                title: contractDoc.title,
+                status: 'SENT_FOR_SIGNATURE',
+                annualValue: totalValue,
+                signedAt: null,
+                createdAt: now,
+              },
+            } as any,
+          },
+        );
+      }
+    } catch (leadLinkErr) {
+      console.warn('Pre-associating CRM lead failed non-fatally:', leadLinkErr);
+    }
 
     await this.contractsCol.insertOne(contractDoc);
     return await this.mapFullContract(contractDoc);
@@ -2156,10 +2653,7 @@ export class EnterpriseContractService {
 
   async getOrCreateContractInvoice(contract: any) {
     const invoice = await this.invoicesCol.findOne({
-      $or: [
-        { contractId: contract._id.toString() },
-        { contractNumber: contract.contractNumber },
-      ],
+      $or: [{ contractId: contract._id.toString() }, { contractNumber: contract.contractNumber }],
     });
 
     if (invoice) return invoice;
@@ -2169,10 +2663,15 @@ export class EnterpriseContractService {
     const prefix = isDemoMode ? 'DEMO-INV-' : 'INV-';
     const invoiceNumber = `${prefix}${contract.contractNumber.replace('ALSM-CTR-', '')}`;
 
-    const subtotal = contract.commercialTerms?.subtotal || Math.round((contract.totalValue || 0) / 1.1);
-    const vatRate = contract.commercialTerms?.vatRate || 10;
-    const taxAmount = contract.commercialTerms?.vatAmount || Math.round((contract.totalValue || 0) - subtotal);
-    const total = contract.commercialTerms?.totalValue || contract.totalValue || 0;
+    const approvedMoney = contractInvoiceFinancials(
+      contract as Parameters<typeof contractInvoiceFinancials>[0],
+    );
+    const {
+      subtotalVnd: subtotal,
+      vatRate,
+      taxAmountVnd: taxAmount,
+      totalAmountVnd: total,
+    } = approvedMoney;
 
     const newInvoice = {
       _id: new Types.ObjectId(),
@@ -2225,68 +2724,11 @@ export class EnterpriseContractService {
     return newInvoice;
   }
 
-  async simulateContractPayment(contractIdOrNumber: string) {
-    const query: any = {};
-    if (Types.ObjectId.isValid(contractIdOrNumber)) {
-      query.$or = [{ _id: new Types.ObjectId(contractIdOrNumber) }, { contractNumber: contractIdOrNumber }];
-    } else {
-      query.contractNumber = contractIdOrNumber;
-    }
-
-    let contract = await this.contractsCol.findOne(query);
-    if (!contract) {
-      const invQuery: any = {};
-      if (Types.ObjectId.isValid(contractIdOrNumber)) {
-        invQuery.$or = [
-          { _id: new Types.ObjectId(contractIdOrNumber) },
-          { invoiceNumber: contractIdOrNumber },
-          { invoice_number: contractIdOrNumber },
-        ];
-      } else {
-        invQuery.$or = [{ invoiceNumber: contractIdOrNumber }, { invoice_number: contractIdOrNumber }];
-      }
-      const inv = await this.invoicesCol.findOne(invQuery);
-      if (inv) {
-        if (inv.contractId && Types.ObjectId.isValid(inv.contractId)) {
-          contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(inv.contractId) });
-        } else if (inv.contractNumber) {
-          contract = await this.contractsCol.findOne({ contractNumber: inv.contractNumber });
-        }
-      }
-    }
-
-    if (!contract) throw new NotFoundException('Contract not found.');
-
-    // Step 1: customer submit payment
-    await this.submitContractPayment(
-      contract._id.toString(),
-      { transactionRef: 'DEMO-SIM-TRANS-' + Date.now().toString().slice(-6), note: 'Simulated payment completed by customer in Demo Mode' },
-      'DEMO_CUSTOMER',
-      contract.customer?.contactEmail,
-    );
-
-    // Step 2: admin verify & confirm payment -> triggers activation & quota provisioning
-    const confirmResult = await this.confirmContractPayment(
-      contract._id.toString(),
-      { note: 'Demo payment automatically verified by Admin Simulator' },
-      'ADMIN_SIMULATOR',
-    );
-
-    return {
-      success: true,
-      status: 'PAID',
-      paymentStatus: 'Payment Verified',
-      contractStatus: 'Active',
-      paidAt: new Date().toISOString(),
-      activation: confirmResult.activation,
-      contract: confirmResult.contract,
-    };
-  }
-
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. RETRY PROVISIONING (ADMIN WEB 2)
   // ─────────────────────────────────────────────────────────────────────────────
   async retryProvisioning(contractId: string, actorUserId: string) {
+    await this.requirePaymentConfirmationPermission(actorUserId);
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, {
       force: true,
       reason: 'Admin manual retry provisioning',
@@ -2537,7 +2979,14 @@ export class EnterpriseContractService {
   // 14. SELECTABLE CUSTOMERS (ORGS & CONVERTED LEADS)
   // ─────────────────────────────────────────────────────────────────────────────
   async getSelectableCustomers() {
-    const orgs = await this.orgsCol.find({}).sort({ name: 1 }).limit(100).toArray();
+    const orgs = await this.orgsCol
+      .find({
+        type: { $nin: ['SELF_SERVICE'] },
+        name: { $not: /(?:'s Organization|'s Workspace|Personal Workspace)$/i },
+      })
+      .sort({ name: 1 })
+      .limit(100)
+      .toArray();
     const leads = await this.leadsCol
       .find({ stage: { $in: ['QUALIFIED', 'PROPOSAL', 'NEGOTIATION', 'CLOSED_WON'] } })
       .sort({ createdAt: -1 })
@@ -2602,7 +3051,7 @@ export class EnterpriseContractService {
       contract?.lifecycleStatus === 'CUSTOMER_SIGNED' ||
       contract?.signingProcess?.customerSigningStatus === 'SIGNED';
 
-    const isDemoMode = Boolean(contract?.isDemoMode ?? (process.env.DEMO_MODE !== 'false'));
+    const isDemoMode = Boolean(contract?.isDemoMode ?? process.env.DEMO_MODE !== 'false');
 
     return `<!DOCTYPE html>
 <html lang="vi">
@@ -2676,7 +3125,7 @@ export class EnterpriseContractService {
   </div>
 
   <div class="preamble">
-    ${docData.preamble.map(p => '- ' + p).join('<br/>')}
+    ${docData.preamble.map((p) => '- ' + p).join('<br/>')}
   </div>
 
   <div class="parties-block">
@@ -2689,7 +3138,7 @@ export class EnterpriseContractService {
       Chức vụ: ${docData.partyA.representativeTitle}<br/>
       Điện thoại liên hệ: ${docData.partyA.phone}<br/>
       Thư điện tử (Email): ${docData.partyA.email}<br/>
-      Tài khoản thanh toán: <strong>${docData.partyA.bankAccount || '0899886249 mở tại Ngân hàng TMCP Quân Đội (MB Bank)'}</strong>
+      Tài khoản thanh toán: <strong>${docData.partyA.bankAccount || 'Chờ xác nhận thông tin ngân hàng bởi quản trị viên'}</strong>
     </div>
 
     <div class="party-title">${docData.partyB.roleHeader}</div>
@@ -2708,17 +3157,33 @@ export class EnterpriseContractService {
     Hai Bên cùng thống nhất ký kết Hợp đồng Dịch vụ này với các điều khoản cụ thể sau đây:
   </div>
 
-  ${docData.articles.map(article => `
+  ${docData.articles
+    .map(
+      (article) => `
     <div class="article-block">
       <div class="article-title">${article.title}</div>
-      ${article.items.map(item => `
+      ${article.items
+        .map(
+          (item) => `
         <div class="article-item">${item.clauseNumber}. ${item.text}</div>
-        ${item.subItems ? item.subItems.map(sub => `
+        ${
+          item.subItems
+            ? item.subItems
+                .map(
+                  (sub) => `
           <div class="article-subitem">${sub.key} ${sub.text}</div>
-        `).join('') : ''}
-      `).join('')}
+        `,
+                )
+                .join('')
+            : ''
+        }
+      `,
+        )
+        .join('')}
     </div>
-  `).join('')}
+  `,
+    )
+    .join('')}
 
   <div class="signature-closing">
     Hợp đồng này được lập thành 02 bản điện tử có giá trị pháp lý như nhau. Mỗi Bên giữ 01 bản để thực hiện. Các Bên xác nhận đã đọc, hiểu rõ và hoàn toàn đồng ý với toàn bộ các điều khoản và tiến hành ký tên dưới đây.
@@ -2730,29 +3195,42 @@ export class EnterpriseContractService {
       <div class="sig-role">${docData.signatures.partyA.roleTitle}</div>
       <div class="sig-title-info">Chức vụ: ${docData.signatures.partyA.signerTitle}</div>
       <div class="sig-space">
-        ${docData.signatures.partyA.isSigned ? `
+        ${
+          docData.signatures.partyA.isSigned
+            ? `
           <div class="sig-signed-box">
-            ${(docData.signatures.partyA.officialSealImage || docData.signatures.partyA.signatureImage) ? `
+            ${
+              docData.signatures.partyA.officialSealImage ||
+              docData.signatures.partyA.signatureImage
+                ? `
               <div style="display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 6px;">
-                ${docData.signatures.partyA.stampPosition === 'overlap' ? `
+                ${
+                  docData.signatures.partyA.stampPosition === 'overlap'
+                    ? `
                   <div style="position: relative; width: 180px; height: 85px; display: flex; align-items: center; justify-content: center; margin: 0 auto;">
                     ${docData.signatures.partyA.officialSealImage ? `<img src="${docData.signatures.partyA.officialSealImage}" style="position: absolute; left: 10px; width: 80px; height: 80px; object-fit: contain; opacity: 0.85;" />` : ''}
                     ${docData.signatures.partyA.signatureImage ? `<img src="${docData.signatures.partyA.signatureImage}" style="position: relative; z-index: 2; max-height: 60px; max-width: 130px; object-fit: contain;" />` : ''}
                   </div>
-                ` : `
+                `
+                    : `
                   ${docData.signatures.partyA.officialSealImage ? `<img src="${docData.signatures.partyA.officialSealImage}" style="height: 70px; width: 70px; object-fit: contain;" />` : ''}
                   ${docData.signatures.partyA.signatureImage ? `<img src="${docData.signatures.partyA.signatureImage}" style="max-height: 55px; max-width: 130px; object-fit: contain;" />` : ''}
-                `}
+                `
+                }
               </div>
-            ` : `<div style="font-weight: 700; color: #15803d; margin-bottom: 4px;">[ĐÃ KÝ ĐIỆN TỬ BỞI BÊN A]</div>`}
+            `
+                : `<div style="font-weight: 700; color: #15803d; margin-bottom: 4px;">[ĐÃ KÝ ĐIỆN TỬ BỞI BÊN A]</div>`
+            }
             <div class="sig-meta" style="font-size: 8pt; color: #15803d; border-top: 1px dashed #cbd5e1; padding-top: 4px;">
               ✓ Ký số xác thực: ${docData.signatures.partyA.certificateProvider || 'VNPT-CA'} (Serial: ${docData.signatures.partyA.certificateReference || 'VNPT-ECA-ALSM-01'})<br/>
               Thời gian: ${new Date(docData.signatures.partyA.signedAt || Date.now()).toLocaleString('vi-VN')}
             </div>
           </div>
-        ` : `
+        `
+            : `
           <div class="sig-unsigned-label">(Ký, ghi rõ họ tên và đóng dấu)</div>
-        `}
+        `
+        }
       </div>
       <div class="sig-fullname">${docData.signatures.partyA.signerName}</div>
     </div>
@@ -2762,7 +3240,9 @@ export class EnterpriseContractService {
       <div class="sig-role">${docData.signatures.partyB.roleTitle}</div>
       <div class="sig-title-info">Chức vụ: ${docData.signatures.partyB.signerTitle}</div>
       <div class="sig-space">
-        ${docData.signatures.partyB.isSigned ? `
+        ${
+          docData.signatures.partyB.isSigned
+            ? `
           <div class="sig-signed-box">
             [ĐÃ KÝ ĐIỆN TỬ BỞI BÊN B]
             <div class="sig-meta">
@@ -2770,9 +3250,11 @@ export class EnterpriseContractService {
               Chứng chỉ: ${docData.signatures.partyB.certificateReference || 'VNPT-ECA-CLIENT-VERIFIED'}
             </div>
           </div>
-        ` : `
+        `
+            : `
           <div class="sig-unsigned-label">(Ký, ghi rõ họ tên và đóng dấu)</div>
-        `}
+        `
+        }
       </div>
       <div class="sig-fullname">${docData.signatures.partyB.signerName}</div>
     </div>
@@ -2925,33 +3407,12 @@ export class EnterpriseContractService {
     };
 
     if (true) {
-      const bankId = '970422';
-      const accountNumber = '0899886249';
-      const accountName = 'ALSM TECHNOLOGY SOLUTIONS';
+      const money = invoiceFinancials(effectiveInvoice);
       const refCode = effectiveInvoice.invoiceNumber;
-      const amount = effectiveInvoice.amount || doc.totalValue || 0;
-      const qrDataUrl = await generateCleanBankQrDataUrl({
-      bankBin: bankId,
-      accountNumber,
-      accountName,
-      amount,
-      message: refCode,
-    });
-
       invoiceDetails = {
         id: effectiveInvoice._id?.toString(),
-        invoiceNumber: effectiveInvoice.invoiceNumber,
-        isDemoMode,
-        invoiceLabel: isDemoMode ? 'Demo Invoice' : 'Official VAT Invoice',
-        paymentLabel: isDemoMode ? 'Demo Payment' : 'Official Bank Transfer',
-        vatDisclaimer: isDemoMode
-          ? 'DEMO MODE: Demo Invoice generated for evaluation and sandbox payment testing. No official VAT tax invoice is issued.'
-          : 'Official Electronic VAT Invoice compliant with Ministry of Finance regulations (Circular 78/2021/TT-BTC).',
-        amountVnd: effectiveInvoice.amount,
-        subtotalVnd: effectiveInvoice.subtotalVnd || Math.round(effectiveInvoice.amount / 1.1),
-        taxAmountVnd: effectiveInvoice.taxAmountVnd || Math.round(effectiveInvoice.amount - (effectiveInvoice.subtotalVnd || effectiveInvoice.amount / 1.1)),
-        vatRate: effectiveInvoice.vatRate || 10,
-        currency: effectiveInvoice.currency || 'VND',
+        invoiceNumber: refCode,
+        ...money,
         status: effectiveInvoice.status || 'PENDING',
         dueDate: effectiveInvoice.dueDate,
         createdAt: effectiveInvoice.createdAt,
@@ -2960,25 +3421,20 @@ export class EnterpriseContractService {
         paymentMethod: effectiveInvoice.paymentMethod,
         transactionRef: effectiveInvoice.transactionRef || null,
       };
-
-      qrPayment = {
-        qrDataUrl,
-        bankName: 'MB Bank (Military Commercial Joint Stock Bank)',
-        accountNumber,
-        accountName,
-        referenceCode: refCode,
-        amountVnd: amount,
-        currency: effectiveInvoice.currency || 'VND',
-        paymentInstructions: [
-          'Open your mobile banking app (e.g. MB Bank, Vietcombank, Techcombank, VPBank, etc.).',
-          'Scan the bank transfer QR code shown on this page.',
-          `Ensure the transfer amount is exactly ${new Intl.NumberFormat('en-US').format(amount)} ${effectiveInvoice.currency || 'VND'}.`,
-          `Keep the exact transfer reference: "${refCode}".`,
-          isDemoMode
-            ? 'DEMO MODE: You may click "Complete Demo Payment" below to immediately test the workflow.'
-            : 'After completing the transfer, click "Submit Payment Proof" to notify the ALSM finance team.',
-        ],
-      };
+      const payment = await this.invoicePayments?.details(
+        money.totalAmountVnd,
+        money.currency,
+        refCode,
+      );
+      qrPayment =
+        payment?.status === 'READY'
+          ? {
+              ...payment,
+              paymentInstructions: [
+                'Use the displayed approved account, exact invoice amount and reference. Submit payment proof for finance verification.',
+              ],
+            }
+          : null;
     }
 
     // RULE: Do not activate Web 3 access before payment verification.
@@ -2994,7 +3450,7 @@ export class EnterpriseContractService {
       activationStatus: isPaymentVerified ? 'COMPLETED' : 'PENDING_PAYMENT_VERIFICATION',
       web3PortalUrl: process.env.WEB3_URL || 'http://localhost:3003',
       organizationId: doc.organizationId ? doc.organizationId.toString() : null,
-      activatedAt: isPaymentVerified ? (doc.updatedAt || new Date()) : null,
+      activatedAt: isPaymentVerified ? doc.updatedAt || new Date() : null,
       message: isPaymentVerified
         ? 'Partner Portal Web 3 access is active and provisioned.'
         : 'Partner Portal Web 3 access is locked. It will be activated once payment is confirmed and verified by Admin.',
@@ -3054,7 +3510,7 @@ export class EnterpriseContractService {
         totalValue: (doc.totalValue || 75000) * 1.1,
         currency: doc.currency || 'VND',
         paymentStructure: 'MILESTONE_BASED',
-        bankAccountInfo: 'MB Bank — Account: 0899886249 (ALSM TECHNOLOGY SOLUTIONS)',
+        bankAccountInfo: '',
         paymentTermsDays: 'Net 15 days upon milestone invoice',
       },
       clauses: doc.clauses && doc.clauses.length > 0 ? doc.clauses : DEFAULT_LEGAL_CLAUSES,
@@ -3077,12 +3533,13 @@ export class EnterpriseContractService {
       amendments: doc.amendments || [],
       renewals: doc.renewals || [],
       auditTrail: doc.auditTrail || [],
-      paymentAuditTrail: (doc.auditTrail || []).filter((a: any) =>
-        (a.action || '').includes('PAYMENT') ||
-        (a.action || '').includes('INVOICE') ||
-        (a.action || '').includes('CONTRACT_SIGNED') ||
-        (a.action || '').includes('PROVISION') ||
-        (a.action || '').includes('ACTIVATION')
+      paymentAuditTrail: (doc.auditTrail || []).filter(
+        (a: any) =>
+          (a.action || '').includes('PAYMENT') ||
+          (a.action || '').includes('INVOICE') ||
+          (a.action || '').includes('CONTRACT_SIGNED') ||
+          (a.action || '').includes('PROVISION') ||
+          (a.action || '').includes('ACTIVATION'),
       ),
     };
   }

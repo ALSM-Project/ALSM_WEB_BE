@@ -65,6 +65,9 @@ export interface SendQuoteDto {
   discountReason?: string;
 }
 
+import { renderEnterpriseCrmEmailHtml } from './crm-email-template.helper';
+import { NotificationsService } from '../../notifications/notifications.service';
+
 @Injectable()
 export class SalesCrmService {
   private readonly logger = new Logger(SalesCrmService.name);
@@ -78,6 +81,7 @@ export class SalesCrmService {
     @Optional() @InjectModel(ConversionJob.name) private readonly conversionJobModel?: Model<ConversionJob>,
     @Optional() @Inject(EMAIL_PORT) private readonly email?: EmailPort,
     @Optional() @Inject(TEAM_REPOSITORY) private readonly teams?: TeamRepository,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
   async listLeads(
@@ -324,7 +328,7 @@ export class SalesCrmService {
   async sendLeadEmail(
     userId: string,
     leadId: string,
-    dto: { to?: string; subject: string; content: string },
+    dto: { to?: string; subject: string; content: string; html?: string },
   ) {
     const doc = await this.findLeadById(leadId);
     const recipient = dto.to?.trim() || doc.contactEmail;
@@ -335,21 +339,15 @@ export class SalesCrmService {
     let deliveryStatus: string = 'SENT';
     if (this.email) {
       try {
-        const formattedHtml = `
-          <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #17263A; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #E5EAF0; border-radius: 12px; background-color: #ffffff;">
-            <div style="margin-bottom: 20px; border-bottom: 2px solid #0652CC; padding-bottom: 12px;">
-              <h2 style="color: #0652CC; margin: 0; font-size: 20px;">ALSM Enterprise Platform</h2>
-              <span style="font-size: 12px; color: #6B778C;">Modernization & Enterprise Solutions</span>
-            </div>
-            <div style="white-space: pre-line; font-size: 14px; color: #17263A; line-height: 1.7;">
-${dto.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
-            </div>
-            <div style="margin-top: 32px; padding-top: 16px; border-top: 1px solid #E5EAF0; font-size: 11px; color: #8491A3;">
-              <p style="margin: 0 0 4px 0;">Email này được gửi chính thức từ Hệ thống Quản trị ALSM Enterprise.</p>
-              <p style="margin: 0;">&copy; 2026 ALSM Technology Solutions JSC. Tòa nhà Keangnam Landmark 72, Hà Nội.</p>
-            </div>
-          </div>
-        `;
+        const formattedHtml = dto.html?.trim()
+          ? dto.html
+          : renderEnterpriseCrmEmailHtml({
+              subject: dto.subject,
+              content: dto.content,
+              companyName: doc.company,
+              contactName: doc.contactName,
+              referenceCode: `LEI-${doc.id.slice(-6).toUpperCase()}`,
+            });
 
         const res = await this.email.send({
           to: recipient,
@@ -629,6 +627,22 @@ ${dto.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
       metadata: { title, meetLink },
     });
 
+    if (this.notificationsService) {
+      const recipients = [doc.contactEmail, ...attendees].filter((e): e is string => Boolean(e));
+      void this.notificationsService
+        .createForEmails({
+          recipientEmails: recipients,
+          type: 'MEETING_SCHEDULED',
+          title: `Demo Scheduled: ${title}`,
+          message: `A demo meeting "${title}" has been scheduled for ${new Date(dto.scheduledAt).toLocaleString()}.`,
+          eventKey: `lead_demo:scheduled:${demo.id}`,
+          resourceType: 'LEAD_DEMO',
+          resourceId: demo.id,
+          link: '/workspace/contact',
+        })
+        .catch(() => undefined);
+    }
+
     return this.mapLead(doc);
   }
 
@@ -738,19 +752,32 @@ ${dto.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
     return 0;
   }
 
-  async getSalesReports(organizationId?: string, period: SalesReportPeriod = 'ALL') {
+  private buildSalesReportFilter(
+    organizationId?: string,
+    period: SalesReportPeriod = 'ALL',
+  ): FilterQuery<LeadDocument> {
     const filter: FilterQuery<LeadDocument> = {};
     if (organizationId) {
       if (!Types.ObjectId.isValid(organizationId)) {
         throw new BadRequestException({ code: 'INVALID_ORGANIZATION_ID', message: 'The organization ID is invalid.' });
       }
-      filter.organizationId = new Types.ObjectId(organizationId);
+      filter.$or = [
+        { organizationId: new Types.ObjectId(organizationId) },
+        { source: 'CONVERSATION' },
+        { sourceReference: { $regex: '^conv_' } },
+      ];
     }
     const start = this.salesReportStart(period);
     if (start) filter.createdAt = { $gte: start };
+    return filter;
+  }
+
+  async getSalesReports(organizationId?: string, period: SalesReportPeriod = 'ALL') {
+    const filter = this.buildSalesReportFilter(organizationId, period);
     const leads = await this.leadModel.find(filter).exec();
     const totalLeads = leads.length;
-    const wonLeads = leads.filter((l) => l.stage === 'WON').length;
+    const wonLeadRecords = leads.filter((l) => l.stage === 'WON');
+    const wonLeads = wonLeadRecords.length;
     const conversionRate = totalLeads > 0 ? Math.round((wonLeads / totalLeads) * 100) : 0;
 
     const pipelineBreakdown = {
@@ -772,6 +799,37 @@ ${dto.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
     const totalRevenue = leads.reduce((sum, lead) => sum + this.computeLeadContractRevenue(lead), 0);
     const avgDealSize = wonLeads > 0 ? Math.round(totalRevenue / wonLeads) : 0;
 
+    const monthlyMap = new Map<string, { revenue: number; dealsCount: number }>();
+    for (const lead of wonLeadRecords) {
+      const dateValue = (lead as any).updatedAt || lead.createdAt || new Date();
+      const d = new Date(dateValue);
+      const monthKey = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const existing = monthlyMap.get(monthKey) ?? { revenue: 0, dealsCount: 0 };
+      existing.revenue += this.computeLeadContractRevenue(lead);
+      existing.dealsCount += 1;
+      monthlyMap.set(monthKey, existing);
+    }
+    const revenueOverTime = Array.from(monthlyMap.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([periodKey, stats]) => ({
+        period: periodKey,
+        revenue: stats.revenue,
+        dealsCount: stats.dealsCount,
+      }));
+
+    const recentWonDeals = wonLeadRecords
+      .slice()
+      .sort((a, b) => new Date((b as any).updatedAt || b.createdAt || 0).getTime() - new Date((a as any).updatedAt || a.createdAt || 0).getTime())
+      .slice(0, 5)
+      .map((lead) => ({
+        id: String((lead as any)._id ?? lead.id ?? ''),
+        company: lead.company || 'Enterprise Client',
+        repName: lead.assignedToName || 'Sales Team',
+        dealValue: this.computeLeadContractRevenue(lead),
+        convertedAt: new Date((lead as any).updatedAt || lead.createdAt || Date.now()).toISOString(),
+        region: 'Global',
+      }));
+
     return {
       totalLeads,
       wonLeads,
@@ -784,6 +842,8 @@ ${dto.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
       pipelineBreakdown,
       sourceDistribution: leadSources,
       leadSources,
+      revenueOverTime,
+      recentWonDeals,
       organizationId,
       period,
       lastUpdated: new Date().toISOString(),
@@ -791,15 +851,7 @@ ${dto.content.replace(/</g, '&lt;').replace(/>/g, '&gt;')}
   }
 
   async exportSalesReportsCsv(organizationId?: string, period: SalesReportPeriod = 'ALL') {
-    const filter: FilterQuery<LeadDocument> = {};
-    if (organizationId) {
-      if (!Types.ObjectId.isValid(organizationId)) {
-        throw new BadRequestException({ code: 'INVALID_ORGANIZATION_ID', message: 'The organization ID is invalid.' });
-      }
-      filter.organizationId = new Types.ObjectId(organizationId);
-    }
-    const start = this.salesReportStart(period);
-    if (start) filter.createdAt = { $gte: start };
+    const filter = this.buildSalesReportFilter(organizationId, period);
     const leads = await this.leadModel.find(filter).sort({ createdAt: -1 }).exec();
     const headers = 'ID,Company,Contact,Email,Phone,Source,Stage,Score,LastContactAt,Created\n';
     const rows = leads.map((l) => {
