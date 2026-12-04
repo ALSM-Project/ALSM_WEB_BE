@@ -27,6 +27,7 @@ import {
   SalesPipelineView,
 } from '../domain/sales-pipeline.types';
 import { SalesReportPeriod } from '../presentation/sales-report-query.dto';
+import { syncUnsyncedSignedContracts } from './contract-lead-sync.helper';
 
 export interface CreateCrmLeadDto {
   contactName: string;
@@ -84,34 +85,56 @@ export class SalesCrmService {
     @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
+  private async syncSignedContractsIfAvailable(): Promise<void> {
+    try {
+      const db = (this.leadModel as any)?.db;
+      if (db && typeof db.collection === 'function') {
+        await syncUnsyncedSignedContracts(db);
+      }
+    } catch (err) {
+      this.logger.warn(`Failed to reconcile signed enterprise contracts to CRM leads: ${String(err)}`);
+    }
+  }
+
   async listLeads(
     organizationId?: string,
     query?: { stage?: string; search?: string },
   ) {
-    const filter: FilterQuery<LeadDocument> = {};
+    await this.syncSignedContractsIfAvailable();
+
+    const clauses: FilterQuery<LeadDocument>[] = [];
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
-      filter.$or = [
-        { organizationId: new Types.ObjectId(organizationId) },
-        { source: 'CONVERSATION' },
-        { sourceReference: { $regex: '^conv_' } },
-      ];
+      clauses.push({
+        $or: [
+          { organizationId: new Types.ObjectId(organizationId) },
+          { source: 'CONVERSATION' },
+          { sourceReference: { $regex: '^conv_' } },
+          { source: 'CONTRACT' },
+          { sourceReference: { $regex: '^contract_' } },
+        ],
+      } as FilterQuery<LeadDocument>);
     }
     if (query?.stage && query.stage !== 'ALL') {
-      filter.stage = query.stage;
+      clauses.push({ stage: query.stage });
     }
     if (query?.search?.trim()) {
-      const searchRegex = new RegExp(query.search.trim(), 'i');
-      filter.$or = [
-        { contactName: searchRegex },
-        { company: searchRegex },
-        { contactEmail: searchRegex },
-        { title: searchRegex },
-      ];
+      const safeSearch = query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const searchRegex = new RegExp(safeSearch, 'i');
+      clauses.push({
+        $or: [
+          { contactName: searchRegex },
+          { company: searchRegex },
+          { companyName: searchRegex },
+          { contactEmail: searchRegex },
+          { title: searchRegex },
+        ],
+      } as FilterQuery<LeadDocument>);
     }
 
+    const filter: FilterQuery<LeadDocument> = clauses.length > 0 ? { $and: clauses } : {};
     const docs = await this.leadModel
       .find(filter)
-      .sort({ score: -1, createdAt: -1 })
+      .sort({ createdAt: 1, _id: 1 })
       .exec();
 
     return docs.map((doc) => this.mapLead(doc));
@@ -125,6 +148,8 @@ export class SalesCrmService {
       });
     }
 
+    await this.syncSignedContractsIfAvailable();
+
     const clauses: FilterQuery<LeadDocument>[] = [];
     if (query.organizationId) {
       clauses.push({
@@ -132,6 +157,8 @@ export class SalesCrmService {
           { organizationId: new Types.ObjectId(query.organizationId) },
           { source: 'CONVERSATION' },
           { sourceReference: { $regex: '^conv_' } },
+          { source: 'CONTRACT' },
+          { sourceReference: { $regex: '^contract_' } },
         ],
       } as FilterQuery<LeadDocument>);
     }
@@ -167,7 +194,7 @@ export class SalesCrmService {
     const records = await this.leadModel
       .find(filter)
       .select('_id id company companyName title contactName source stage status score dealValue estimatedValue currency assignedTo assignedToUserId assignedToName assignments lastContactAt lastContactedAt createdAt updatedAt')
-      .sort({ score: -1, createdAt: -1 })
+      .sort({ createdAt: 1, _id: 1 })
       .lean()
       .exec() as unknown as Array<Record<string, unknown>>;
 
@@ -483,21 +510,23 @@ export class SalesCrmService {
     };
     const adopted = await this.leadModel.findOneAndUpdate(
       { _id: doc._id, $or: [{ organizationId: { $exists: false } }, { organizationId: null }] },
-      { $set: {
-        organizationId: new Types.ObjectId(organizationId),
-        title: doc.title?.trim() || `${doc.company || doc.companyName || doc.contactName || 'Lead'} - Legacy Modernization`,
-        sourceReference: doc.sourceReference || `legacy-${doc.id}`,
-        contactEmail: doc.contactEmail?.trim().toLowerCase(),
-        contactName: doc.contactName,
-        company: doc.company || doc.companyName,
-        phone: doc.phone || (doc as unknown as { contactPhone?: string }).contactPhone,
-        status: LeadStatus.ASSIGNED,
-        stage,
-        revision: assignment.expectedRevision,
-        creationFingerprint: randomBytes(16).toString('hex'),
-        assignments: [assignment],
-        assignedTo: assignedUserId,
-      } },
+      {
+        $set: {
+          organizationId: new Types.ObjectId(organizationId),
+          title: doc.title?.trim() || `${doc.company || doc.companyName || doc.contactName || 'Lead'} - Legacy Modernization`,
+          sourceReference: doc.sourceReference || `legacy-${doc.id}`,
+          contactEmail: doc.contactEmail?.trim().toLowerCase(),
+          contactName: doc.contactName,
+          company: doc.company || doc.companyName,
+          phone: doc.phone || (doc as unknown as { contactPhone?: string }).contactPhone,
+          status: LeadStatus.ASSIGNED,
+          stage,
+          revision: assignment.expectedRevision,
+          creationFingerprint: randomBytes(16).toString('hex'),
+          assignments: [assignment],
+          assignedTo: assignedUserId,
+        }
+      },
       { new: true },
     ).exec();
     if (!adopted) {
@@ -1112,9 +1141,11 @@ export class SalesCrmService {
         : await this.leadModel.findById(id).exec();
     }
     if (!doc) {
-      doc = await this.leadModel.findOne({ id, ...(organizationId && Types.ObjectId.isValid(organizationId)
-        ? { organizationId: new Types.ObjectId(organizationId) }
-        : {}) }).exec();
+      doc = await this.leadModel.findOne({
+        id, ...(organizationId && Types.ObjectId.isValid(organizationId)
+          ? { organizationId: new Types.ObjectId(organizationId) }
+          : {})
+      }).exec();
     }
     if (!doc) {
       try {
@@ -1133,16 +1164,16 @@ export class SalesCrmService {
     const company = [doc.company, doc.companyName].find(
       (value) => typeof value === 'string' && value.trim().length > 0,
     ) ?? (
-      typeof doc.title === 'string' &&
-      doc.title.trim().length > 0 &&
-      !/^[a-f\d]{24}$/i.test(doc.title.trim())
-        ? doc.title.trim()
-        : undefined
-    ) ?? (
-      typeof doc.contactName === 'string' && doc.contactName.trim().length > 0
-        ? doc.contactName.trim()
-        : 'Unnamed company'
-    );
+        typeof doc.title === 'string' &&
+          doc.title.trim().length > 0 &&
+          !/^[a-f\d]{24}$/i.test(doc.title.trim())
+          ? doc.title.trim()
+          : undefined
+      ) ?? (
+        typeof doc.contactName === 'string' && doc.contactName.trim().length > 0
+          ? doc.contactName.trim()
+          : 'Unnamed company'
+      );
     return {
       id: doc.id || doc._id.toString(),
       organizationId: doc.organizationId?.toString(),
@@ -1152,17 +1183,18 @@ export class SalesCrmService {
       email: doc.contactEmail,
       contactEmail: doc.contactEmail,
       phone: doc.phone,
-        taxId: doc.taxId,
-        address: doc.address,
-        representativeName: doc.representativeName,
-        representativeTitle: doc.representativeTitle,
-        signatoryEmail: doc.signatoryEmail,
+      taxId: doc.taxId,
+      address: doc.address,
+      representativeName: doc.representativeName,
+      representativeTitle: doc.representativeTitle,
+      signatoryEmail: doc.signatoryEmail,
       source: doc.source,
       stage: doc.stage || 'NEW',
       score: doc.score ?? 50,
       lastContactAt: doc.lastContactAt,
       notes: doc.notes,
       assignedTo: doc.assignedTo,
+      assignedToName: doc.assignedToName,
       conversationId: doc.conversationId?.toString(),
       priority: doc.priority || 'MEDIUM',
       estimatedScreens: doc.estimatedScreens || 0,

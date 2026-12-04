@@ -35,6 +35,7 @@ import { numberToVietnameseWords } from './enterprise-contract-pdf.service';
 import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
 import { executeNativeCollectionKeyset } from '../../../shared/database/mongo-keyset-pagination';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
+import { syncSignedContractToCrmLead } from './contract-lead-sync.helper';
 
 export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
   articleNumber: a.articleNumber,
@@ -58,7 +59,7 @@ export class EnterpriseContractService {
     @Optional() private readonly moduleRef?: ModuleRef,
     @Optional() private readonly paymentPermissions?: EffectivePermissionsService,
     @Optional() private readonly invoicePayments?: InvoicePaymentService,
-  ) {}
+  ) { }
 
   private get contractsCol() {
     return this.connection.db!.collection('contracts');
@@ -267,9 +268,9 @@ export class EnterpriseContractService {
     const { docs: items, limit, pagination } = await executeNativeCollectionKeyset({
       collection: this.contractsCol,
       baseFilter: query,
-      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortSpecs: [{ field: 'createdAt', direction: 1, nullable: false }],
       sortBy: 'createdAt',
-      sortOrder: 'desc',
+      sortOrder: 'asc',
       cursor: params.cursor,
       limit: params.limit,
       defaultLimit: 15,
@@ -708,11 +709,11 @@ export class EnterpriseContractService {
     const defaultBankInfo =
       receivingBank?.status === 'READY'
         ? providerBankName +
-          ' — Số tài khoản: ' +
-          providerBankAccount +
-          ' (' +
-          providerBankHolder +
-          ')'
+        ' — Số tài khoản: ' +
+        providerBankAccount +
+        ' (' +
+        providerBankHolder +
+        ')'
         : 'Chờ xác nhận thông tin ngân hàng bởi quản trị viên';
 
     // Validate Statutory & Commercial Data Completeness
@@ -1354,47 +1355,66 @@ export class EnterpriseContractService {
             dueAt: dueDate,
             paymentDueHours: PAYMENT_DUE_HOURS,
             referenceCode: `ALSM ${invoiceNumber}`,
-          items: [
-            {
-              description: `Enterprise Modernization Program (${contract.serviceMode}) - ${contract.scope?.screensQuota || 100} screens`,
-              quantity: 1,
-              unitPrice: subtotal,
-              amount: subtotal,
-            },
-          ],
-          paymentMethod: 'VIETQR_BANK_TRANSFER',
-          createdAt: now,
-          updatedAt: now,
-        };
+            items: [
+              {
+                description: `Enterprise Modernization Program (${contract.serviceMode}) - ${contract.scope?.screensQuota || 100} screens`,
+                quantity: 1,
+                unitPrice: subtotal,
+                amount: subtotal,
+              },
+            ],
+            paymentMethod: 'VIETQR_BANK_TRANSFER',
+            createdAt: now,
+            updatedAt: now,
+          };
 
           await this.invoicesCol.insertOne(newInvoice);
 
-        // Send Email Notification
-        if (this.mailService && signerRecord.email) {
-          const web1Url = process.env.WEB1_URL || 'http://localhost:5173';
-          this.mailService
-            .sendContractSignedNotification({
-              to: signerRecord.email,
-              customerName: signerRecord.name || 'Quý khách hàng',
-              contractNumber: contract.contractNumber,
-              totalValueVnd: total,
-              invoiceNumber,
-              paymentUrl: `${web1Url}/billing/invoices/${newInvoice._id.toString()}/pay`,
-            })
-            .catch((e) => console.warn('Failed to send contract signed email notification:', e));
-        }
+          // Send Email Notification
+          if (this.mailService && signerRecord.email) {
+            const web1Url = process.env.WEB1_URL || 'http://localhost:5173';
+            this.mailService
+              .sendContractSignedNotification({
+                to: signerRecord.email,
+                customerName: signerRecord.name || 'Quý khách hàng',
+                contractNumber: contract.contractNumber,
+                totalValueVnd: total,
+                invoiceNumber,
+                paymentUrl: `${web1Url}/billing/invoices/${newInvoice._id.toString()}/pay`,
+              })
+              .catch((e) => console.warn('Failed to send contract signed email notification:', e));
+          }
         } else {
-        invoiceNumber = existingInvoice.invoiceNumber || invoiceNumber;
-      }
+          invoiceNumber = existingInvoice.invoiceNumber || invoiceNumber;
+        }
       } catch (invErr) {
-      console.warn('Auto invoice creation non-fatal error:', invErr);
+        console.warn('Auto invoice creation non-fatal error:', invErr);
       }
     }
 
-  // Auto-sync CRM Lead to Closed Won when contract is signed on Web 3
-  if (bothSigned) {
-    await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email);
-  }
+    // Auto-sync CRM Lead to Closed Won when contract is signed
+    if (bothSigned) {
+      await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email);
+    }
+    if (updatedSigningProcess.customerSigningStatus === 'SIGNED' || bothSigned) {
+      try {
+        await syncSignedContractToCrmLead(
+          this.connection.db,
+          {
+            ...contract,
+            signingProcess: updatedSigningProcess,
+            lifecycleStatus: nextLifecycle,
+            activationStatus: nextActivation,
+            status: nextStatus,
+            signedDate: now.toISOString().slice(0, 10),
+            updatedAt: now,
+          },
+          { updateContractBacklink: false },
+        );
+      } catch (syncErr) {
+        console.warn('Non-fatal CRM lead sync after contract sign:', syncErr);
+      }
+    }
 
     return this.getContractDetail(contractId);
   }
@@ -1687,11 +1707,9 @@ export class EnterpriseContractService {
       actorUserId,
       actorName: 'ALSM Web 3 Activation Engine',
       timestamp: now.toISOString(),
-      details: `Electronic Contract fulfilled. Web 3 Partner Portal activated for ${
-        contract.customer?.companyName || contract.organizationName
-      }. Service Mode: ${contract.serviceMode}. Screen Quota: ${screensQuota}. ${
-        options?.reason ? `Reason: ${options.reason}.` : ''
-      }`,
+      details: `Electronic Contract fulfilled. Web 3 Partner Portal activated for ${contract.customer?.companyName || contract.organizationName
+        }. Service Mode: ${contract.serviceMode}. Screen Quota: ${screensQuota}. ${options?.reason ? `Reason: ${options.reason}.` : ''
+        }`,
     };
 
     await this.contractsCol.updateOne(
@@ -1708,6 +1726,20 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    try {
+      await syncSignedContractToCrmLead(this.connection.db, {
+        ...contract,
+        organizationId: orgId,
+        status: 'ACTIVE',
+        lifecycleStatus: 'COMPLETED',
+        activationStatus: 'COMPLETED',
+        activatedAt: now,
+        updatedAt: now,
+      });
+    } catch (syncErr) {
+      console.warn('Non-fatal CRM lead sync after contract activation:', syncErr);
+    }
 
     // 5. Send Web 3 Activation Email
     if (this.mailService && customerEmail) {
@@ -2032,8 +2064,8 @@ export class EnterpriseContractService {
         customerName: contract.customer?.representativeName || 'Customer Signatory',
         customerEmail: contract.customer?.contactEmail || '',
         amount: total,
-            amountVnd: total,
-            subtotalVnd: subtotal,
+        amountVnd: total,
+        subtotalVnd: subtotal,
         vatRate,
         taxAmountVnd: taxAmount,
         currency: contract.currency || 'VND',
@@ -2079,11 +2111,11 @@ export class EnterpriseContractService {
     const payment = this.invoicePayments
       ? await this.invoicePayments.details(money.totalAmountVnd, money.currency, refCode)
       : {
-          status: 'UNAVAILABLE',
-          referenceCode: refCode,
-          amountVnd: money.totalAmountVnd,
-          currency: money.currency,
-        };
+        status: 'UNAVAILABLE',
+        referenceCode: refCode,
+        amountVnd: money.totalAmountVnd,
+        currency: money.currency,
+      };
 
     // ─── DEBUG LOGGING: getContractInvoice response ───────────────
     const responsePayload = {
@@ -2207,8 +2239,8 @@ export class EnterpriseContractService {
     const ownsPayment = linkedCustomer
       ? linkedCustomer === actorUserId
       : String(contract.customer?.contactEmail || '')
-          .trim()
-          .toLowerCase() === String(actor.email).trim().toLowerCase();
+        .trim()
+        .toLowerCase() === String(actor.email).trim().toLowerCase();
     if (!ownsPayment) {
       throw new ForbiddenException({
         code: 'CONTRACT_PAYMENT_ACCESS_DENIED',
@@ -2686,8 +2718,8 @@ export class EnterpriseContractService {
       customerName: contract.customer?.representativeName || contract.signingProcess?.customerSigner?.name || 'Customer Signatory',
       customerEmail: contract.customer?.contactEmail || contract.signingProcess?.customerSigner?.email || '',
       amount: total,
-            amountVnd: total,
-            subtotalVnd: subtotal,
+      amountVnd: total,
+      subtotalVnd: subtotal,
       vatRate,
       taxAmountVnd: taxAmount,
       currency: contract.currency || 'VND',
@@ -3158,32 +3190,31 @@ export class EnterpriseContractService {
   </div>
 
   ${docData.articles
-    .map(
-      (article) => `
+        .map(
+          (article) => `
     <div class="article-block">
       <div class="article-title">${article.title}</div>
       ${article.items
-        .map(
-          (item) => `
+              .map(
+                (item) => `
         <div class="article-item">${item.clauseNumber}. ${item.text}</div>
-        ${
-          item.subItems
-            ? item.subItems
-                .map(
-                  (sub) => `
+        ${item.subItems
+                    ? item.subItems
+                      .map(
+                        (sub) => `
           <div class="article-subitem">${sub.key} ${sub.text}</div>
         `,
-                )
-                .join('')
-            : ''
-        }
+                      )
+                      .join('')
+                    : ''
+                  }
       `,
-        )
-        .join('')}
+              )
+              .join('')}
     </div>
   `,
-    )
-    .join('')}
+        )
+        .join('')}
 
   <div class="signature-closing">
     Hợp đồng này được lập thành 02 bản điện tử có giá trị pháp lý như nhau. Mỗi Bên giữ 01 bản để thực hiện. Các Bên xác nhận đã đọc, hiểu rõ và hoàn toàn đồng ý với toàn bộ các điều khoản và tiến hành ký tên dưới đây.
@@ -3195,42 +3226,39 @@ export class EnterpriseContractService {
       <div class="sig-role">${docData.signatures.partyA.roleTitle}</div>
       <div class="sig-title-info">Chức vụ: ${docData.signatures.partyA.signerTitle}</div>
       <div class="sig-space">
-        ${
-          docData.signatures.partyA.isSigned
-            ? `
+        ${docData.signatures.partyA.isSigned
+        ? `
           <div class="sig-signed-box">
-            ${
-              docData.signatures.partyA.officialSealImage ||
-              docData.signatures.partyA.signatureImage
-                ? `
+            ${docData.signatures.partyA.officialSealImage ||
+          docData.signatures.partyA.signatureImage
+          ? `
               <div style="display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 6px;">
-                ${
-                  docData.signatures.partyA.stampPosition === 'overlap'
-                    ? `
+                ${docData.signatures.partyA.stampPosition === 'overlap'
+            ? `
                   <div style="position: relative; width: 180px; height: 85px; display: flex; align-items: center; justify-content: center; margin: 0 auto;">
                     ${docData.signatures.partyA.officialSealImage ? `<img src="${docData.signatures.partyA.officialSealImage}" style="position: absolute; left: 10px; width: 80px; height: 80px; object-fit: contain; opacity: 0.85;" />` : ''}
                     ${docData.signatures.partyA.signatureImage ? `<img src="${docData.signatures.partyA.signatureImage}" style="position: relative; z-index: 2; max-height: 60px; max-width: 130px; object-fit: contain;" />` : ''}
                   </div>
                 `
-                    : `
+            : `
                   ${docData.signatures.partyA.officialSealImage ? `<img src="${docData.signatures.partyA.officialSealImage}" style="height: 70px; width: 70px; object-fit: contain;" />` : ''}
                   ${docData.signatures.partyA.signatureImage ? `<img src="${docData.signatures.partyA.signatureImage}" style="max-height: 55px; max-width: 130px; object-fit: contain;" />` : ''}
                 `
-                }
+          }
               </div>
             `
-                : `<div style="font-weight: 700; color: #15803d; margin-bottom: 4px;">[ĐÃ KÝ ĐIỆN TỬ BỞI BÊN A]</div>`
-            }
+          : `<div style="font-weight: 700; color: #15803d; margin-bottom: 4px;">[ĐÃ KÝ ĐIỆN TỬ BỞI BÊN A]</div>`
+        }
             <div class="sig-meta" style="font-size: 8pt; color: #15803d; border-top: 1px dashed #cbd5e1; padding-top: 4px;">
               ✓ Ký số xác thực: ${docData.signatures.partyA.certificateProvider || 'VNPT-CA'} (Serial: ${docData.signatures.partyA.certificateReference || 'VNPT-ECA-ALSM-01'})<br/>
               Thời gian: ${new Date(docData.signatures.partyA.signedAt || Date.now()).toLocaleString('vi-VN')}
             </div>
           </div>
         `
-            : `
+        : `
           <div class="sig-unsigned-label">(Ký, ghi rõ họ tên và đóng dấu)</div>
         `
-        }
+      }
       </div>
       <div class="sig-fullname">${docData.signatures.partyA.signerName}</div>
     </div>
@@ -3240,9 +3268,8 @@ export class EnterpriseContractService {
       <div class="sig-role">${docData.signatures.partyB.roleTitle}</div>
       <div class="sig-title-info">Chức vụ: ${docData.signatures.partyB.signerTitle}</div>
       <div class="sig-space">
-        ${
-          docData.signatures.partyB.isSigned
-            ? `
+        ${docData.signatures.partyB.isSigned
+        ? `
           <div class="sig-signed-box">
             [ĐÃ KÝ ĐIỆN TỬ BỞI BÊN B]
             <div class="sig-meta">
@@ -3251,10 +3278,10 @@ export class EnterpriseContractService {
             </div>
           </div>
         `
-            : `
+        : `
           <div class="sig-unsigned-label">(Ký, ghi rõ họ tên và đóng dấu)</div>
         `
-        }
+      }
       </div>
       <div class="sig-fullname">${docData.signatures.partyB.signerName}</div>
     </div>
@@ -3429,11 +3456,11 @@ export class EnterpriseContractService {
       qrPayment =
         payment?.status === 'READY'
           ? {
-              ...payment,
-              paymentInstructions: [
-                'Use the displayed approved account, exact invoice amount and reference. Submit payment proof for finance verification.',
-              ],
-            }
+            ...payment,
+            paymentInstructions: [
+              'Use the displayed approved account, exact invoice amount and reference. Submit payment proof for finance verification.',
+            ],
+          }
           : null;
     }
 
