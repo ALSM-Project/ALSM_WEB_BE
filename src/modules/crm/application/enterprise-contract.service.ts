@@ -35,6 +35,7 @@ import { numberToVietnameseWords } from './enterprise-contract-pdf.service';
 import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
 import { executeNativeCollectionKeyset } from '../../../shared/database/mongo-keyset-pagination';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
+import { syncSignedContractToCrmLead } from './contract-lead-sync.helper';
 
 export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
   articleNumber: a.articleNumber,
@@ -267,9 +268,9 @@ export class EnterpriseContractService {
     const { docs: items, limit, pagination } = await executeNativeCollectionKeyset({
       collection: this.contractsCol,
       baseFilter: query,
-      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortSpecs: [{ field: 'createdAt', direction: 1, nullable: false }],
       sortBy: 'createdAt',
-      sortOrder: 'desc',
+      sortOrder: 'asc',
       cursor: params.cursor,
       limit: params.limit,
       defaultLimit: 15,
@@ -1354,47 +1355,62 @@ export class EnterpriseContractService {
             dueAt: dueDate,
             paymentDueHours: PAYMENT_DUE_HOURS,
             referenceCode: `ALSM ${invoiceNumber}`,
-          items: [
-            {
-              description: `Enterprise Modernization Program (${contract.serviceMode}) - ${contract.scope?.screensQuota || 100} screens`,
-              quantity: 1,
-              unitPrice: subtotal,
-              amount: subtotal,
-            },
-          ],
-          paymentMethod: 'VIETQR_BANK_TRANSFER',
-          createdAt: now,
-          updatedAt: now,
-        };
+            items: [
+              {
+                description: `Enterprise Modernization Program (${contract.serviceMode}) - ${contract.scope?.screensQuota || 100} screens`,
+                quantity: 1,
+                unitPrice: subtotal,
+                amount: subtotal,
+              },
+            ],
+            paymentMethod: 'VIETQR_BANK_TRANSFER',
+            createdAt: now,
+            updatedAt: now,
+          };
 
           await this.invoicesCol.insertOne(newInvoice);
 
-        // Send Email Notification
-        if (this.mailService && signerRecord.email) {
-          const web1Url = process.env.WEB1_URL || 'http://localhost:5173';
-          this.mailService
-            .sendContractSignedNotification({
-              to: signerRecord.email,
-              customerName: signerRecord.name || 'Quý khách hàng',
-              contractNumber: contract.contractNumber,
-              totalValueVnd: total,
-              invoiceNumber,
-              paymentUrl: `${web1Url}/billing/invoices/${newInvoice._id.toString()}/pay`,
-            })
-            .catch((e) => console.warn('Failed to send contract signed email notification:', e));
-        }
+          // Send Email Notification
+          if (this.mailService && signerRecord.email) {
+            const web1Url = process.env.WEB1_URL || 'http://localhost:5173';
+            this.mailService
+              .sendContractSignedNotification({
+                to: signerRecord.email,
+                customerName: signerRecord.name || 'Quý khách hàng',
+                contractNumber: contract.contractNumber,
+                totalValueVnd: total,
+                invoiceNumber,
+                paymentUrl: `${web1Url}/billing/invoices/${newInvoice._id.toString()}/pay`,
+              })
+              .catch((e) => console.warn('Failed to send contract signed email notification:', e));
+          }
         } else {
-        invoiceNumber = existingInvoice.invoiceNumber || invoiceNumber;
-      }
+          invoiceNumber = existingInvoice.invoiceNumber || invoiceNumber;
+        }
       } catch (invErr) {
-      console.warn('Auto invoice creation non-fatal error:', invErr);
+        console.warn('Auto invoice creation non-fatal error:', invErr);
       }
     }
 
-  // Auto-sync CRM Lead to Closed Won when contract is signed on Web 3
-  if (bothSigned) {
-    await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email);
-  }
+    // Auto-sync CRM Lead to Closed Won when contract is signed
+    if (bothSigned) {
+      await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email);
+    }
+    if (updatedSigningProcess.customerSigningStatus === 'SIGNED' || bothSigned) {
+      try {
+        await syncSignedContractToCrmLead(this.connection.db, {
+          ...contract,
+          signingProcess: updatedSigningProcess,
+          lifecycleStatus: nextLifecycle,
+          activationStatus: nextActivation,
+          status: nextStatus,
+          signedDate: now.toISOString().slice(0, 10),
+          updatedAt: now,
+        });
+      } catch (syncErr) {
+        console.warn('Non-fatal CRM lead sync after contract sign:', syncErr);
+      }
+    }
 
     return this.getContractDetail(contractId);
   }
@@ -1687,11 +1703,9 @@ export class EnterpriseContractService {
       actorUserId,
       actorName: 'ALSM Web 3 Activation Engine',
       timestamp: now.toISOString(),
-      details: `Electronic Contract fulfilled. Web 3 Partner Portal activated for ${
-        contract.customer?.companyName || contract.organizationName
-      }. Service Mode: ${contract.serviceMode}. Screen Quota: ${screensQuota}. ${
-        options?.reason ? `Reason: ${options.reason}.` : ''
-      }`,
+      details: `Electronic Contract fulfilled. Web 3 Partner Portal activated for ${contract.customer?.companyName || contract.organizationName
+        }. Service Mode: ${contract.serviceMode}. Screen Quota: ${screensQuota}. ${options?.reason ? `Reason: ${options.reason}.` : ''
+        }`,
     };
 
     await this.contractsCol.updateOne(
@@ -1708,6 +1722,20 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    try {
+      await syncSignedContractToCrmLead(this.connection.db, {
+        ...contract,
+        organizationId: orgId,
+        status: 'ACTIVE',
+        lifecycleStatus: 'COMPLETED',
+        activationStatus: 'COMPLETED',
+        activatedAt: now,
+        updatedAt: now,
+      });
+    } catch (syncErr) {
+      console.warn('Non-fatal CRM lead sync after contract activation:', syncErr);
+    }
 
     // 5. Send Web 3 Activation Email
     if (this.mailService && customerEmail) {
@@ -2032,8 +2060,8 @@ export class EnterpriseContractService {
         customerName: contract.customer?.representativeName || 'Customer Signatory',
         customerEmail: contract.customer?.contactEmail || '',
         amount: total,
-            amountVnd: total,
-            subtotalVnd: subtotal,
+        amountVnd: total,
+        subtotalVnd: subtotal,
         vatRate,
         taxAmountVnd: taxAmount,
         currency: contract.currency || 'VND',
@@ -2686,8 +2714,8 @@ export class EnterpriseContractService {
       customerName: contract.customer?.representativeName || contract.signingProcess?.customerSigner?.name || 'Customer Signatory',
       customerEmail: contract.customer?.contactEmail || contract.signingProcess?.customerSigner?.email || '',
       amount: total,
-            amountVnd: total,
-            subtotalVnd: subtotal,
+      amountVnd: total,
+      subtotalVnd: subtotal,
       vatRate,
       taxAmountVnd: taxAmount,
       currency: contract.currency || 'VND',
