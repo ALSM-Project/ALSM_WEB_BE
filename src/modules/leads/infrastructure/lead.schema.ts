@@ -115,7 +115,14 @@ LeadSchema.index({ source: 1 });
 LeadSchema.index({ priority: 1 });
 LeadSchema.index({ assignedToUserId: 1 });
 LeadSchema.index({ companyName: 'text', contactName: 'text', contactEmail: 'text' });
-LeadSchema.index({ createdAt: -1 });
+LeadSchema.index({ createdAt: -1, _id: -1 });
+LeadSchema.index({ status: 1, createdAt: -1, _id: -1 });
+LeadSchema.index({ source: 1, createdAt: -1, _id: -1 });
+LeadSchema.index({ priority: 1, createdAt: -1, _id: -1 });
+LeadSchema.index({ assignedToUserId: 1, createdAt: -1, _id: -1 });
+LeadSchema.index({ companyName: 1, _id: 1 });
+LeadSchema.index({ estimatedValue: -1, _id: -1 });
+LeadSchema.index({ updatedAt: -1, _id: -1 });
 LeadSchema.index(
   { dedupeKey: 1 },
   {

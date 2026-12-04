@@ -71,6 +71,13 @@ export class BankAccount {
 
 export const BankAccountSchema = SchemaFactory.createForClass(BankAccount);
 
-// Compound indexes for fast querying and duplicate checks
+// Compound indexes for fast querying, keyset pagination, and duplicate checks
 BankAccountSchema.index({ currency: 1, isDefault: 1 });
 BankAccountSchema.index({ bankName: 1, accountNumberHash: 1, currency: 1, country: 1 });
+BankAccountSchema.index({ createdAt: -1, _id: -1 });
+BankAccountSchema.index({ status: 1, createdAt: -1, _id: -1 });
+BankAccountSchema.index({ currency: 1, createdAt: -1, _id: -1 });
+BankAccountSchema.index({ status: 1, currency: 1, createdAt: -1, _id: -1 });
+BankAccountSchema.index({ bankName: 1, _id: 1 });
+BankAccountSchema.index({ accountHolderName: 1, _id: 1 });
+BankAccountSchema.index({ updatedAt: -1, _id: -1 });

@@ -1,3 +1,5 @@
+import { KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
+
 export enum ErrorLogSeverity {
   FATAL = 'FATAL',
   ERROR = 'ERROR',
@@ -46,16 +48,14 @@ export interface ErrorLogListQuery {
   severity?: ErrorLogSeverity;
   status?: ErrorLogStatus;
   search?: string;
-  page?: number;
+  cursor?: string;
   limit?: number;
 }
 
 export interface PaginatedErrorLogs {
   data: ErrorLogRecord[];
-  total: number;
-  page: number;
   limit: number;
-  totalPages: number;
+  pagination: KeysetPaginationMeta;
 }
 
 export interface ErrorLogRepository {

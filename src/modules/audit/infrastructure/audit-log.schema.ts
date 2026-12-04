@@ -19,16 +19,16 @@ export class AuditLog {
 export const AuditLogSchema = SchemaFactory.createForClass(AuditLog);
 
 // ─── Indexes ──────────────────────────────────────────────────────
-// Primary listing sort & org-scoped queries
-AuditLogSchema.index({ organizationId: 1, createdAt: -1 });
+// Primary listing sort & org-scoped keyset queries
+AuditLogSchema.index({ organizationId: 1, createdAt: -1, _id: -1 });
 // Filter by actor
-AuditLogSchema.index({ actorUserId: 1, createdAt: -1 });
+AuditLogSchema.index({ actorUserId: 1, createdAt: -1, _id: -1 });
 // Filter by action type
-AuditLogSchema.index({ action: 1, createdAt: -1 });
+AuditLogSchema.index({ action: 1, createdAt: -1, _id: -1 });
 // Filter by resource type + id
-AuditLogSchema.index({ resourceType: 1, resourceId: 1, createdAt: -1 });
+AuditLogSchema.index({ resourceType: 1, resourceId: 1, createdAt: -1, _id: -1 });
 // Global chronological listing (admin view)
-AuditLogSchema.index({ createdAt: -1 });
+AuditLogSchema.index({ createdAt: -1, _id: -1 });
 // 7-year TTL — MongoDB deletes documents when expiresAt is in the past.
 AuditLogSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 // Invitation mutations use deterministic event keys so transaction retries/replays cannot duplicate audits.

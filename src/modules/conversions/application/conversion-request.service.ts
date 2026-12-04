@@ -21,6 +21,11 @@ import {
   ManagedProjectStage,
   ProjectStatus,
 } from '../../projects/domain/project.types';
+import {
+  computeQueryFingerprint,
+  KeysetPaginationMeta,
+} from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
 
 export interface CreateConversionRequestDto {
   projectName: string;
@@ -186,8 +191,8 @@ export class ConversionRequestService {
 
   async listOrganizationRequests(
     organizationId?: string,
-    query?: { status?: string; search?: string; page?: number; limit?: number },
-  ): Promise<{ items: any[]; total: number; page: number; totalPages: number }> {
+    query?: { status?: string; search?: string; cursor?: string; limit?: number },
+  ): Promise<{ items: any[]; limit: number; pagination: KeysetPaginationMeta }> {
     const filter: any = {};
     if (organizationId && organizationId !== 'ALL') {
       filter.organizationId = new Types.ObjectId(organizationId);
@@ -207,26 +212,30 @@ export class ConversionRequestService {
       ];
     }
 
-    const page = Math.max(1, Number(query?.page) || 1);
-    const limit = Math.min(50, Math.max(1, Number(query?.limit) || 10));
-    const skip = (page - 1) * limit;
+    const filterHash = computeQueryFingerprint({
+      organizationId: organizationId && organizationId !== 'ALL' ? organizationId : undefined,
+      status: query?.status && query.status !== 'ALL' ? query.status : undefined,
+      search: query?.search?.trim(),
+    });
 
-    const [items, total] = await Promise.all([
-      this.requestModel
-        .find(filter)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean()
-        .exec(),
-      this.requestModel.countDocuments(filter),
-    ]);
+    const { docs, limit, pagination } = await executeMongooseKeyset({
+      model: this.requestModel,
+      baseFilter: filter,
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortBy: 'createdAt',
+      sortOrder: 'desc',
+      cursor: query?.cursor,
+      limit: query?.limit,
+      defaultLimit: 10,
+      maxLimit: 50,
+      filterHash,
+      lean: true,
+    });
 
     return {
-      items: items.map((i) => ({ ...i, id: String(i._id) })),
-      total,
-      page,
-      totalPages: Math.ceil(total / limit) || 1,
+      items: docs.map((i) => ({ ...i, id: String(i._id) })),
+      limit,
+      pagination,
     };
   }
 

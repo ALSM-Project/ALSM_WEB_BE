@@ -128,7 +128,7 @@ describe('OrganizationUsageService (Cross-Organization Quota Monitoring)', () =>
   });
 
   it('lists cross-organization usage with calculated metrics and healthy status', async () => {
-    const res = await service.listOrganizationUsage({ page: 1, limit: 10 });
+    const res = await service.listOrganizationUsage({ limit: 10 });
 
     expect(res.items).toHaveLength(1);
     const item = res.items[0];
@@ -143,12 +143,12 @@ describe('OrganizationUsageService (Cross-Organization Quota Monitoring)', () =>
   it('correctly flags NEAR_LIMIT and EXCEEDED statuses when screen usage crosses thresholds', async () => {
     // 85% used -> NEAR_LIMIT
     (screenModel.countDocuments as jest.Mock).mockResolvedValueOnce(85);
-    const nearRes = await service.listOrganizationUsage({ page: 1, limit: 10 });
+    const nearRes = await service.listOrganizationUsage({ limit: 10 });
     expect(nearRes.items[0].health).toBe(UsageHealthStatus.NEAR_LIMIT);
 
     // 100% used -> EXCEEDED
     (screenModel.countDocuments as jest.Mock).mockResolvedValueOnce(105);
-    const exceededRes = await service.listOrganizationUsage({ page: 1, limit: 10 });
+    const exceededRes = await service.listOrganizationUsage({ limit: 10 });
     expect(exceededRes.items[0].health).toBe(UsageHealthStatus.EXCEEDED);
   });
 

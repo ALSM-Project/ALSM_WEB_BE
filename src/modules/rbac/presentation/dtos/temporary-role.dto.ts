@@ -129,9 +129,10 @@ export class EligibleStaffQueryDto {
   @IsString()
   eligibility?: string;
 
-  @ApiPropertyOptional({ description: 'Page number', default: 1 })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  page?: number | string;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ description: 'Items per page', default: 10 })
   @IsOptional()

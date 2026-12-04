@@ -12,9 +12,7 @@ describe('AuditLogService (UC 3.13.10)', () => {
       find: jest.fn().mockReturnValue({
         populate: jest.fn().mockReturnValue({
           sort: jest.fn().mockReturnValue({
-            skip: jest.fn().mockReturnValue({
-              limit: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
-            }),
+            limit: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
           }),
         }),
       }),
@@ -52,10 +50,15 @@ describe('AuditLogService (UC 3.13.10)', () => {
     );
   });
 
-  it('clamps page and limit to safe bounds', async () => {
-    const result = await service.list({ page: 0, limit: 9999 });
-    expect(result.page).toBe(1);
+  it('clamps limit to safe bounds and returns keyset pagination metadata', async () => {
+    const result = await service.list({ limit: 9999 });
     expect(result.limit).toBe(100);
+    expect(result.pagination).toEqual({
+      nextCursor: null,
+      previousCursor: null,
+      hasNextPage: false,
+      hasPreviousPage: false,
+    });
   });
 
   it('filters by target across resourceType and resourceId with regex', async () => {
@@ -76,21 +79,19 @@ describe('AuditLogService (UC 3.13.10)', () => {
     auditModel.find = jest.fn().mockReturnValue({
       populate: jest.fn().mockReturnValue({
         sort: jest.fn().mockReturnValue({
-          skip: jest.fn().mockReturnValue({
-            limit: jest.fn().mockReturnValue({
-              exec: jest.fn().mockResolvedValue([
-                {
-                  _id: 'log-1',
-                  action: 'USER_LOCKED',
-                  resourceType: 'USER',
-                  resourceId: 'u-123',
-                  ipAddress: '10.0.0.1',
-                  createdAt: mockDate,
-                  actorUserId: { fullName: 'Alice Admin', email: 'alice@example.com' },
-                  metadata: { reason: 'Policy violation' },
-                },
-              ]),
-            }),
+          limit: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue([
+              {
+                _id: 'log-1',
+                action: 'USER_LOCKED',
+                resourceType: 'USER',
+                resourceId: 'u-123',
+                ipAddress: '10.0.0.1',
+                createdAt: mockDate,
+                actorUserId: { fullName: 'Alice Admin', email: 'alice@example.com' },
+                metadata: { reason: 'Policy violation' },
+              },
+            ]),
           }),
         }),
       }),

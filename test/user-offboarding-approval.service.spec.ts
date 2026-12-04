@@ -194,7 +194,16 @@ describe('UserOffboardingApprovalService (UC-89)', () => {
 
     mockWorkforceService = {
       validateInternalEmployee: jest.fn().mockResolvedValue({ id: 'mem-1' }),
-      searchEmployees: jest.fn().mockResolvedValue({ items: [], total: 0, page: 1, limit: 10, totalPages: 1 }),
+      searchEmployees: jest.fn().mockResolvedValue({
+        items: [],
+        limit: 10,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      }),
       getInternalOrganization: jest.fn().mockResolvedValue({ id: 'org-1' }),
     };
 

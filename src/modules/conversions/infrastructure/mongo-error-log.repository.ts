@@ -10,6 +10,8 @@ import {
   ErrorLogSummary,
   PaginatedErrorLogs,
 } from '../domain/error-log.types';
+import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
 
 @Injectable()
 export class MongoErrorLogRepository implements ErrorLogRepository {
@@ -42,10 +44,6 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
     organizationId: string,
     query: ErrorLogListQuery,
   ): Promise<PaginatedErrorLogs> {
-    const page = Math.max(1, query.page ?? 1);
-    const limit = Math.min(100, Math.max(1, query.limit ?? 20));
-    const skip = (page - 1) * limit;
-
     const pId = Types.ObjectId.isValid(projectId) ? new Types.ObjectId(projectId) : projectId;
     const orgId = Types.ObjectId.isValid(organizationId) ? new Types.ObjectId(organizationId) : organizationId;
 
@@ -59,7 +57,6 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
         },
       ],
     };
-
     if (query.severity) filter.severity = query.severity;
     if (query.status) filter.status = query.status;
     if (query.search) {
@@ -69,17 +66,31 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
       ];
     }
 
-    const [docs, total] = await Promise.all([
-      this.model.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).exec(),
-      this.model.countDocuments(filter).exec(),
-    ]);
+    const filterHash = computeQueryFingerprint({
+      projectId,
+      organizationId,
+      severity: query.severity,
+      status: query.status,
+      search: query.search,
+    });
+
+    const { docs, limit, pagination } = await executeMongooseKeyset({
+      model: this.model,
+      baseFilter: filter,
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortBy: 'createdAt',
+      sortOrder: 'desc',
+      cursor: query.cursor,
+      limit: query.limit,
+      defaultLimit: 20,
+      maxLimit: 100,
+      filterHash,
+    });
 
     return {
       data: docs.map((d) => this.map(d)),
-      total,
-      page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      pagination,
     };
   }
 

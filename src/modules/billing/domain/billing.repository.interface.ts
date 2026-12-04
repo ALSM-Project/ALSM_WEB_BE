@@ -1,4 +1,5 @@
 import { ClientSession } from 'mongoose';
+import { KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
 import {
   BillingCycle,
   InvoiceStatus,
@@ -116,7 +117,7 @@ export interface InvoiceQueryOptions {
   startDate?: Date | string;
   endDate?: Date | string;
   search?: string;
-  skip?: number;
+  cursor?: string;
   limit?: number;
 }
 
@@ -127,7 +128,11 @@ export interface IInvoiceRepository {
   findByInvoiceNumber?(invoiceNumber: string): Promise<InvoiceProps | null>;
   findByContractNumber?(contractNumber: string): Promise<InvoiceProps | null>;
   findByContractId?(contractId: string): Promise<InvoiceProps | null>;
-  findInvoices?(options: InvoiceQueryOptions): Promise<{ items: InvoiceProps[]; total: number }>;
+  findInvoices?(options: InvoiceQueryOptions): Promise<{
+    items: InvoiceProps[];
+    pagination: KeysetPaginationMeta;
+    limit: number;
+  }>;
   countDocuments(): Promise<number>;
   create(props: Omit<InvoiceProps, 'id'>): Promise<InvoiceProps>;
   markPaid(id: string, paymentMethod: string, cassoTxId?: string): Promise<InvoiceProps | null>;
@@ -224,9 +229,9 @@ export interface IQuoteRequestRepository {
   findLatestByUser(userId: string): Promise<QuoteRequestProps | null>;
   findAll(
     filters?: { status?: QuoteRequestStatus },
-    page?: number,
+    cursor?: string,
     limit?: number,
-  ): Promise<{ items: QuoteRequestProps[]; total: number }>;
+  ): Promise<{ items: QuoteRequestProps[]; pagination: KeysetPaginationMeta; limit: number }>;
   create(props: Omit<QuoteRequestProps, 'id'>): Promise<QuoteRequestProps>;
   updateStatus(id: string, status: QuoteRequestStatus, reason?: string, session?: ClientSession, expectedStatus?: QuoteRequestStatus): Promise<QuoteRequestProps | null>;
   submitAppeal(id: string, message: string): Promise<QuoteRequestProps | null>;

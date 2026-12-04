@@ -5,6 +5,11 @@ import { IInvoiceRepository, InvoiceProps, InvoiceQueryOptions } from '../../dom
 import { InvoiceStatus } from '../../domain/billing.types';
 import { Invoice, InvoiceDocument } from '../invoice.schema';
 import { InvoiceMapper } from '../mapper/billing.mapper';
+import {
+  computeQueryFingerprint,
+  KeysetPaginationMeta,
+} from '../../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../../shared/database/mongo-keyset-pagination';
 
 @Injectable()
 export class MongoInvoiceRepository implements IInvoiceRepository {
@@ -59,7 +64,11 @@ export class MongoInvoiceRepository implements IInvoiceRepository {
     return doc ? InvoiceMapper.toDomain(doc) : null;
   }
 
-  async findInvoices(options: InvoiceQueryOptions): Promise<{ items: InvoiceProps[]; total: number }> {
+  async findInvoices(options: InvoiceQueryOptions): Promise<{
+    items: InvoiceProps[];
+    pagination: KeysetPaginationMeta;
+    limit: number;
+  }> {
     const filter: FilterQuery<InvoiceDocument> = {};
 
     const orClauses: any[] = [];
@@ -133,17 +142,36 @@ export class MongoInvoiceRepository implements IInvoiceRepository {
       }
     }
 
-    const skip = Math.max(0, options.skip || 0);
-    const limit = Math.max(1, Math.min(100, options.limit || 20));
+    const filterHash = computeQueryFingerprint({
+      userId: options.userId,
+      userEmail: options.userEmail?.toLowerCase().trim(),
+      organizationId: options.organizationId,
+      organizationIds: options.organizationIds,
+      contractNumber: options.contractNumber,
+      status: options.status,
+      planTier: options.planTier,
+      startDate: options.startDate,
+      endDate: options.endDate,
+      search: options.search?.trim(),
+    });
 
-    const [docs, total] = await Promise.all([
-      this.model.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).exec(),
-      this.model.countDocuments(filter).exec(),
-    ]);
+    const { docs, pagination, limit } = await executeMongooseKeyset({
+      model: this.model,
+      baseFilter: filter,
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortBy: 'createdAt',
+      sortOrder: 'desc',
+      cursor: options.cursor,
+      limit: options.limit,
+      defaultLimit: 20,
+      maxLimit: 100,
+      filterHash,
+    });
 
     return {
       items: docs.map(InvoiceMapper.toDomain),
-      total,
+      pagination,
+      limit,
     };
   }
 

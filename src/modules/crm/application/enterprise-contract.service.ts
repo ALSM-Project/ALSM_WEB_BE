@@ -32,6 +32,8 @@ import {
 } from '../domain/enterprise-contract-legal.constants';
 import { EnterpriseContractValidator } from '../domain/enterprise-contract-validation';
 import { numberToVietnameseWords } from './enterprise-contract-pdf.service';
+import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
+import { executeNativeCollectionKeyset } from '../../../shared/database/mongo-keyset-pagination';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 
 export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
@@ -159,7 +161,7 @@ export class EnterpriseContractService {
     userId?: string;
     userEmail?: string;
     isPlatformAdmin?: boolean;
-    page?: number;
+    cursor?: string;
     limit?: number;
   }) {
     const tenancyFilter = await this.buildTenancyFilter({
@@ -253,51 +255,58 @@ export class EnterpriseContractService {
 
     const query = andConditions.length > 1 ? { $and: andConditions } : andConditions[0] || {};
 
-    const page = Math.max(1, Number(params.page) || 1);
-    const limit = Math.max(1, Math.min(50, Number(params.limit) || 15));
-    const skip = (page - 1) * limit;
+    const filterHash = computeQueryFingerprint({
+      tab: tabUpper,
+      serviceMode: params.serviceMode && params.serviceMode !== 'ALL' ? params.serviceMode : undefined,
+      search: params.search?.trim(),
+      organizationId: params.organizationId,
+      userId: params.userId,
+      isPlatformAdmin: Boolean(params.isPlatformAdmin),
+    });
 
-    const [total, items] = await Promise.all([
-      this.contractsCol.countDocuments(query),
-      this.contractsCol
-        .find(query, {
-          projection: {
-            _id: 1,
-            contractNumber: 1,
-            title: 1,
-            organizationId: 1,
-            organizationName: 1,
-            serviceMode: 1,
-            contractType: 1,
-            status: 1,
-            lifecycleStatus: 1,
-            reviewStatus: 1,
-            activationStatus: 1,
-            paymentStatus: 1,
-            plan: 1,
-            effectiveDate: 1,
-            endDate: 1,
-            signedDate: 1,
-            totalValue: 1,
-            currency: 1,
-            'commercialTerms.totalValue': 1,
-            'commercialTerms.currency': 1,
-            'scope.screensQuota': 1,
-            maxScreens: 1,
-            remainingScreens: 1,
-            customer: 1,
-            'signingProcess.customerSigningStatus': 1,
-            'signingProcess.providerSigningStatus': 1,
-            'signingProcess.customerSigner': 1,
-            createdAt: 1,
-            updatedAt: 1,
-          },
-        })
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-    ]);
+    const { docs: items, limit, pagination } = await executeNativeCollectionKeyset({
+      collection: this.contractsCol,
+      baseFilter: query,
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortBy: 'createdAt',
+      sortOrder: 'desc',
+      cursor: params.cursor,
+      limit: params.limit,
+      defaultLimit: 15,
+      maxLimit: 100,
+      filterHash,
+      projection: {
+        _id: 1,
+        contractNumber: 1,
+        title: 1,
+        organizationId: 1,
+        organizationName: 1,
+        serviceMode: 1,
+        contractType: 1,
+        status: 1,
+        lifecycleStatus: 1,
+        reviewStatus: 1,
+        activationStatus: 1,
+        paymentStatus: 1,
+        plan: 1,
+        effectiveDate: 1,
+        endDate: 1,
+        signedDate: 1,
+        totalValue: 1,
+        currency: 1,
+        'commercialTerms.totalValue': 1,
+        'commercialTerms.currency': 1,
+        'scope.screensQuota': 1,
+        maxScreens: 1,
+        remainingScreens: 1,
+        customer: 1,
+        'signingProcess.customerSigningStatus': 1,
+        'signingProcess.providerSigningStatus': 1,
+        'signingProcess.customerSigner': 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    });
 
     // Attach invoices & payment statuses
     const contractIds = items.map((doc) => doc._id.toString());
@@ -350,10 +359,8 @@ export class EnterpriseContractService {
     return {
       items: mappedItems,
       pagination: {
-        page,
         limit,
-        total,
-        totalPages: Math.ceil(total / limit) || 1,
+        ...pagination,
       },
     };
   }

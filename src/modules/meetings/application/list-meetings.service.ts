@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { MEETING_REPOSITORY, MeetingRecord, MeetingRepository, MeetingStatus } from '../domain/meeting.types';
+import { KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
 
 @Injectable()
 export class ListMeetingsService {
@@ -7,9 +8,9 @@ export class ListMeetingsService {
 
   async execute(params?: {
     status?: MeetingStatus;
-    page?: number;
+    cursor?: string;
     limit?: number;
-  }): Promise<{ items: MeetingRecord[]; total: number }> {
+  }): Promise<{ items: MeetingRecord[]; pagination: KeysetPaginationMeta; limit: number }> {
     return this.meetings.list(params);
   }
 }

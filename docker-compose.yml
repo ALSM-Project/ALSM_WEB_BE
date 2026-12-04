@@ -5,6 +5,7 @@ services:
     env_file:
       - .env
     environment:
+      REDIS_HOST: redis
       # Dedicated worker container handles conversion & AI validation jobs;
       # keep queue producer enabled in API while disabling in-process worker runners.
       CONVERSION_WORKER_ENABLED: "true"
@@ -34,6 +35,7 @@ services:
     env_file:
       - .env
     environment:
+      REDIS_HOST: redis
       CONVERSION_WORKER_ENABLED: "true"
       VALIDATION_WORKER_ENABLED: "true"
       STORAGE_ROOT: /app/storage
@@ -53,6 +55,8 @@ services:
 
   redis:
     image: redis:8-alpine
+    ports:
+      - "6380:6379"
     command:
       - redis-server
       - --appendonly

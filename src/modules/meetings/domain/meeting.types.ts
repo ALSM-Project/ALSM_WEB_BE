@@ -1,3 +1,5 @@
+import { KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
+
 export enum MeetingStatus {
   SCHEDULED = 'SCHEDULED',
   IN_PROGRESS = 'IN_PROGRESS',
@@ -56,7 +58,11 @@ export interface MeetingRepository {
   findById(id: string): Promise<MeetingRecord | null>;
   findDuplicate(hostUserId: string, title: string, scheduledStartTime: Date): Promise<MeetingRecord | null>;
   listByHost(hostUserId: string): Promise<MeetingRecord[]>;
-  list(params?: { status?: MeetingStatus; page?: number; limit?: number }): Promise<{ items: MeetingRecord[]; total: number }>;
+  list(params?: { status?: MeetingStatus; cursor?: string; limit?: number }): Promise<{
+    items: MeetingRecord[];
+    pagination: KeysetPaginationMeta;
+    limit: number;
+  }>;
   update(id: string, input: UpdateMeetingInput): Promise<MeetingRecord | null>;
   delete(id: string): Promise<boolean>;
 }

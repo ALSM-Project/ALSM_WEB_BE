@@ -189,7 +189,7 @@ export class PlatformAdminController {
   @RequirePermissions('audit.view')
   @ApiOperation({ summary: 'View immutable system audit logs (3.13.10)' })
   async listAuditLogs(
-    @Query('page') page?: string,
+    @Query('cursor') cursor?: string,
     @Query('limit') limit?: string,
     @Query('action') action?: string,
     @Query('resourceType') resourceType?: string,
@@ -201,7 +201,7 @@ export class PlatformAdminController {
     @Query('to') to?: string,
   ) {
     return this.auditLogService.list({
-      page: page ? parseInt(page, 10) : 1,
+      cursor,
       limit: limit ? parseInt(limit, 10) : 20,
       action,
       resourceType,

@@ -2,14 +2,26 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
+  Max,
   Min,
 } from 'class-validator';
 import { UsageHealthStatus } from '../domain/organization-usage.types';
+
+export const ORG_USAGE_SORT_FIELDS = [
+  'screenUsagePct',
+  'name',
+  'daysUntilContractExpiry',
+  'createdAt',
+  'lastActivityAt',
+  'screenUsage',
+  'activeProjects',
+] as const;
 
 export class ListOrganizationUsageQueryDto {
   @ApiPropertyOptional({ description: 'Search organization name, company, email, or Org ID' })
@@ -40,27 +52,26 @@ export class ListOrganizationUsageQueryDto {
   @IsOptional()
   scope?: string;
 
-  @ApiPropertyOptional({ default: 1 })
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  page?: number = 1;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ default: 10 })
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(100)
   @IsOptional()
   limit?: number = 10;
 
-  @ApiPropertyOptional({ default: 'screenUsagePct' })
-  @IsString()
+  @ApiPropertyOptional({ default: 'screenUsagePct', enum: ORG_USAGE_SORT_FIELDS })
+  @IsIn(ORG_USAGE_SORT_FIELDS)
   @IsOptional()
   sortBy?: string = 'screenUsagePct';
 
   @ApiPropertyOptional({ default: 'desc', enum: ['asc', 'desc'] })
-  @IsString()
+  @IsIn(['asc', 'desc'])
   @IsOptional()
   sortOrder?: 'asc' | 'desc' = 'desc';
 }

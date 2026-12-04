@@ -58,3 +58,5 @@ export class QuoteRequest {
 export const QuoteRequestSchema = SchemaFactory.createForClass(QuoteRequest);
 QuoteRequestSchema.index({ userId: 1, status: 1 });
 QuoteRequestSchema.index({ activeRequestUserId: 1 }, { unique: true, sparse: true });
+QuoteRequestSchema.index({ createdAt: -1, _id: -1 });
+QuoteRequestSchema.index({ status: 1, createdAt: -1, _id: -1 });

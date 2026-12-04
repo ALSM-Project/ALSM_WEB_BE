@@ -30,5 +30,8 @@ export class ErrorLog {
 }
 
 export const ErrorLogSchema = SchemaFactory.createForClass(ErrorLog);
-ErrorLogSchema.index({ organizationId: 1, projectId: 1, createdAt: -1 });
+ErrorLogSchema.index({ organizationId: 1, projectId: 1, createdAt: -1, _id: -1 });
+ErrorLogSchema.index({ organizationId: 1, projectId: 1, severity: 1, createdAt: -1, _id: -1 });
+ErrorLogSchema.index({ organizationId: 1, projectId: 1, status: 1, createdAt: -1, _id: -1 });
+ErrorLogSchema.index({ organizationId: 1, projectId: 1, severity: 1, status: 1, createdAt: -1, _id: -1 });
 ErrorLogSchema.index({ projectId: 1, severity: 1, status: 1 });

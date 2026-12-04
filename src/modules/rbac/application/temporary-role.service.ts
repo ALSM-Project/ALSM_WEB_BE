@@ -21,6 +21,8 @@ import { EffectivePermissionsService } from './effective-permissions.service';
 import { IRbacRepository, RBAC_REPOSITORY } from '../domain/rbac.repository.interface';
 import { Team } from '../../teams/infrastructure/team.schema';
 import { Project } from '../../projects/infrastructure/project.schema';
+import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
+import { paginateInMemoryKeysetOrThrow } from '../../../shared/database/mongo-keyset-pagination';
 
 export const MIN_TEMPORARY_ROLE_HOURS = 1;
 export const MAX_TEMPORARY_ROLE_HOURS = 24;
@@ -860,25 +862,36 @@ export class TemporaryRoleService {
       filtered = filtered.filter((i) => i.isEligible === wantEligible);
     }
 
-    filtered.sort((a, b) => {
-      if (a.isEligible !== b.isEligible) {
-        return a.isEligible ? -1 : 1;
-      }
-      return a.fullName.localeCompare(b.fullName);
+    const filterHash = computeQueryFingerprint({
+      search: query.search?.trim(),
+      department: query.department && query.department !== 'ALL' ? query.department : undefined,
+      currentRole: query.currentRole && query.currentRole !== 'ALL' ? query.currentRole : undefined,
+      accountStatus: query.accountStatus && query.accountStatus !== 'ALL' ? query.accountStatus : undefined,
+      eligibility: query.eligibility && query.eligibility !== 'ALL' ? query.eligibility : undefined,
+      sortBy: query.sortBy || 'eligibility_fullName',
+      sortOrder: query.sortOrder || 'asc',
     });
 
-    const page = Math.max(1, Number(query.page) || 1);
-    const limit = Math.max(1, Math.min(100, Number(query.limit) || 10));
-    const total = filtered.length;
-    const totalPages = Math.ceil(total / limit) || 1;
-    const paginatedItems = filtered.slice((page - 1) * limit, page * limit);
+    const { items: paginatedItems, limit, pagination } = paginateInMemoryKeysetOrThrow(filtered, {
+      cursor: query.cursor,
+      limit: Number(query.limit) || 10,
+      defaultLimit: 10,
+      maxLimit: 100,
+      sortBy: query.sortBy || 'eligibility_fullName',
+      sortOrder: query.sortOrder === 'desc' ? 'desc' : 'asc',
+      sortSpecs: [
+        { field: 'isEligible', direction: -1, nullable: false },
+        { field: 'fullName', direction: 1, nullable: false },
+        { field: 'id', direction: 1 },
+      ],
+      getId: (item) => item.id,
+      filterHash,
+    });
 
     return {
       items: paginatedItems,
-      total,
-      page,
       limit,
-      totalPages,
+      pagination,
       departmentOptions: Array.from(allDepartments).sort(),
       roleOptions: Array.from(allRoleNames).sort(),
     };

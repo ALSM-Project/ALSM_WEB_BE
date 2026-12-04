@@ -16,8 +16,16 @@ import { BankAccountEncryptionService } from '../../infrastructure/bank-account-
 import { AUDIT_REPOSITORY, AuditRepository } from '../../../audit/domain/audit.repository';
 import { CreateBankAccountDto } from '../../presentation/dto/create-bank-account.dto';
 import { UpdateBankAccountDto } from '../../presentation/dto/update-bank-account.dto';
-import { QueryBankAccountsDto } from '../../presentation/dto/query-bank-accounts.dto';
+import {
+  BANK_ACCOUNT_SORT_FIELDS,
+  QueryBankAccountsDto,
+} from '../../presentation/dto/query-bank-accounts.dto';
 import { toValidObjectId } from '../../../../shared/utils/object-id.util';
+import {
+  computeQueryFingerprint,
+  KeysetPaginationMeta,
+} from '../../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../../shared/database/mongo-keyset-pagination';
 
 export interface BankAccountSanitized {
   id: string;
@@ -43,11 +51,8 @@ export interface BankAccountSanitized {
 
 export interface BankAccountsListResult {
   items: BankAccountSanitized[];
-  pagination: {
-    page: number;
+  pagination: KeysetPaginationMeta & {
     limit: number;
-    total: number;
-    totalPages: number;
   };
   summary: {
     total: number;
@@ -70,13 +75,9 @@ export class BankAccountService {
   ) {}
 
   /**
-   * Lists bank accounts with search, filters, pagination, and summary metrics.
+   * Lists bank accounts with search, filters, keyset pagination, and summary metrics.
    */
   async list(query: QueryBankAccountsDto): Promise<BankAccountsListResult> {
-    const page = Math.max(1, Number(query.page) || 1);
-    const limit = Math.max(1, Math.min(100, Number(query.limit) || 10));
-    const skip = (page - 1) * limit;
-
     const filter: FilterQuery<BankAccountDocument> = {};
 
     if (query.status && query.status !== 'all') {
@@ -101,13 +102,43 @@ export class BankAccountService {
     }
 
     const sortField = query.sortBy || 'createdAt';
-    const sortDirection = query.sortOrder === 'asc' ? 1 : -1;
-    const sort: Record<string, 1 | -1> = { [sortField]: sortDirection };
+    if (!BANK_ACCOUNT_SORT_FIELDS.includes(sortField as (typeof BANK_ACCOUNT_SORT_FIELDS)[number])) {
+      throw new BadRequestException({
+        code: 'INVALID_SORT_FIELD',
+        message: `Unsupported sort field: ${sortField}`,
+      });
+    }
+    const sortOrder = query.sortOrder === 'asc' ? 'asc' : 'desc';
+    const sortDirection: 1 | -1 = sortOrder === 'asc' ? 1 : -1;
 
-    const [docs, filteredTotal, totalAll, activeCount, inactiveCount, defaultCount] =
+    const filterHash = computeQueryFingerprint({
+      status: query.status || 'all',
+      currency: query.currency?.trim().toUpperCase(),
+      search: query.search?.trim(),
+      sortBy: sortField,
+      sortOrder,
+    });
+
+    const [{ docs, limit, pagination }, totalAll, activeCount, inactiveCount, defaultCount] =
       await Promise.all([
-        this.bankAccountModel.find(filter).sort(sort).skip(skip).limit(limit).exec(),
-        this.bankAccountModel.countDocuments(filter).exec(),
+        executeMongooseKeyset({
+          model: this.bankAccountModel,
+          baseFilter: filter,
+          sortSpecs: [
+            {
+              field: sortField,
+              direction: sortDirection,
+              nullable: sortField !== 'createdAt' && sortField !== 'updatedAt',
+            },
+          ],
+          sortBy: sortField,
+          sortOrder,
+          cursor: query.cursor,
+          limit: query.limit,
+          defaultLimit: 10,
+          maxLimit: 100,
+          filterHash,
+        }),
         this.bankAccountModel.countDocuments({}).exec(),
         this.bankAccountModel.countDocuments({ status: 'active' }).exec(),
         this.bankAccountModel.countDocuments({ status: 'inactive' }).exec(),
@@ -119,10 +150,8 @@ export class BankAccountService {
     return {
       items,
       pagination: {
-        page,
         limit,
-        total: filteredTotal,
-        totalPages: Math.ceil(filteredTotal / limit) || 1,
+        ...pagination,
       },
       summary: {
         total: totalAll,
