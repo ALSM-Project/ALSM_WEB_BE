@@ -75,6 +75,7 @@ async function resolveDefaultCrmOrganizationId(
 export async function syncSignedContractToCrmLead(
   db: DbWithCollections | null | undefined,
   contract: Record<string, any> | null | undefined,
+  options?: { updateContractBacklink?: boolean },
 ): Promise<string | null> {
   if (!db || typeof db.collection !== 'function' || !isEnterpriseContractSigned(contract)) {
     return null;
@@ -170,6 +171,7 @@ export async function syncSignedContractToCrmLead(
     });
   }
 
+  const shouldUpdateContract = options?.updateContractBacklink !== false;
   const convertedOrgId = toObjectId(contractDoc.organizationId);
 
   if (existingLead) {
@@ -224,7 +226,7 @@ export async function syncSignedContractToCrmLead(
       },
     );
 
-    if (contractDoc._id) {
+    if (shouldUpdateContract && contractDoc._id) {
       await contractsCol.updateOne(
         { _id: contractDoc._id },
         { $set: { leadId: existingLead._id, crmLeadSyncedAt: now } },
@@ -314,19 +316,19 @@ export async function syncSignedContractToCrmLead(
     // Handle concurrent insert on unique (organizationId, sourceReference) index idempotently
     if (err?.code === 11000) {
       const concurrent = await leadsCol.findOne({ sourceReference: contractSourceRef });
-      if (concurrent?._id && contractDoc._id) {
+      if (concurrent?._id && shouldUpdateContract && contractDoc._id) {
         await contractsCol.updateOne(
           { _id: contractDoc._id },
           { $set: { leadId: concurrent._id, crmLeadSyncedAt: now } },
         );
         return String(concurrent._id);
       }
-      return null;
+      return concurrent?._id ? String(concurrent._id) : null;
     }
     throw err;
   }
 
-  if (contractDoc._id) {
+  if (shouldUpdateContract && contractDoc._id) {
     await contractsCol.updateOne(
       { _id: contractDoc._id },
       { $set: { leadId: newLeadId, crmLeadSyncedAt: now } },
