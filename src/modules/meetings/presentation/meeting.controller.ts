@@ -54,13 +54,13 @@ export class MeetingController {
     description: 'Requires meetings.view permission.',
   })
   @ApiQuery({ name: 'status', required: false, enum: MeetingStatus })
-  @ApiQuery({ name: 'page', required: false, type: Number })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiResponse({ status: 200, description: 'Meeting list retrieved successfully' })
   async list(@Query() query: ListMeetingsQueryDto) {
     return this.listMeetingsService.execute({
       status: query.status as MeetingStatus | undefined,
-      page: query.page ? Number(query.page) : undefined,
+      cursor: query.cursor,
       limit: query.limit ? Number(query.limit) : undefined,
     });
   }

@@ -24,10 +24,13 @@ import {
 } from '../domain/organization-usage.types';
 import {
   ListOrganizationUsageQueryDto,
+  ORG_USAGE_SORT_FIELDS,
   QuotaAmendmentDto,
   UpdateServiceStatusDto,
 } from '../presentation/organization-usage.dto';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
+import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
+import { paginateInMemoryKeysetOrThrow } from '../../../shared/database/mongo-keyset-pagination';
 
 @Injectable()
 export class OrganizationUsageService {
@@ -300,30 +303,44 @@ export class OrganizationUsageService {
       });
     }
 
-    // Sort items
+    // Keyset pagination over computed & sorted usage metrics
     const sortBy = query.sortBy || 'screenUsagePct';
-    const isAsc = query.sortOrder === 'asc';
-    items.sort((a, b) => {
-      let valA = (a as any)[sortBy];
-      let valB = (b as any)[sortBy];
-      if (valA === undefined) valA = 0;
-      if (valB === undefined) valB = 0;
-      if (valA < valB) return isAsc ? -1 : 1;
-      if (valA > valB) return isAsc ? 1 : -1;
-      return 0;
+    if (!ORG_USAGE_SORT_FIELDS.includes(sortBy as (typeof ORG_USAGE_SORT_FIELDS)[number])) {
+      throw new BadRequestException({
+        code: 'INVALID_SORT_FIELD',
+        message: `Unsupported sort field: ${sortBy}`,
+      });
+    }
+    const sortOrder = query.sortOrder === 'asc' ? 'asc' : 'desc';
+    const direction: 1 | -1 = sortOrder === 'asc' ? 1 : -1;
+
+    const filterHash = computeQueryFingerprint({
+      scope: query.scope,
+      organizationType: query.organizationType,
+      serviceMode: query.serviceMode,
+      contractStatus: query.contractStatus,
+      health: query.health,
+      search: query.search?.trim(),
+      sortBy,
+      sortOrder,
     });
 
-    const total = items.length;
-    const page = Math.max(1, query.page || 1);
-    const limit = Math.max(1, Math.min(100, query.limit || 10));
-    const paginatedItems = items.slice((page - 1) * limit, page * limit);
+    const { items: paginatedItems, limit, pagination } = paginateInMemoryKeysetOrThrow(items, {
+      cursor: query.cursor,
+      limit: query.limit,
+      defaultLimit: 10,
+      maxLimit: 100,
+      sortBy,
+      sortOrder,
+      sortSpecs: [{ field: sortBy, direction, nullable: true }],
+      getId: (item) => item.organizationId,
+      filterHash,
+    });
 
     return {
       items: paginatedItems,
-      total,
-      page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      pagination,
       thresholds: this.thresholds,
       lastSyncTime: new Date(),
     };

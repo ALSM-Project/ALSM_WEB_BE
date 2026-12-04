@@ -157,6 +157,11 @@ ContractAggregateSchema.index(
   { unique: true, name: 'contract_create_idempotency' },
 );
 ContractAggregateSchema.index({ leadId: 1, createdAt: -1 }, { name: 'contracts_by_lead' });
+ContractAggregateSchema.index({ createdAt: -1, _id: -1 }, { name: 'contracts_keyset_created' });
+ContractAggregateSchema.index({ organizationId: 1, createdAt: -1, _id: -1 }, { name: 'contracts_keyset_org_created' });
+ContractAggregateSchema.index({ serviceMode: 1, createdAt: -1, _id: -1 }, { name: 'contracts_keyset_mode_created' });
+ContractAggregateSchema.index({ lifecycleStatus: 1, createdAt: -1, _id: -1 }, { name: 'contracts_keyset_lifecycle_created' });
+ContractAggregateSchema.index({ status: 1, createdAt: -1, _id: -1 }, { name: 'contracts_keyset_status_created' });
 ContractAggregateSchema.index(
   { leadId: 1, lifecycleStatus: 1, providerCompletionStatus: 1, archiveStatus: 1, activationStatus: 1 },
   { name: 'contract_activation_gate' },

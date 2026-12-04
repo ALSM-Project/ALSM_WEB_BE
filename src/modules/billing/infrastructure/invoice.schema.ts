@@ -76,6 +76,9 @@ export class Invoice {
 }
 
 export const InvoiceSchema = SchemaFactory.createForClass(Invoice);
-InvoiceSchema.index({ userId: 1, createdAt: -1 });
+InvoiceSchema.index({ createdAt: -1, _id: -1 });
+InvoiceSchema.index({ userId: 1, createdAt: -1, _id: -1 });
 InvoiceSchema.index({ contractNumber: 1 });
-InvoiceSchema.index({ organizationId: 1, createdAt: -1 });
+InvoiceSchema.index({ organizationId: 1, createdAt: -1, _id: -1 });
+InvoiceSchema.index({ status: 1, createdAt: -1, _id: -1 });
+InvoiceSchema.index({ planTier: 1, createdAt: -1, _id: -1 });

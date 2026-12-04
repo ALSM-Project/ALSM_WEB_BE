@@ -47,3 +47,6 @@ export class Meeting {
 }
 
 export const MeetingSchema = SchemaFactory.createForClass(Meeting);
+MeetingSchema.index({ scheduledStartTime: 1, _id: 1 });
+MeetingSchema.index({ status: 1, scheduledStartTime: 1, _id: 1 });
+MeetingSchema.index({ hostUserId: 1, scheduledStartTime: 1, _id: 1 });

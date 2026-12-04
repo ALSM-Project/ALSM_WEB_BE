@@ -4,6 +4,8 @@ services:
     command: node dist/main
     env_file:
       - .env
+    environment:
+      - REDIS_HOST=redis
 
     ports:
       - "3000:${PORT:-3000}"
@@ -23,6 +25,8 @@ services:
     command: node dist/worker
     env_file:
       - .env
+    environment:
+      - REDIS_HOST=redis
 
     depends_on:
       redis:
@@ -30,6 +34,8 @@ services:
 
   redis:
     image: redis:8-alpine
+    ports:
+      - "6380:6379"
     command:
       - redis-server
       - --appendonly

@@ -194,12 +194,10 @@ export class ListMeetingRequestsQueryDto {
   @IsOptional()
   endDate?: string;
 
-  @ApiPropertyOptional({ default: 1 })
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
+  @IsString()
   @IsOptional()
-  page?: number = 1;
+  cursor?: string;
 
   @ApiPropertyOptional({ default: 10 })
   @Type(() => Number)

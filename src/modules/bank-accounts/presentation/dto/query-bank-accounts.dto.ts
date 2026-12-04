@@ -1,6 +1,16 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsEnum, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsEnum, IsIn, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+
+export const BANK_ACCOUNT_SORT_FIELDS = [
+  'createdAt',
+  'updatedAt',
+  'bankName',
+  'accountHolderName',
+  'currency',
+  'status',
+  'isDefault',
+] as const;
 
 export class QueryBankAccountsDto {
   @ApiPropertyOptional({ description: 'Search term by bank name, account holder, branch, or bank code' })
@@ -18,12 +28,10 @@ export class QueryBankAccountsDto {
   @IsString()
   currency?: string;
 
-  @ApiPropertyOptional({ description: 'Page number', default: 1, minimum: 1 })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  page?: number = 1;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ description: 'Page size limit', default: 10, minimum: 1, maximum: 100 })
   @IsOptional()
@@ -33,9 +41,9 @@ export class QueryBankAccountsDto {
   @Max(100)
   limit?: number = 10;
 
-  @ApiPropertyOptional({ description: 'Sort field', default: 'createdAt' })
+  @ApiPropertyOptional({ description: 'Sort field', default: 'createdAt', enum: BANK_ACCOUNT_SORT_FIELDS })
   @IsOptional()
-  @IsString()
+  @IsIn(BANK_ACCOUNT_SORT_FIELDS)
   sortBy?: string = 'createdAt';
 
   @ApiPropertyOptional({ description: 'Sort order', enum: ['asc', 'desc'], default: 'desc' })

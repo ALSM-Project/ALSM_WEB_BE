@@ -359,17 +359,32 @@ describe('ListMeetingsService (UC-43)', () => {
 
   it('returns a paginated list of meetings', async () => {
     const items = [makeMeeting(), makeMeeting({ id: 'meeting-2', title: 'Other Meeting' })];
-    meetings.list.mockResolvedValue({ items, total: 2 });
+    const pagination = {
+      nextCursor: null,
+      previousCursor: null,
+      hasNextPage: false,
+      hasPreviousPage: false,
+    };
+    meetings.list.mockResolvedValue({ items, limit: 20, pagination });
 
-    const result = await service.execute({ page: 1, limit: 20 });
+    const result = await service.execute({ limit: 20 });
 
     expect(result.items).toHaveLength(2);
-    expect(result.total).toBe(2);
-    expect(meetings.list).toHaveBeenCalledWith({ page: 1, limit: 20, status: undefined });
+    expect(result.pagination).toEqual(pagination);
+    expect(meetings.list).toHaveBeenCalledWith({ cursor: undefined, limit: 20, status: undefined });
   });
 
   it('passes status filter through to repository', async () => {
-    meetings.list.mockResolvedValue({ items: [], total: 0 });
+    meetings.list.mockResolvedValue({
+      items: [],
+      limit: 20,
+      pagination: {
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    });
 
     await service.execute({ status: MeetingStatus.SCHEDULED });
 

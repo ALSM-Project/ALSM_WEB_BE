@@ -328,7 +328,8 @@ export class BillingController {
     const result = await this.billingService.listQuoteRequests(user, query);
     return {
       items: result.items.map((item) => BillingPresenter.toQuoteRequestResponse(item)),
-      total: result.total,
+      limit: result.limit,
+      pagination: result.pagination,
     };
   }
 
@@ -432,13 +433,11 @@ export class BillingController {
   ) {
     const result = await this.billingService.getInvoices(user, query);
     // If client explicitly requested pagination parameters
-    if (query?.page || query?.limit) {
+    if (query?.cursor || query?.limit) {
       return {
         items: BillingPresenter.toInvoiceListResponse(result.items),
-        total: result.total,
-        page: result.page,
         limit: result.limit,
-        totalPages: result.totalPages,
+        pagination: result.pagination,
       };
     }
     // Backward-compatible array response for clients expecting a direct array

@@ -115,9 +115,10 @@ export class ListLeadsQueryDto {
   @IsString()
   search?: string;
 
-  @ApiPropertyOptional({ default: 1 })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  page?: number;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ default: 20 })
   @IsOptional()

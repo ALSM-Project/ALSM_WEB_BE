@@ -8,6 +8,11 @@ import {
 import { QuoteRequestStatus } from '../../domain/billing.types';
 import { QuoteRequest, QuoteRequestDocument } from '../quote-request.schema';
 import { QuoteRequestMapper } from '../mapper/billing.mapper';
+import {
+  computeQueryFingerprint,
+  KeysetPaginationMeta,
+} from '../../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../../shared/database/mongo-keyset-pagination';
 
 @Injectable()
 export class MongoQuoteRequestRepository implements IQuoteRequestRepository {
@@ -44,22 +49,32 @@ export class MongoQuoteRequestRepository implements IQuoteRequestRepository {
 
   async findAll(
     filters?: { status?: QuoteRequestStatus },
-    page = 1,
+    cursor?: string,
     limit = 10,
-  ): Promise<{ items: QuoteRequestProps[]; total: number }> {
+  ): Promise<{ items: QuoteRequestProps[]; pagination: KeysetPaginationMeta; limit: number }> {
     const query: FilterQuery<QuoteRequestDocument> = {};
     if (filters?.status) {
       query.status = filters.status;
     }
-    const skip = (page - 1) * limit;
-    const [docs, total] = await Promise.all([
-      this.model.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).exec(),
-      this.model.countDocuments(query).exec(),
-    ]);
+    const filterHash = computeQueryFingerprint({ status: filters?.status });
+
+    const { docs, pagination, limit: clampedLimit } = await executeMongooseKeyset({
+      model: this.model,
+      baseFilter: query,
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortBy: 'createdAt',
+      sortOrder: 'desc',
+      cursor,
+      limit,
+      defaultLimit: 10,
+      maxLimit: 100,
+      filterHash,
+    });
 
     return {
       items: docs.map((doc) => QuoteRequestMapper.toDomain(doc)),
-      total,
+      pagination,
+      limit: clampedLimit,
     };
   }
 

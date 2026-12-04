@@ -18,6 +18,10 @@ import { Organization, OrganizationDocument } from '../../organizations/infrastr
 import { ListInvoicesQueryDto } from '../presentation/billing.dto';
 import { generateInvoicePdfBuffer } from './invoice-pdf.generator';
 import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
+import {
+  clampKeysetLimit,
+  KeysetPaginationMeta,
+} from '../../../shared/pagination/keyset-pagination';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
@@ -347,9 +351,7 @@ export class BillingService implements OnModuleInit {
       }
     }
 
-    const page = Math.max(1, query?.page || 1);
-    const limit = Math.max(1, Math.min(100, query?.limit || 20));
-    const skip = (page - 1) * limit;
+    const limit = clampKeysetLimit(query?.limit, 20, 100);
 
     if (this.invoiceRepo.findInvoices) {
       const res = await this.invoiceRepo.findInvoices({
@@ -362,26 +364,27 @@ export class BillingService implements OnModuleInit {
         search: query?.search,
         startDate: query?.startDate,
         endDate: query?.endDate,
-        skip,
+        cursor: query?.cursor,
         limit,
       });
 
       return {
         items: res.items,
-        total: res.total,
-        page,
-        limit,
-        totalPages: Math.ceil(res.total / limit) || 1,
+        limit: res.limit,
+        pagination: res.pagination,
       };
     }
 
     const items = await this.invoiceRepo.findRecentByUser(userId, limit);
     return {
       items,
-      total: items.length,
-      page: 1,
       limit,
-      totalPages: 1,
+      pagination: {
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      } satisfies KeysetPaginationMeta,
     };
   }
 
@@ -740,16 +743,17 @@ export class BillingService implements OnModuleInit {
 
   async listQuoteRequests(
     user: AuthenticatedUser,
-    filters?: { status?: QuoteRequestStatus; page?: number; limit?: number },
-  ): Promise<{ items: QuoteRequestProps[]; total: number }> {
+    filters?: { status?: QuoteRequestStatus; cursor?: string; limit?: number },
+  ): Promise<{ items: QuoteRequestProps[]; pagination: KeysetPaginationMeta; limit: number }> {
     await this.assertQuoteManager(user);
-    if (filters?.page !== undefined && (!Number.isInteger(filters.page) || filters.page < 1)) {
-      throw new BadRequestException('Page must be a positive integer.');
-    }
     if (filters?.limit !== undefined && (!Number.isInteger(filters.limit) || filters.limit < 1 || filters.limit > 100)) {
       throw new BadRequestException('Limit must be an integer between 1 and 100.');
     }
-    return this.quoteRequestRepo.findAll(filters, filters?.page, filters?.limit);
+    return this.quoteRequestRepo.findAll(
+      filters?.status ? { status: filters.status } : undefined,
+      filters?.cursor,
+      filters?.limit,
+    );
   }
 
   async updateQuoteRequestStatus(

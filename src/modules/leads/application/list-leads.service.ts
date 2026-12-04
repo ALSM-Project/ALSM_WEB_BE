@@ -5,6 +5,7 @@ import {
   LeadRecord,
   LeadRepository,
 } from '../domain/lead.types';
+import { KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
 
 @Injectable()
 export class ListLeadsService {
@@ -14,12 +15,13 @@ export class ListLeadsService {
 
   async execute(params?: LeadListParams): Promise<{
     items: LeadRecord[];
-    total: number;
+    limit: number;
+    pagination: KeysetPaginationMeta;
     statusCounts: Record<string, number>;
   }> {
     this.logger.log(
       `Listing leads – status=${params?.status ?? 'ALL'}, source=${params?.source ?? 'ALL'}, ` +
-      `page=${params?.page ?? 1}, limit=${params?.limit ?? 20}, search=${params?.search ?? ''}`,
+      `cursor=${params?.cursor ? 'present' : 'none'}, limit=${params?.limit ?? 20}, search=${params?.search ?? ''}`,
     );
 
     const [result, statusCounts] = await Promise.all([
@@ -29,7 +31,8 @@ export class ListLeadsService {
 
     return {
       items: result.items,
-      total: result.total,
+      limit: result.limit,
+      pagination: result.pagination,
       statusCounts,
     };
   }

@@ -153,12 +153,12 @@ describe('Privileged Access Management (PAM) Staff Discovery & Elevation', () =>
   describe('getEligibleStaff', () => {
     it('discovers internal staff and correctly calculates PAM eligibility', async () => {
       const result = await service.getEligibleStaff(mockAdminId, {
-        page: 1,
         limit: 10,
       });
 
       expect(result.items.length).toBeGreaterThan(0);
-      expect(result.total).toBe(4);
+      expect(result.items.length).toBe(4);
+      expect(result.pagination.hasNextPage).toBe(false);
 
       // Admin user cannot elevate self
       const adminItem = result.items.find((i) => i.id === mockAdminId);

@@ -38,12 +38,10 @@ export class SearchWorkforceQueryDto {
   @IsString()
   status?: string;
 
-  @ApiPropertyOptional({ default: 1, minimum: 1 })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  page?: number = 1;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ default: 10, minimum: 1, maximum: 20 })
   @IsOptional()
@@ -113,19 +111,27 @@ export class WorkforceEmployeeDto {
   roles?: string[];
 }
 
+export class WorkforceKeysetPaginationDto {
+  @ApiPropertyOptional({ type: String, nullable: true })
+  nextCursor!: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  previousCursor!: string | null;
+
+  @ApiProperty()
+  hasNextPage!: boolean;
+
+  @ApiProperty()
+  hasPreviousPage!: boolean;
+}
+
 export class WorkforceSearchResponseDto {
   @ApiProperty({ type: [WorkforceEmployeeDto] })
   items!: WorkforceEmployeeDto[];
 
   @ApiProperty()
-  total!: number;
-
-  @ApiProperty()
-  page!: number;
-
-  @ApiProperty()
   limit!: number;
 
-  @ApiProperty()
-  totalPages!: number;
+  @ApiProperty({ type: WorkforceKeysetPaginationDto })
+  pagination!: WorkforceKeysetPaginationDto;
 }

@@ -61,7 +61,7 @@ export class ConversionRequestController {
     @Headers('x-organization-id') organizationHeader: string | undefined,
     @Query('status') status?: string,
     @Query('search') search?: string,
-    @Query('page') page?: string,
+    @Query('cursor') cursor?: string,
     @Query('limit') limit?: string,
   ) {
     let orgId: string | undefined;
@@ -72,7 +72,7 @@ export class ConversionRequestController {
     return this.service.listOrganizationRequests(orgId, {
       status,
       search,
-      page: page ? Number(page) : 1,
+      cursor,
       limit: limit ? Number(limit) : 10,
     });
   }

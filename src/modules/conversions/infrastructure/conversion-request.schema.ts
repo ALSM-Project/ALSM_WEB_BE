@@ -137,5 +137,7 @@ export class ConversionRequest {
 }
 
 export const ConversionRequestSchema = SchemaFactory.createForClass(ConversionRequest);
-ConversionRequestSchema.index({ organizationId: 1, createdAt: -1 });
-ConversionRequestSchema.index({ organizationId: 1, status: 1 });
+ConversionRequestSchema.index({ createdAt: -1, _id: -1 });
+ConversionRequestSchema.index({ status: 1, createdAt: -1, _id: -1 });
+ConversionRequestSchema.index({ organizationId: 1, createdAt: -1, _id: -1 });
+ConversionRequestSchema.index({ organizationId: 1, status: 1, createdAt: -1, _id: -1 });

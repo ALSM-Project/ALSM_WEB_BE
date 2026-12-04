@@ -123,9 +123,15 @@ describe('MeetingRequestService (Consultation Management)', () => {
   });
 
   it('lists meeting requests with pagination and status counts', async () => {
-    const res = await service.listMeetingRequests({ page: 1, limit: 10 });
+    const res = await service.listMeetingRequests({ limit: 10 });
     expect(res.items).toHaveLength(1);
-    expect(res.total).toBe(1);
+    expect(res.limit).toBe(10);
+    expect(res.pagination).toEqual({
+      nextCursor: null,
+      previousCursor: null,
+      hasNextPage: false,
+      hasPreviousPage: false,
+    });
     expect(res.statusCounts).toHaveProperty('NEW_REQUEST');
   });
 

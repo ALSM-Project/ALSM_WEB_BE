@@ -1,4 +1,4 @@
-import { ConflictException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, Model, Types } from 'mongoose';
 import { requireActiveTransaction } from '../../../shared/database/mongo-transaction-runner';
@@ -6,6 +6,7 @@ import { Lead, LeadDocument, UC58_LEAD_MODEL } from './lead.schema';
 import {
   CreateLeadInput,
   CreateLeadResult,
+  LEAD_SORT_FIELDS,
   LeadListParams,
   LeadRecord,
   LeadRepository,
@@ -19,6 +20,11 @@ import {
   UpdateLeadStatusOptions,
 } from '../domain/lead.types';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
+import {
+  computeQueryFingerprint,
+  KeysetPaginationMeta,
+} from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
 
 type MongoIdentifier = string | { toString(): string };
 
@@ -154,7 +160,11 @@ export class MongoLeadRepository implements LeadRepository {
     return doc ? this.map(doc) : null;
   }
 
-  async list(params?: LeadListParams): Promise<{ items: LeadRecord[]; total: number }> {
+  async list(params?: LeadListParams): Promise<{
+    items: LeadRecord[];
+    pagination: KeysetPaginationMeta;
+    limit: number;
+  }> {
     const filter: Record<string, unknown> = {};
     const clauses: Record<string, unknown>[] = [];
 
@@ -191,20 +201,46 @@ export class MongoLeadRepository implements LeadRepository {
     }
     if (clauses.length) filter.$and = clauses;
 
-    const page = Math.max(1, params?.page ?? 1);
-    const limit = Math.min(100, Math.max(1, params?.limit ?? 20));
-    const skip = (page - 1) * limit;
-
     const sortBy = params?.sortBy || 'createdAt';
-    const sortOrder = params?.sortOrder === 'asc' ? 1 : -1;
-    const sort: Record<string, 1 | -1> = { [sortBy]: sortOrder };
+    if (!LEAD_SORT_FIELDS.includes(sortBy as (typeof LEAD_SORT_FIELDS)[number])) {
+      throw new BadRequestException({
+        code: 'INVALID_SORT_FIELD',
+        message: `Unsupported sort field: ${sortBy}`,
+      });
+    }
+    const sortOrder = params?.sortOrder === 'asc' ? 'asc' : 'desc';
+    const sortDir: 1 | -1 = sortOrder === 'asc' ? 1 : -1;
 
-    const [docs, total] = await Promise.all([
-      this.model.find(filter).sort(sort).skip(skip).limit(limit).exec(),
-      this.model.countDocuments(filter).exec(),
-    ]);
+    const filterHash = computeQueryFingerprint({
+      status: params?.status,
+      source: params?.source,
+      priority: params?.priority,
+      assignedToUserId: params?.assignedToUserId,
+      search: params?.search?.trim(),
+      sortBy,
+      sortOrder,
+    });
 
-    return { items: docs.map((d) => this.map(d)), total };
+    const { docs, pagination, limit } = await executeMongooseKeyset({
+      model: this.model,
+      baseFilter: filter,
+      sortSpecs: [
+        {
+          field: sortBy,
+          direction: sortDir,
+          nullable: sortBy !== 'createdAt' && sortBy !== 'updatedAt',
+        },
+      ],
+      sortBy,
+      sortOrder,
+      cursor: params?.cursor,
+      limit: params?.limit,
+      defaultLimit: 20,
+      maxLimit: 100,
+      filterHash,
+    });
+
+    return { items: docs.map((d) => this.map(d)), pagination, limit };
   }
 
   async countByStatus(): Promise<Record<string, number>> {

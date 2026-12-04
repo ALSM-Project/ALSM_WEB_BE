@@ -141,5 +141,10 @@ export class MeetingRequest {
 export const MeetingRequestSchema = SchemaFactory.createForClass(MeetingRequest);
 MeetingRequestSchema.index({ 'customer.email': 1 });
 MeetingRequestSchema.index({ 'customer.companyName': 1 });
-MeetingRequestSchema.index({ 'assignment.assignedSalesId': 1, status: 1 });
-MeetingRequestSchema.index({ status: 1, createdAt: -1 });
+MeetingRequestSchema.index({ 'assignment.assignedSalesId': 1, status: 1, createdAt: -1, _id: -1 });
+MeetingRequestSchema.index({ 'scheduling.scheduledStartTime': 1, _id: 1 });
+MeetingRequestSchema.index({ priority: -1, _id: -1 });
+MeetingRequestSchema.index({ createdAt: -1, _id: -1 });
+MeetingRequestSchema.index({ status: 1, createdAt: -1, _id: -1 });
+MeetingRequestSchema.index({ 'customer.organizationId': 1, createdAt: -1, _id: -1 });
+MeetingRequestSchema.index({ 'customer.organizationId': 1, status: 1, createdAt: -1, _id: -1 });

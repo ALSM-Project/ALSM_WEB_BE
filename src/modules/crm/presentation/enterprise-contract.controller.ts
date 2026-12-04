@@ -75,7 +75,7 @@ export class EnterpriseContractController {
     @Query('tab') tab?: string,
     @Query('serviceMode') serviceMode?: string,
     @Query('search') search?: string,
-    @Query('page') page?: string,
+    @Query('cursor') cursor?: string,
     @Query('limit') limit?: string,
     @Headers('x-organization-id') orgId?: string,
   ) {
@@ -87,7 +87,7 @@ export class EnterpriseContractController {
       userId: user?.userId,
       userEmail: user?.email,
       isPlatformAdmin: user?.isPlatformAdmin,
-      page: page ? parseInt(page, 10) : 1,
+      cursor,
       limit: limit ? parseInt(limit, 10) : 15,
     });
   }
