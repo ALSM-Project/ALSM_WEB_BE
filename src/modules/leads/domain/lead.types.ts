@@ -163,13 +163,27 @@ export interface CreateLeadResult {
   replayed: boolean;
 }
 
+import { KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
+
+export const LEAD_SORT_FIELDS = [
+  'createdAt',
+  'updatedAt',
+  'companyName',
+  'contactName',
+  'status',
+  'priority',
+  'estimatedValue',
+  'lastContactedAt',
+  'nextFollowUpAt',
+] as const;
+
 export interface LeadListParams {
   status?: LeadStatus;
   source?: LeadSource;
   priority?: LeadPriority;
   assignedToUserId?: string;
   search?: string;
-  page?: number;
+  cursor?: string;
   limit?: number;
   sortBy?: string;
   sortOrder?: 'asc' | 'desc';
@@ -202,7 +216,11 @@ export interface UpdateLeadStatusOptions {
 export interface LeadRepository {
   create(input: CreateLeadInput): Promise<CreateLeadResult>;
   findById(id: string): Promise<LeadRecord | null>;
-  list(params?: LeadListParams): Promise<{ items: LeadRecord[]; total: number }>;
+  list(params?: LeadListParams): Promise<{
+    items: LeadRecord[];
+    pagination: KeysetPaginationMeta;
+    limit: number;
+  }>;
   countByStatus(): Promise<Record<string, number>>;
   updateStatus(
     id: string,

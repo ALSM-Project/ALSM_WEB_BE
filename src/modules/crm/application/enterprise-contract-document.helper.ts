@@ -191,7 +191,7 @@ export function buildContractDocumentData(contract: any, config?: any): Formatte
     'contracts@alsm.io';
   const providerBankAccount =
     contract?.commercialTerms?.bankAccountInfo ||
-    '0899886249 mở tại Ngân hàng TMCP Quân Đội (MB Bank) - Chi nhánh Đà Nẵng';
+    'Chờ xác nhận thông tin ngân hàng bởi quản trị viên';
 
   const customerLegalName = (
     contract?.customer?.companyName ||

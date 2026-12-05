@@ -395,6 +395,14 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       expect(contractsCol.updateOne).not.toHaveBeenCalled();
 
       jest.spyOn(service, 'getContractDetail').mockResolvedValueOnce({ id: contractId.toHexString() } as any);
+      usersCol.findOne.mockResolvedValueOnce({
+        _id: ownerUserId,
+        organizationId: orgAId,
+        email: 'owner@abc.com.vn',
+        isActive: true,
+        isLocked: false,
+        isEmailVerified: true,
+      });
       await service.submitContractPayment(
         contractId.toHexString(),
         { transactionRef: 'TX-OWNER' },

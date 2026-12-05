@@ -63,6 +63,7 @@ export interface IRbacRepository {
   findRolePermissionsByRoleIds(roleIds: string[]): Promise<string[]>;
   findAllRolePermissions(): Promise<Array<{ roleId: string; permissionKey: string }>>;
   updateRolePermissions(roleId: string, permissionKeys: string[]): Promise<string[]>;
+  ensureRolePermissions?(roleId: string, permissionKeys: string[]): Promise<void>;
 
   findUserRoles(userId: string): Promise<string[]>;
   findAllUserRoles(): Promise<Array<{ userId: string; roleId: string }>>;

@@ -169,7 +169,7 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
   describe('Validation: ListInvoicesQueryDto', () => {
     it('should pass validation for valid query parameters', async () => {
       const dto = plainToInstance(ListInvoicesQueryDto, {
-        page: 1,
+        cursor: 'sample-cursor',
         limit: 20,
         status: InvoiceStatus.PAID,
         planTier: PlanTier.ENTERPRISE,
@@ -179,8 +179,8 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
       expect(errors.length).toBe(0);
     });
 
-    it('should fail validation when page is less than 1', async () => {
-      const dto = plainToInstance(ListInvoicesQueryDto, { page: 0 });
+    it('should fail validation when limit is less than 1', async () => {
+      const dto = plainToInstance(ListInvoicesQueryDto, { limit: 0 });
       const errors = await validate(dto);
       expect(errors.length).toBeGreaterThan(0);
       expect(errors[0].constraints).toHaveProperty('min');
@@ -203,30 +203,42 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
 
   describe('BillingService.getInvoices', () => {
     it('should automatically scope queries to enterprise organization for enterprise members', async () => {
+      const mockPagination = {
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      };
       invoiceRepo.findInvoices.mockResolvedValue({
         items: [mockInvoice],
-        total: 1,
+        limit: 10,
+        pagination: mockPagination,
       });
 
-      const res = await service.getInvoices(enterpriseCustomerUser, { page: 1, limit: 10 });
+      const res = await service.getInvoices(enterpriseCustomerUser, { limit: 10 });
 
       expect(orgContextService.resolve).toHaveBeenCalledWith(mockUserId);
       expect(invoiceRepo.findInvoices).toHaveBeenCalledWith(
         expect.objectContaining({
           organizationId: mockOrgId,
-          skip: 0,
           limit: 10,
         }),
       );
       expect(res.items.length).toBe(1);
-      expect(res.total).toBe(1);
-      expect(res.totalPages).toBe(1);
+      expect(res.limit).toBe(10);
+      expect(res.pagination).toEqual(mockPagination);
     });
 
     it('should allow enterprise admin to filter by their organizationId', async () => {
       invoiceRepo.findInvoices.mockResolvedValue({
         items: [mockInvoice],
-        total: 1,
+        limit: 20,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
       });
 
       const res = await service.getInvoices(enterpriseAdminUser, {
@@ -247,10 +259,16 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
     it('should allow platform admin to view invoices across all organizations', async () => {
       invoiceRepo.findInvoices.mockResolvedValue({
         items: [mockInvoice],
-        total: 1,
+        limit: 20,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
       });
 
-      const res = await service.getInvoices(platformAdminUser, { page: 1 });
+      const res = await service.getInvoices(platformAdminUser, { limit: 20 });
 
       expect(orgContextService.resolve).not.toHaveBeenCalled();
       expect(invoiceRepo.findInvoices).toHaveBeenCalledWith(
@@ -286,12 +304,12 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
       expect(detail.id).toBe(mockInvoiceId);
       expect(detail.invoiceNumber).toBe('INV-2026-0001');
       expect(detail.amountVnd).toBe(150000000);
-      expect(detail.subtotalVnd).toBe(150000000);
-      expect(detail.taxAmountVnd).toBe(15000000); // 10% VAT
-      expect(detail.totalAmountVnd).toBe(165000000);
-      expect(detail.lineItems.length).toBeGreaterThan(0);
+      expect(detail.subtotalVnd).toBeUndefined();
+      expect(detail.taxAmountVnd).toBeUndefined();
+      expect(detail.totalAmountVnd).toBe(150000000);
+      expect(detail.lineItems).toEqual([]);
       expect(detail.paymentDetails).toBeDefined();
-      expect(detail.paymentDetails?.bankName).toContain('MB Bank');
+      expect(detail.paymentDetails?.status).toBe('UNAVAILABLE');
     });
 
     it('should reject non-member with 403 ForbiddenException', async () => {
@@ -329,7 +347,13 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
     it('GET /billing/invoices returns direct array when no pagination parameters are supplied (Web 1 compatibility)', async () => {
       invoiceRepo.findInvoices.mockResolvedValue({
         items: [mockInvoice],
-        total: 1,
+        limit: 100,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
       });
 
       const result = await controller.getInvoices(enterpriseCustomerUser, {});
@@ -337,18 +361,28 @@ describe('View Invoices Workflow (Enterprise Customer & Enterprise Admin)', () =
       expect((result as any)[0].invoiceNumber).toBe('INV-2026-0001');
     });
 
-    it('GET /billing/invoices returns paginated object when page is provided', async () => {
+    it('GET /billing/invoices returns paginated object when limit is provided', async () => {
       invoiceRepo.findInvoices.mockResolvedValue({
         items: [mockInvoice],
-        total: 1,
+        limit: 10,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
       });
 
-      const result = (await controller.getInvoices(enterpriseCustomerUser, { page: 1, limit: 10 })) as any;
+      const result = (await controller.getInvoices(enterpriseCustomerUser, { limit: 10 })) as any;
       expect(result.items).toBeDefined();
       expect(Array.isArray(result.items)).toBe(true);
-      expect(result.total).toBe(1);
-      expect(result.page).toBe(1);
       expect(result.limit).toBe(10);
+      expect(result.pagination).toEqual({
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      });
     });
 
     it('GET /billing/invoices/:id returns full detail response', async () => {

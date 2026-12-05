@@ -9,6 +9,11 @@ import {
   MeetingStatus,
 } from '../domain/meeting.types';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
+import {
+  computeQueryFingerprint,
+  KeysetPaginationMeta,
+} from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
 
 @Injectable()
 export class MongoMeetingRepository implements MeetingRepository {
@@ -63,21 +68,27 @@ export class MongoMeetingRepository implements MeetingRepository {
 
   async list(params?: {
     status?: MeetingStatus;
-    page?: number;
+    cursor?: string;
     limit?: number;
-  }): Promise<{ items: MeetingRecord[]; total: number }> {
+  }): Promise<{ items: MeetingRecord[]; pagination: KeysetPaginationMeta; limit: number }> {
     const filter: Record<string, unknown> = {};
     if (params?.status) filter['status'] = params.status;
-    const page = Math.max(1, params?.page ?? 1);
-    const limit = Math.min(100, Math.max(1, params?.limit ?? 20));
-    const skip = (page - 1) * limit;
 
-    const [docs, total] = await Promise.all([
-      this.model.find(filter).sort({ scheduledStartTime: 1 }).skip(skip).limit(limit).exec(),
-      this.model.countDocuments(filter).exec(),
-    ]);
+    const filterHash = computeQueryFingerprint({ status: params?.status });
+    const { docs, pagination, limit } = await executeMongooseKeyset({
+      model: this.model,
+      baseFilter: filter,
+      sortSpecs: [{ field: 'scheduledStartTime', direction: 1, nullable: false }],
+      sortBy: 'scheduledStartTime',
+      sortOrder: 'asc',
+      cursor: params?.cursor,
+      limit: params?.limit,
+      defaultLimit: 20,
+      maxLimit: 100,
+      filterHash,
+    });
 
-    return { items: docs.map((d) => this.map(d)), total };
+    return { items: docs.map((d) => this.map(d)), pagination, limit };
   }
 
   async update(id: string, input: any): Promise<MeetingRecord | null> {

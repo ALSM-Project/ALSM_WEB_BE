@@ -484,26 +484,34 @@ describe('UC-32: Enterprise Quote Request', () => {
           status: QuoteRequestStatus.PENDING,
         },
       ];
-      quoteRequestRepo.findAll.mockResolvedValue({ items: mockItems, total: 1 });
+      const mockPagination = {
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      };
+      quoteRequestRepo.findAll.mockResolvedValue({
+        items: mockItems,
+        limit: 10,
+        pagination: mockPagination,
+      });
 
       const result = await service.listQuoteRequests(salesManagerUser, {
         status: QuoteRequestStatus.PENDING,
-        page: 1,
         limit: 10,
       });
 
       expect(quoteRequestRepo.findAll).toHaveBeenCalledWith(
-        { status: QuoteRequestStatus.PENDING, page: 1, limit: 10 },
-        1,
+        { status: QuoteRequestStatus.PENDING },
+        undefined,
         10,
       );
       expect(result.items.length).toBe(1);
-      expect(result.total).toBe(1);
+      expect(result.limit).toBe(10);
+      expect(result.pagination).toEqual(mockPagination);
     });
 
     it.each([
-      [{ page: 0 }],
-      [{ page: 1.5 }],
       [{ limit: 0 }],
       [{ limit: 101 }],
       [{ limit: 1.5 }],
@@ -513,9 +521,22 @@ describe('UC-32: Enterprise Quote Request', () => {
     });
 
     it('accepts the maximum page size of 100', async () => {
-      quoteRequestRepo.findAll.mockResolvedValue({ items: [], total: 0 });
-      await service.listQuoteRequests(salesManagerUser, { page: 1, limit: 100 });
-      expect(quoteRequestRepo.findAll).toHaveBeenCalledWith({ page: 1, limit: 100 }, 1, 100);
+      quoteRequestRepo.findAll.mockResolvedValue({
+        items: [],
+        limit: 100,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      await service.listQuoteRequests(salesManagerUser, { limit: 100 });
+      expect(quoteRequestRepo.findAll).toHaveBeenCalledWith(
+        undefined,
+        undefined,
+        100,
+      );
     });
   });
 

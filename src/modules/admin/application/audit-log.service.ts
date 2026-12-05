@@ -6,9 +6,11 @@ type PDFDocConstructor = typeof PDFDoc;
 const PDFDocument: PDFDocConstructor =
   (PDFDoc as unknown as { default?: PDFDocConstructor }).default || PDFDoc;
 import { AuditLog, AuditLogDocument } from '../../audit/infrastructure/audit-log.schema';
+import { computeQueryFingerprint, KeysetPaginationMeta } from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
 
 export interface AuditLogListQuery {
-  page?: number;
+  cursor?: string;
   limit?: number;
   action?: string;
   resourceType?: string;
@@ -60,23 +62,36 @@ export class AuditLogService {
     return filter;
   }
 
-  async list(query?: AuditLogListQuery) {
-    const page = Math.max(1, query?.page || 1);
-    const limit = Math.min(100, Math.max(1, query?.limit || 20));
-    const skip = (page - 1) * limit;
-
+  async list(query?: AuditLogListQuery): Promise<{
+    items: Record<string, unknown>[];
+    limit: number;
+    pagination: KeysetPaginationMeta;
+  }> {
     const filter = this.buildFilter(query);
+    const filterHash = computeQueryFingerprint({
+      action: query?.action,
+      resourceType: query?.resourceType,
+      resourceId: query?.resourceId,
+      target: query?.target,
+      actor: query?.actor,
+      actorUserId: query?.actorUserId,
+      from: query?.from,
+      to: query?.to,
+    });
 
-    const [rawItems, total] = await Promise.all([
-      this.auditModel
-        .find(filter)
-        .populate('actorUserId', 'fullName email')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .exec(),
-      this.auditModel.countDocuments(filter),
-    ]);
+    const { docs: rawItems, limit, pagination } = await executeMongooseKeyset({
+      model: this.auditModel,
+      baseFilter: filter,
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
+      sortBy: 'createdAt',
+      sortOrder: 'desc',
+      cursor: query?.cursor,
+      limit: query?.limit,
+      defaultLimit: 20,
+      maxLimit: 100,
+      filterHash,
+      populate: [{ path: 'actorUserId', select: 'fullName email' }],
+    });
 
     const items = rawItems.map((item) => {
       const hasToObject = item as unknown as { toObject?: () => Record<string, unknown> };
@@ -101,10 +116,8 @@ export class AuditLogService {
 
     return {
       items,
-      total,
-      page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      pagination,
     };
   }
 

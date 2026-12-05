@@ -94,16 +94,16 @@ export class UpdateProviderCompanyProfileDto {
   contactPhone?: string;
 
   @IsString()
-  @IsNotEmpty({ message: 'Bank name is required' })
-  bankName!: string;
+  @IsOptional()
+  bankName?: string;
 
   @IsString()
-  @IsNotEmpty({ message: 'Bank account number is required' })
-  bankAccountNumber!: string;
+  @IsOptional()
+  bankAccountNumber?: string;
 
   @IsString()
-  @IsNotEmpty({ message: 'Bank account holder name is required' })
-  bankAccountHolder!: string;
+  @IsOptional()
+  bankAccountHolder?: string;
 
   @IsString()
   @IsOptional()

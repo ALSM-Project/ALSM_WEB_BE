@@ -139,13 +139,10 @@ export class ListQuoteRequestsQueryDto {
   @IsEnum(QuoteRequestStatus)
   status?: QuoteRequestStatus;
 
-  @ApiPropertyOptional({ example: 1, description: 'Page number for pagination (1-based)' })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(100000)
-  page?: number;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ example: 10, description: 'Number of records per page' })
   @IsOptional()
@@ -190,6 +187,24 @@ export class CancelSubscriptionDto {
   @IsString()
   @MaxLength(1000)
   feedback?: string;
+}
+
+export class UpdateBankConfigDto {
+  @IsString()
+  @Matches(/^\d{6}$/)
+  bankId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  bankName!: string;
+
+  @IsString()
+  @Matches(/^\d{4,34}$/)
+  accountNumber!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  accountName!: string;
 }
 
 export class CreatePaymentDto {
@@ -730,12 +745,10 @@ export class QuoteRequestResponseDto {
 // ═════════════════════════════════════════════════════════════════
 
 export class ListInvoicesQueryDto {
-  @ApiPropertyOptional({ example: 1, default: 1, description: 'Page number for pagination' })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  page?: number;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ example: 20, default: 20, description: 'Items per page (max 100)' })
   @IsOptional()
@@ -848,19 +861,27 @@ export class InvoiceDetailResponseDto extends InvoiceResponseDto {
   downloadUrl!: string;
 }
 
+export class KeysetPaginationDto {
+  @ApiPropertyOptional({ type: String, nullable: true })
+  nextCursor!: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  previousCursor!: string | null;
+
+  @ApiProperty({ example: true })
+  hasNextPage!: boolean;
+
+  @ApiProperty({ example: false })
+  hasPreviousPage!: boolean;
+}
+
 export class PaginatedInvoicesResponseDto {
   @ApiProperty({ type: [InvoiceResponseDto] })
   items!: InvoiceResponseDto[];
 
-  @ApiProperty({ example: 3 })
-  total!: number;
-
-  @ApiProperty({ example: 1 })
-  page!: number;
-
   @ApiProperty({ example: 20 })
   limit!: number;
 
-  @ApiProperty({ example: 1 })
-  totalPages!: number;
+  @ApiProperty({ type: KeysetPaginationDto })
+  pagination!: KeysetPaginationDto;
 }

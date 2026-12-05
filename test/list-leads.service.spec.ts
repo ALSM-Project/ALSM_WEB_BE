@@ -37,7 +37,16 @@ describe('ListLeadsService (UC-58)', () => {
     repository = {
       create: jest.fn(),
       findById: jest.fn(),
-      list: jest.fn().mockResolvedValue({ items: [mockLead], total: 1 }),
+      list: jest.fn().mockResolvedValue({
+        items: [mockLead],
+        limit: 20,
+        pagination: {
+          nextCursor: null,
+          previousCursor: null,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      }),
       countByStatus: jest.fn().mockResolvedValue({
         [LeadStatus.QUALIFIED]: 1,
         [LeadStatus.NEW]: 0,
@@ -56,12 +65,12 @@ describe('ListLeadsService (UC-58)', () => {
 
 
   it('lists leads with pagination and status counts', async () => {
-    const result = await service.execute({ page: 1, limit: 10 });
+    const result = await service.execute({ limit: 10 });
 
-    expect(repository.list).toHaveBeenCalledWith({ page: 1, limit: 10 });
+    expect(repository.list).toHaveBeenCalledWith({ limit: 10 });
     expect(repository.countByStatus).toHaveBeenCalled();
     expect(result.items).toHaveLength(1);
-    expect(result.total).toBe(1);
+    expect(result.pagination.hasNextPage).toBe(false);
     expect(result.items[0].companyName).toBe('FinTech Dynamics Corp');
     expect(result.statusCounts[LeadStatus.QUALIFIED]).toBe(1);
   });
@@ -83,13 +92,22 @@ describe('ListLeadsService (UC-58)', () => {
   });
 
   it('handles empty results gracefully', async () => {
-    repository.list.mockResolvedValueOnce({ items: [], total: 0 });
+    repository.list.mockResolvedValueOnce({
+      items: [],
+      limit: 20,
+      pagination: {
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    });
     repository.countByStatus.mockResolvedValueOnce({});
 
     const result = await service.execute({ search: 'NonExistent' });
 
     expect(result.items).toHaveLength(0);
-    expect(result.total).toBe(0);
+    expect(result.pagination.hasNextPage).toBe(false);
     expect(result.statusCounts).toEqual({});
   });
 });

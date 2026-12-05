@@ -10,6 +10,7 @@ import {
   IsOptional,
   IsString,
   Min,
+  MaxLength,
 } from 'class-validator';
 import {
   ConsultationType,
@@ -194,12 +195,10 @@ export class ListMeetingRequestsQueryDto {
   @IsOptional()
   endDate?: string;
 
-  @ApiPropertyOptional({ default: 1 })
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
+  @IsString()
   @IsOptional()
-  page?: number = 1;
+  cursor?: string;
 
   @ApiPropertyOptional({ default: 10 })
   @Type(() => Number)
@@ -337,6 +336,22 @@ export class AddInternalNoteDto {
   @IsString()
   @IsNotEmpty()
   content!: string;
+}
+
+export class ConvertMeetingToOpportunityDto {
+  @IsString()
+  @IsOptional()
+  @MaxLength(120)
+  title?: string;
+
+  @IsNumber()
+  @IsOptional()
+  @Min(0)
+  estimatedValue?: number;
+
+  @IsString()
+  @IsOptional()
+  notes?: string;
 }
 
 export class CreateEnterpriseQuoteFromMeetingDto {

@@ -31,7 +31,7 @@ export class MongoContractAggregateRepository implements ContractAggregateReposi
     @InjectModel(ContractAggregate.name) private readonly contracts: Model<ContractAggregate>,
     @InjectModel(ContractVersion.name) private readonly versions: Model<ContractVersion>,
     @InjectModel(ContractAccessGrant.name) private readonly grants: Model<ContractAccessGrant>,
-  ) {}
+  ) { }
 
   async onApplicationBootstrap(): Promise<void> {
     await Promise.all([this.contracts.init(), this.versions.init()]);
@@ -212,7 +212,7 @@ export class MongoContractAggregateRepository implements ContractAggregateReposi
   }
 
   async listForLead(leadId: string, organizationId: string): Promise<ContractWithCurrentVersion[]> {
-    const rows = await this.contracts.find({ leadId, organizationId }).sort({ createdAt: -1 }).exec();
+    const rows = await this.contracts.find({ leadId, organizationId }).sort({ createdAt: 1, _id: 1 }).exec();
     const results: ContractWithCurrentVersion[] = [];
     for (const row of rows) {
       const version = await this.versions.findById(row.currentVersionId).exec();
@@ -868,56 +868,58 @@ export class MongoContractAggregateRepository implements ContractAggregateReposi
   }
 
   private withVersion(contract: ContractAggregateDocument, version: ContractVersionDocument): ContractWithCurrentVersion {
-    return { contract: this.mapContract(contract), version: {
-      id: version.id,
-      contractId: String(version.contractId),
-      versionNumber: version.versionNumber,
-      reviewStatus: version.reviewStatus,
-      title: version.title,
-      plan: version.plan,
-      quoteId: version.quoteId,
-      annualValue: version.annualValue,
-      currency: 'VND',
-      effectiveDate: version.effectiveDate,
-      customerName: version.customerName,
-      customerContactName: version.customerContactName,
-      customerEmail: version.customerEmail,
-      createdByUserId: String(version.createdByUserId),
-      approvedTemplateVersionId: version.approvedTemplateVersionId,
-      approvedTemplateSnapshot: version.approvedTemplateSnapshot ? {
-        templateVersionId: version.approvedTemplateSnapshot.templateVersionId,
-        templateVersionNumber: version.approvedTemplateSnapshot.templateVersionNumber,
-        title: version.approvedTemplateSnapshot.title,
-        locale: version.approvedTemplateSnapshot.locale,
-        contentDigest: version.approvedTemplateSnapshot.contentDigest,
-        sections: version.approvedTemplateSnapshot.sections.map((section) => ({ heading: section.heading, body: section.body })),
-      } : undefined,
-      contentDigest: version.contentDigest,
-      canonicalDocument: version.canonicalDocument ? {
-        kind: version.canonicalDocument.kind,
-        storageReference: version.canonicalDocument.storageReference,
-        fileName: version.canonicalDocument.fileName,
-        sha256: version.canonicalDocument.sha256,
-        byteLength: version.canonicalDocument.byteLength,
-        encryption: version.canonicalDocument.encryption,
-        encryptionKeyVersion: version.canonicalDocument.encryptionKeyVersion,
-        rendererVersion: version.canonicalDocument.rendererVersion,
-        generatedAt: version.canonicalDocument.generatedAt,
-      } : undefined,
-      reviewDocument: version.reviewDocument ? {
-        kind: version.reviewDocument.kind,
-        storageReference: version.reviewDocument.storageReference,
-        fileName: version.reviewDocument.fileName,
-        sha256: version.reviewDocument.sha256,
-        byteLength: version.reviewDocument.byteLength,
-        encryption: version.reviewDocument.encryption,
-        encryptionKeyVersion: version.reviewDocument.encryptionKeyVersion,
-        rendererVersion: version.reviewDocument.rendererVersion,
-        generatedAt: version.reviewDocument.generatedAt,
-      } : undefined,
-      createdAt: version.createdAt,
-      updatedAt: version.updatedAt,
-    } };
+    return {
+      contract: this.mapContract(contract), version: {
+        id: version.id,
+        contractId: String(version.contractId),
+        versionNumber: version.versionNumber,
+        reviewStatus: version.reviewStatus,
+        title: version.title,
+        plan: version.plan,
+        quoteId: version.quoteId,
+        annualValue: version.annualValue,
+        currency: 'VND',
+        effectiveDate: version.effectiveDate,
+        customerName: version.customerName,
+        customerContactName: version.customerContactName,
+        customerEmail: version.customerEmail,
+        createdByUserId: String(version.createdByUserId),
+        approvedTemplateVersionId: version.approvedTemplateVersionId,
+        approvedTemplateSnapshot: version.approvedTemplateSnapshot ? {
+          templateVersionId: version.approvedTemplateSnapshot.templateVersionId,
+          templateVersionNumber: version.approvedTemplateSnapshot.templateVersionNumber,
+          title: version.approvedTemplateSnapshot.title,
+          locale: version.approvedTemplateSnapshot.locale,
+          contentDigest: version.approvedTemplateSnapshot.contentDigest,
+          sections: version.approvedTemplateSnapshot.sections.map((section) => ({ heading: section.heading, body: section.body })),
+        } : undefined,
+        contentDigest: version.contentDigest,
+        canonicalDocument: version.canonicalDocument ? {
+          kind: version.canonicalDocument.kind,
+          storageReference: version.canonicalDocument.storageReference,
+          fileName: version.canonicalDocument.fileName,
+          sha256: version.canonicalDocument.sha256,
+          byteLength: version.canonicalDocument.byteLength,
+          encryption: version.canonicalDocument.encryption,
+          encryptionKeyVersion: version.canonicalDocument.encryptionKeyVersion,
+          rendererVersion: version.canonicalDocument.rendererVersion,
+          generatedAt: version.canonicalDocument.generatedAt,
+        } : undefined,
+        reviewDocument: version.reviewDocument ? {
+          kind: version.reviewDocument.kind,
+          storageReference: version.reviewDocument.storageReference,
+          fileName: version.reviewDocument.fileName,
+          sha256: version.reviewDocument.sha256,
+          byteLength: version.reviewDocument.byteLength,
+          encryption: version.reviewDocument.encryption,
+          encryptionKeyVersion: version.reviewDocument.encryptionKeyVersion,
+          rendererVersion: version.reviewDocument.rendererVersion,
+          generatedAt: version.reviewDocument.generatedAt,
+        } : undefined,
+        createdAt: version.createdAt,
+        updatedAt: version.updatedAt,
+      }
+    };
   }
 
   private mapContract(doc: ContractAggregateDocument): ContractAggregateRecord {

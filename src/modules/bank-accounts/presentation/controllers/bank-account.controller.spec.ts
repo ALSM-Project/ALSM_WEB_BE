@@ -43,8 +43,17 @@ describe('BankAccountController', () => {
   });
 
   it('delegates list call to service', async () => {
-    const query = { page: 1, limit: 10 };
-    mockService.list.mockResolvedValue({ items: [], pagination: { total: 0 } });
+    const query = { limit: 10 };
+    mockService.list.mockResolvedValue({
+      items: [],
+      pagination: {
+        limit: 10,
+        nextCursor: null,
+        previousCursor: null,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    });
 
     const result = await controller.list(query as any);
     expect(service.list).toHaveBeenCalledWith(query);

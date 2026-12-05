@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { RbacService } from './rbac.service';
@@ -57,6 +57,18 @@ export class RbacSeedService implements OnApplicationBootstrap {
     await this.ensurePermission('billing.quotes.manage', 'Manage Enterprise Quotes', 'billing', 'Approve or update enterprise quote requests');
     await this.ensurePermission('billing.usage.view', 'View Usage', 'billing', 'View organization usage stats and quotas');
     await this.ensurePermission('billing.invoices.view', 'View Invoices', 'billing', 'View historical invoices and billing records');
+    await this.ensurePermission(
+      'billing.payments.confirm',
+      'Confirm invoice payments',
+      'billing',
+      'Verify payment and authorize contract activation',
+    );
+    await this.ensurePermission(
+      'billing.payments.configure',
+      'Manage receiving bank',
+      'billing',
+      'Approve the company receiving bank configuration',
+    );
     // Conversions
     await this.ensurePermission('conversions.view', 'View Conversions', 'conversions', 'View conversion projects and queue');
     await this.ensurePermission('conversions.queue.view', 'View Conversion Queue', 'conversions', 'View queue and conversion job items');
@@ -112,14 +124,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
     await this.ensurePermission('roles.temporary.manage', 'Manage Temporary Roles', 'rbac', 'Administrative oversight for temporary role elevations');
     // Diagnostics & System
     await this.ensurePermission('diagnostics.view', 'View Diagnostics', 'system', 'View system diagnostics and health');
-
-    // VSAM-to-PostgreSQL Data Migration
-    await this.ensurePermission('data_migration.view', 'View Data Migration', 'data_migration', 'View VSAM datasets, copybook layouts, and target PostgreSQL schemas');
-    await this.ensurePermission('data_migration.upload', 'Upload Legacy Data', 'data_migration', 'Upload extracted legacy data files (.txt, .dat, .csv, .zip)');
-    await this.ensurePermission('data_migration.map', 'Map Data Layouts', 'data_migration', 'Configure copybook-to-PostgreSQL field mappings');
-    await this.ensurePermission('data_migration.transform', 'Transform Legacy Data', 'data_migration', 'Queue and run asynchronous VSAM-to-PostgreSQL CSV transformations');
-    await this.ensurePermission('data_migration.import', 'Import Data to PostgreSQL', 'data_migration', 'Execute transactional data load into target PostgreSQL databases');
-    await this.ensurePermission('data_migration.reconcile', 'Reconcile Migrated Data', 'data_migration', 'Verify row counts and numeric sums against target PostgreSQL');
 
     // Section 3.A: Partner Management — Internal Staff
     await this.ensurePermission('partner.view', 'View Partners', 'partners', 'View the Partner list and Partner details');
@@ -305,12 +309,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.result.view',
       'partner_portal.error.view',
       'partner_portal.download',
-      'data_migration.view',
-      'data_migration.upload',
-      'data_migration.map',
-      'data_migration.transform',
-      'data_migration.import',
-      'data_migration.reconcile',
     ];
 
     await this.grantRolePermissions('ADMIN', allCatalogPermissionKeys);
@@ -364,14 +362,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'conversion_result.view_generated_code',
       'conversion_result.export',
       'conversion_result.notify_partner',
-      'conversations.view',
-      'conversations.create',
-      'data_migration.view',
-      'data_migration.upload',
-      'data_migration.map',
-      'data_migration.transform',
-      'data_migration.import',
-      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('SALES_MANAGER', [
@@ -459,21 +449,11 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'conversion_result.view_generated_code',
       'conversion_result.export',
       'conversion_result.notify_partner',
-      'conversations.view',
-      'conversations.create',
-      'data_migration.view',
-      'data_migration.upload',
-      'data_migration.map',
-      'data_migration.transform',
-      'data_migration.import',
-      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('ENTERPRISE_MEMBER', [
       'meetings.create',
       'meetings.view',
-      'conversations.view',
-      'conversations.create',
       'billing.usage.view',
       'partner_portal.dashboard.view',
       'partner_portal.project.view',
@@ -481,12 +461,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.result.view',
       'partner_portal.error.view',
       'partner_portal.download',
-      'data_migration.view',
-      'data_migration.upload',
-      'data_migration.map',
-      'data_migration.transform',
-      'data_migration.import',
-      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('ORGANIZATION_OWNER', [
@@ -530,12 +504,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.progress.view',
       'partner_portal.result.view',
       'partner_portal.download',
-      'data_migration.view',
-      'data_migration.upload',
-      'data_migration.map',
-      'data_migration.transform',
-      'data_migration.import',
-      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('PARTNER', [
@@ -543,15 +511,12 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_project.view',
       'projects.demo.view',
       'meetings.view',
-      'conversations.view',
-      'conversations.create',
       'partner_portal.dashboard.view',
       'partner_portal.project.view',
       'partner_portal.progress.view',
       'partner_portal.result.view',
       'partner_portal.error.view',
       'partner_portal.download',
-      'data_migration.view',
     ]);
 
     // Startup initializes RBAC metadata only. Identity provisioning must never run here.
@@ -569,7 +534,13 @@ export class RbacSeedService implements OnApplicationBootstrap {
     }).exec();
 
     if (!existing) {
+      try {
       await this.rbacService.createRole(normalizedKey, name, description, isSystem);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && (error as { code?: number }).code !== 11000)
+          throw error;
+        if (!(await this.roleModel.findOne({ $or: [{ id: normalizedKey }] }).exec())) throw error;
+      }
       this.logger.log(`Seeded role ${normalizedKey}`);
     } else if (isSystem && !existing.isSystem) {
       // Ensure system role flag is enforced in database
@@ -586,7 +557,14 @@ export class RbacSeedService implements OnApplicationBootstrap {
     const normalizedKey = key.trim().toLowerCase().replace(/\s+/g, '.');
     const existing = this.existingPermissions.get(normalizedKey) ?? this.existingPermissions.get(key);
     if (!existing) {
+      try {
       await this.rbacService.createPermission(normalizedKey, label, group, description);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && (error as { code?: number }).code !== 11000)
+          throw error;
+        if (!(await this.rbacService.getPermissions()).some((p) => p.key === normalizedKey))
+          throw error;
+      }
       this.existingPermissions.set(normalizedKey, { label, group, description });
       this.logger.log(`Seeded permission ${normalizedKey}`);
     } else {
@@ -595,11 +573,6 @@ export class RbacSeedService implements OnApplicationBootstrap {
   }
 
   private async grantRolePermissions(roleId: string, permissionKeys: string[]): Promise<void> {
-    const current = await this.rbacService.getRolePermissions(roleId);
-    const missing = permissionKeys.filter((k) => !current.includes(k) && this.existingPermissions.has(k));
-    if (missing.length > 0) {
-      const next = [...current, ...missing].filter((k) => this.existingPermissions.has(k));
-      await this.rbacService.updateRolePermissions(roleId, next);
-    }
+    await this.rbacService.ensureRolePermissions(roleId, permissionKeys);
   }
 }

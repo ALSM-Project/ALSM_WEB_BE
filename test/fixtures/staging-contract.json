@@ -1,0 +1,42 @@
+{
+  "id": "AUDIT-SYNTHETIC-ONLY",
+  "contractNumber": "QA-SYNTHETIC-20261130",
+  "version": "v1.0",
+  "title": "HỢP ĐỒNG KIỂM THỬ GIẢ LẬP",
+  "serviceMode": "WE_CONVERT_FOR_YOU",
+  "contractType": "ENTERPRISE_HYBRID_MSA",
+  "lifecycleStatus": "DRAFT",
+  "effectiveDate": "2026-11-30",
+  "endDate": "2027-11-29",
+  "customer": {
+    "companyName": "CÔNG TY GIẢ LẬP KIỂM THỬ",
+    "taxId": "0000000000",
+    "businessAddress": "Địa chỉ giả lập QA",
+    "representativeName": "Trần Giả Lập",
+    "representativeTitle": "Đại diện kiểm thử",
+    "contactEmail": "synthetic@example.invalid",
+    "contactPhone": "0000000000"
+  },
+  "scope": {
+    "screensQuota": 3,
+    "programsQuota": 2,
+    "storageGb": 1,
+    "targetTechnology": "React + Java",
+    "sourceCodeType": "Synthetic BMS/COBOL",
+    "supportTier": "QA"
+  },
+  "commercialTerms": {
+    "subtotal": 100000,
+    "discountPercent": 0,
+    "discountAmount": 0,
+    "vatRate": 10,
+    "vatAmount": 10000,
+    "totalValue": 110000,
+    "currency": "VND",
+    "bankAccountInfo": "SYNTHETIC-NO-PAYMENT"
+  },
+  "signingProcess": {
+    "providerSigningStatus": "NOT_SIGNED",
+    "customerSigningStatus": "NOT_SIGNED"
+  }
+}

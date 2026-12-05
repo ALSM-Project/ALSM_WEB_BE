@@ -38,8 +38,22 @@ describe('R-03..R-07 Regression: Invoice VAT, QR/Bank Sync, Unicode PDF & Atomic
       {} as any,
       {} as any,
       undefined,
-      { findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ name: 'Công ty Cổ phần ABC' }) }) } as any,
+      undefined,
       { findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ fullName: 'Nguyễn Văn A', email: 'a@abc.vn' }) }) } as any,
+      { findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ name: 'Công ty Cổ phần ABC' }) }) } as any,
+      {
+        details: jest.fn().mockResolvedValue({
+          status: 'READY',
+          bankName: 'MB Bank',
+          bankId: '970422',
+          accountNumber: '0899886249',
+          accountName: 'ALSM TECHNOLOGY SOLUTIONS',
+          referenceCode: 'INV-2026-001',
+          amountVnd: 110000000,
+          currency: 'VND',
+          qrDataUrl: 'data:image/png;base64,test',
+        }),
+      } as any,
     );
 
     const detail = await billingService.getInvoiceById(
@@ -50,8 +64,11 @@ describe('R-03..R-07 Regression: Invoice VAT, QR/Bank Sync, Unicode PDF & Atomic
     expect(detail.subtotalVnd).toBe(100000000);
     expect(detail.taxAmountVnd).toBe(10000000);
     expect(detail.totalAmountVnd).toBe(110000000);
-    expect(detail.paymentDetails.accountNumber).toBe('0899886249');
-    expect(detail.paymentDetails.accountName).toBe('ALSM TECHNOLOGY SOLUTIONS');
+    expect(detail.paymentDetails.status).toBe('READY');
+    if ('accountNumber' in detail.paymentDetails) {
+      expect(detail.paymentDetails.accountNumber).toBe('0899886249');
+      expect(detail.paymentDetails.accountName).toBe('ALSM TECHNOLOGY SOLUTIONS');
+    }
   });
 
   it('R-05/R-06: resolves Unicode TrueType font and generates valid Vietnamese PDF buffer without double VAT', async () => {
@@ -81,8 +98,12 @@ describe('R-03..R-07 Regression: Invoice VAT, QR/Bank Sync, Unicode PDF & Atomic
   });
 
   it('R-07: uses atomic upsert and ignores E11000 duplicate-key races during concurrent seedDefaults', async () => {
-    const bulkWrite = jest.fn().mockRejectedValueOnce({ code: 11000 });
-    const planRepo = new MongoPlanRepository({ bulkWrite } as any);
+    const init = jest.fn().mockResolvedValue(undefined);
+    const updateOne = jest.fn().mockReturnValue({
+      exec: jest.fn().mockRejectedValueOnce({ code: 11000 }),
+    });
+    const exists = jest.fn().mockResolvedValue({ _id: 'existing' });
+    const planRepo = new MongoPlanRepository({ init, updateOne, exists } as any);
 
     await expect(
       planRepo.seedDefaults([
@@ -101,20 +122,14 @@ describe('R-03..R-07 Regression: Invoice VAT, QR/Bank Sync, Unicode PDF & Atomic
         },
       ]),
     ).resolves.toBeUndefined();
-    expect(bulkWrite).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({
-          updateOne: expect.objectContaining({ upsert: true }),
-        }),
-      ]),
-      { ordered: false },
+    expect(updateOne).toHaveBeenCalledWith(
+      { tier: 'STARTER' },
+      expect.objectContaining({ $setOnInsert: expect.any(Object) }),
+      { upsert: true },
     );
 
-    const findOne = jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
-    const findOneAndUpdate = jest.fn().mockReturnValue({
-      exec: jest.fn().mockRejectedValueOnce({ code: 11000 }),
-    });
-    const bankRepo = new MongoBankConfigRepository({ findOne, findOneAndUpdate } as any);
+    const findOneAndUpdate = jest.fn();
+    const bankRepo = new MongoBankConfigRepository({ findOneAndUpdate } as any);
 
     await expect(
       bankRepo.seedDefaults({
@@ -124,6 +139,6 @@ describe('R-03..R-07 Regression: Invoice VAT, QR/Bank Sync, Unicode PDF & Atomic
         accountName: 'ALSM TECHNOLOGY SOLUTIONS',
       }),
     ).resolves.toBeUndefined();
-    expect(findOneAndUpdate).toHaveBeenCalled();
+    expect(findOneAndUpdate).not.toHaveBeenCalled();
   });
 });

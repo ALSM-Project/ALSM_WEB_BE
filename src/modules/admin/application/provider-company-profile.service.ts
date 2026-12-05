@@ -26,9 +26,9 @@ export const DEFAULT_ALSM_PROVIDER_PROFILE = {
   representativeTitle: 'Tổng Giám Đốc',
   contactEmail: 'contracts@alsm.io',
   contactPhone: '+84 24 7300 8899',
-  bankName: 'Ngân hàng TMCP Ngoại thương Việt Nam (Vietcombank)',
-  bankAccountNumber: '1029384756',
-  bankAccountHolder: 'CONG TY CP CONG NGHE HIEN DAI HOA PHAN MEM ALSM',
+  bankName: '',
+  bankAccountNumber: '',
+  bankAccountHolder: '',
   companyLogo: '/assets/logo.png',
   signatoryConfig: {
     signerName: 'Nguyễn Hữu Dũng',
@@ -112,9 +112,9 @@ export class ProviderCompanyProfileService {
       representativeTitle: dto.representativeTitle.trim(),
       contactEmail: dto.contactEmail.trim().toLowerCase(),
       contactPhone: dto.contactPhone?.trim(),
-      bankName: dto.bankName.trim(),
-      bankAccountNumber: dto.bankAccountNumber.trim(),
-      bankAccountHolder: dto.bankAccountHolder.trim(),
+      bankName: dto.bankName?.trim() || currentActive.bankName || '',
+      bankAccountNumber: dto.bankAccountNumber?.trim() || currentActive.bankAccountNumber || '',
+      bankAccountHolder: dto.bankAccountHolder?.trim() || currentActive.bankAccountHolder || '',
       companyLogo: dto.companyLogo?.trim() || currentActive.companyLogo,
       signatoryConfig: {
         signerName: dto.signatoryConfig.signerName.trim(),
@@ -190,9 +190,8 @@ export class ProviderCompanyProfileService {
       );
     }
 
-    if (!dto.bankName || !dto.bankAccountNumber || !dto.bankAccountHolder) {
-      throw new BadRequestException('Bank Name, Account Number, and Account Holder are mandatory.');
-    }
+    // Legacy legal-profile fields are archival only. Live receiving-account approval
+    // is enforced separately by PaymentService and bank_configs.
 
     if (!dto.signatoryConfig?.signerName || !dto.signatoryConfig?.signerEmail) {
       throw new BadRequestException('Contract Signatory configuration is required.');

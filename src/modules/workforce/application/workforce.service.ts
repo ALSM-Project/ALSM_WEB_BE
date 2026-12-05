@@ -34,6 +34,8 @@ import {
   WorkforceEmployeeDto,
   WorkforceSearchResponseDto,
 } from '../presentation/workforce.dto';
+import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
 
 const INTERNAL_ORG_NAME = 'ALSM Corporation (Internal Operations)';
 const INTERNAL_ORG_DOMAIN = 'alsm.internal';
@@ -116,16 +118,26 @@ export class WorkforceService implements OnModuleInit {
 
     if (!internalOrg) {
       this.logger.log('Creating ALSM Internal Organization...');
-      internalOrg = await this.orgModel.create({
-        name: INTERNAL_ORG_NAME,
-        type: OrganizationType.INTERNAL,
-        domain: INTERNAL_ORG_DOMAIN,
-        contactEmail: 'admin@alsm.internal',
-        status: 'ACTIVE',
-        engagementType: 'ALSM Enterprise Modernization Operations',
-        serviceMode: 'ALSM_MANAGED',
-        members: [],
-      });
+      const bootstrapId = new Types.ObjectId('414c534d494e5445524e414c');
+      try {
+        internalOrg = await this.orgModel.create({
+          _id: bootstrapId,
+          name: INTERNAL_ORG_NAME,
+          type: OrganizationType.INTERNAL,
+          domain: INTERNAL_ORG_DOMAIN,
+          contactEmail: 'admin@alsm.internal',
+          status: 'ACTIVE',
+          engagementType: 'ALSM Enterprise Modernization Operations',
+          serviceMode: 'ALSM_MANAGED',
+          members: [],
+        });
+      } catch (error) {
+        if ((error as { code?: number }).code !== 11000) throw error;
+        internalOrg = await this.orgModel
+          .findOne({ _id: bootstrapId, type: OrganizationType.INTERNAL })
+          .exec();
+        if (!internalOrg) throw error;
+      }
     } else if (internalOrg.type !== OrganizationType.INTERNAL) {
       internalOrg.type = OrganizationType.INTERNAL;
       await internalOrg.save();
@@ -322,9 +334,7 @@ export class WorkforceService implements OnModuleInit {
   ): Promise<WorkforceSearchResponseDto> {
     const internalOrg = await this.getInternalOrganization();
     const portal = query.portal || 'WEB2';
-    const page = Math.max(1, Number(query.page) || 1);
-    const limit = Math.min(100, Math.max(1, Number(query.limit) || 10));
-    const skip = (page - 1) * limit;
+
 
     const membershipFilter: Record<string, unknown> = {};
 
@@ -391,18 +401,32 @@ export class WorkforceService implements OnModuleInit {
       ];
     }
 
-    const [total, memberships] = await Promise.all([
-      this.membershipModel.countDocuments(membershipFilter),
-      this.membershipModel
-        .find(membershipFilter)
-        .sort({ status: 1, createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate('userId')
-        .populate('organizationId')
-        .lean()
-        .exec(),
-    ]);
+    const filterHash = computeQueryFingerprint({
+      portal,
+      organizationId: String(membershipFilter.organizationId),
+      memberType: membershipFilter.memberType,
+      status: membershipFilter.status,
+      q,
+    });
+
+    const { docs: memberships, limit, pagination } = await executeMongooseKeyset({
+      model: this.membershipModel,
+      baseFilter: membershipFilter,
+      sortSpecs: [
+        { field: 'status', direction: 1, nullable: false },
+        { field: 'createdAt', direction: -1, nullable: false },
+        { field: '_id', direction: -1 },
+      ],
+      sortBy: 'status_createdAt',
+      sortOrder: 'desc',
+      cursor: query.cursor,
+      limit: query.limit,
+      defaultLimit: 10,
+      maxLimit: 20,
+      filterHash,
+      populate: ['userId', 'organizationId'],
+      lean: true,
+    });
 
     // Active project workloads
     const targetUserIds = memberships.map((m) => m.userId?._id || m.userId);
@@ -461,10 +485,8 @@ export class WorkforceService implements OnModuleInit {
 
     return {
       items,
-      total,
-      page,
       limit,
-      totalPages: Math.ceil(total / limit) || 1,
+      pagination,
     };
   }
 

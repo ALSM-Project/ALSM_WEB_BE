@@ -26,12 +26,10 @@ export class ListErrorLogsQueryDto {
   @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
   search?: string;
 
-  @ApiPropertyOptional({ description: 'Page number (1-indexed)', default: 1 })
+  @ApiPropertyOptional({ description: 'Opaque keyset pagination cursor' })
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  page?: number;
+  @IsString()
+  cursor?: string;
 
   @ApiPropertyOptional({ description: 'Items per page (max 100)', default: 20 })
   @IsOptional()

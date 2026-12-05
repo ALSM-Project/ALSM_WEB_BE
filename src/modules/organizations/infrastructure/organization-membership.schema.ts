@@ -78,5 +78,5 @@ export class OrganizationMembership {
 export const OrganizationMembershipSchema = SchemaFactory.createForClass(OrganizationMembership);
 
 OrganizationMembershipSchema.index({ userId: 1, organizationId: 1 }, { unique: true });
-OrganizationMembershipSchema.index({ organizationId: 1, memberType: 1, status: 1 });
-OrganizationMembershipSchema.index({ memberType: 1, status: 1 });
+OrganizationMembershipSchema.index({ organizationId: 1, memberType: 1, status: 1, createdAt: -1, _id: -1 });
+OrganizationMembershipSchema.index({ memberType: 1, status: 1, createdAt: -1, _id: -1 });

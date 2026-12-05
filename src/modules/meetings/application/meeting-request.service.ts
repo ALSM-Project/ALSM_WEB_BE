@@ -36,8 +36,21 @@ import {
 import { GoogleCalendarService } from '../../../shared/google/google-calendar.service';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { Lead } from '../../crm/infrastructure/lead.schema';
+import { LeadStatus } from '../../crm/domain/lead.types';
 import { User } from '../../users/infrastructure/user.schema';
 import { NotificationsService } from '../../notifications/notifications.service';
+import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
+import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
+
+const MEETING_REQUEST_SORT_FIELDS = [
+  'createdAt',
+  'updatedAt',
+  'status',
+  'priority',
+  'requestId',
+  'topic',
+  'scheduling.scheduledStartTime',
+] as const;
 
 @Injectable()
 export class MeetingRequestService {
@@ -123,24 +136,57 @@ export class MeetingRequestService {
       ];
     }
 
-    const page = Math.max(1, query.page || 1);
-    const limit = Math.max(1, Math.min(100, query.limit || 10));
-    const skip = (page - 1) * limit;
+    const rawSortBy = query.sortBy || 'createdAt';
+    const sortField =
+      rawSortBy === 'scheduledStartTime' ? 'scheduling.scheduledStartTime' : rawSortBy;
+    if (!MEETING_REQUEST_SORT_FIELDS.includes(sortField as (typeof MEETING_REQUEST_SORT_FIELDS)[number])) {
+      throw new BadRequestException({
+        code: 'INVALID_SORT_FIELD',
+        message: `Unsupported sort field: ${sortField}`,
+      });
+    }
+    const sortOrder = query.sortOrder === 'asc' ? 'asc' : 'desc';
+    const sortDirection: 1 | -1 = sortOrder === 'asc' ? 1 : -1;
 
-    const sortField = query.sortBy || 'createdAt';
-    const sortDirection = query.sortOrder === 'asc' ? 1 : -1;
-    const sort: Record<string, 1 | -1> = { [sortField]: sortDirection };
+    const filterHash = computeQueryFingerprint({
+      organizationId: orgId,
+      projectId: query.projectId,
+      status: query.status,
+      consultationType: query.consultationType,
+      priority: query.priority,
+      assignedSalesId: query.assignedSalesId,
+      startDate: query.startDate,
+      endDate: query.endDate,
+      search: query.search?.trim(),
+      sortBy: sortField,
+      sortOrder,
+    });
 
-    const [items, total] = await Promise.all([
-      this.meetingRequestModel.find(filter).sort(sort).skip(skip).limit(limit).exec(),
-      this.meetingRequestModel.countDocuments(filter).exec(),
+    const [{ docs: items, limit, pagination }, statusCountsRaw] = await Promise.all([
+      executeMongooseKeyset({
+        model: this.meetingRequestModel,
+        baseFilter: filter,
+        sortSpecs: [
+          {
+            field: sortField,
+            direction: sortDirection,
+            nullable: sortField !== 'createdAt' && sortField !== 'updatedAt',
+          },
+        ],
+        sortBy: sortField,
+        sortOrder,
+        cursor: query.cursor,
+        limit: query.limit,
+        defaultLimit: 10,
+        maxLimit: 100,
+        filterHash,
+      }),
+      this.meetingRequestModel.aggregate([
+        { $match: filter },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+      ]),
     ]);
 
-    // Aggregate status counts for UI tabs
-    const statusCountsRaw = await this.meetingRequestModel.aggregate([
-      { $match: filter },
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-    ]);
     const statusCounts: Record<string, number> = {};
     for (const item of statusCountsRaw) {
       statusCounts[item._id] = item.count;
@@ -157,10 +203,8 @@ export class MeetingRequestService {
 
     return {
       items: sanitizedItems,
-      total,
-      page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      pagination,
       statusCounts,
       calendarIntegration: this.googleCalendar.getStatus(),
     };
@@ -697,7 +741,7 @@ export class MeetingRequestService {
       ],
       notes: `${dto.notes ? `${dto.notes}\n\n` : ''}Requirements:\nLegacy System: ${meeting.requirements.legacySystemType}\nEstimated Screens: ${meeting.requirements.estimatedScreens}\nTimeline: ${meeting.requirements.expectedTimeline || 'TBD'}\nOutcome: ${meeting.outcome?.summary || 'Qualified during consultation.'}`,
       organizationId: meeting.customer.organizationId || new Types.ObjectId(actor.userId),
-      status: 'QUALIFIED',
+      status: LeadStatus.ASSIGNED,
     });
 
     const savedLead = await lead.save();
