@@ -980,6 +980,8 @@ export class EnterpriseContractService {
       throw new BadRequestException('Contract is not in a submittable draft state.');
     }
 
+    this.assertContractLegalReadiness(contract);
+
     const now = new Date();
     const auditEntry = {
       id: randomUUID(),
@@ -1019,6 +1021,7 @@ export class EnterpriseContractService {
     let newReviewStatus = contract.reviewStatus;
 
     if (dto.action === 'APPROVE') {
+      this.assertContractLegalReadiness(contract);
       newLifecycle = 'READY_FOR_SIGNATURE';
       newReviewStatus = 'APPROVED';
     } else if (dto.action === 'REQUEST_CHANGES') {
@@ -1092,6 +1095,8 @@ export class EnterpriseContractService {
     if (contract.lifecycleStatus !== 'READY_FOR_SIGNATURE' && contract.lifecycleStatus !== 'ALSM_SIGNED') {
       throw new BadRequestException('Contract must be Approved before sending to customer.');
     }
+
+    this.assertContractLegalReadiness(contract);
 
     const now = new Date();
     const token = randomUUID();
@@ -1276,33 +1281,58 @@ export class EnterpriseContractService {
       }
     }
 
-    // Synchronize latest authorized signatory credentials before validation
-    if (!isAlsm && dto.signerName) {
+    // Synchronize latest organization legal profile & authorized signatory credentials before validation
+    if (!isAlsm) {
       if (!contract.customer) contract.customer = {};
-      contract.customer.representativeName = dto.signerName.trim();
-      if (dto.signerTitle) contract.customer.representativeTitle = dto.signerTitle.trim();
-      if (dto.signerEmail) contract.customer.contactEmail = dto.signerEmail.trim();
-
       if (!contract.parties) contract.parties = {};
       if (!contract.parties.customer) contract.parties.customer = {};
-      contract.parties.customer.signatoryName = dto.signerName.trim();
-      contract.parties.customer.representativeName = dto.signerName.trim();
+
+      if (contract.organizationId && this.connection?.db) {
+        const orgFilterId = Types.ObjectId.isValid(contract.organizationId)
+          ? new Types.ObjectId(contract.organizationId)
+          : contract.organizationId;
+        const orgDoc = await this.connection.db.collection('organizations').findOne(
+          { _id: orgFilterId as any },
+          { projection: { name: 1, legalProfile: 1 } },
+        );
+        const orgLegal = orgDoc?.legalProfile;
+        if (orgLegal) {
+          if (!contract.customer.companyName && (orgLegal.legalCompanyName || orgDoc?.name)) {
+            contract.customer.companyName = orgLegal.legalCompanyName || orgDoc.name;
+          }
+          if (!contract.customer.taxId && orgLegal.taxId) {
+            contract.customer.taxId = orgLegal.taxId;
+          }
+          if (
+            (!contract.customer.businessAddress || contract.customer.businessAddress.trim().length < 5) &&
+            orgLegal.registeredAddress
+          ) {
+            contract.customer.businessAddress = orgLegal.registeredAddress;
+          }
+        }
+      }
+
+      if (dto.signerName) {
+        contract.customer.representativeName = dto.signerName.trim();
+        contract.parties.customer.signatoryName = dto.signerName.trim();
+        contract.parties.customer.representativeName = dto.signerName.trim();
+      }
       if (dto.signerTitle) {
+        contract.customer.representativeTitle = dto.signerTitle.trim();
         contract.parties.customer.signatoryTitle = dto.signerTitle.trim();
         contract.parties.customer.representativeTitle = dto.signerTitle.trim();
       }
-      if (dto.signerEmail) contract.parties.customer.contactEmail = dto.signerEmail.trim();
+      if (dto.signerEmail) {
+        contract.customer.contactEmail = dto.signerEmail.trim();
+        contract.parties.customer.contactEmail = dto.signerEmail.trim();
+      }
     }
 
     // Statutory Legal Data Validation before allowing electronic signature
-    const validation = EnterpriseContractValidator.validate(contract);
-    if (!validation.canIssueOfficialContract) {
-      throw new BadRequestException({
-        code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
-        message: 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
-        errors: validation.errors,
-      });
-    }
+    this.assertContractLegalReadiness(
+      contract,
+      'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
+    );
 
     const now = new Date();
     const signatureHash = createHash('sha256')
@@ -3270,6 +3300,21 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 15. VALIDATE CONTRACT INTEGRITY & READINESS
   // ─────────────────────────────────────────────────────────────────────────────
+  private assertContractLegalReadiness(
+    contract: any,
+    customMessage = 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện.',
+  ): void {
+    const validation = EnterpriseContractValidator.validate(contract);
+    if (!validation.canIssueOfficialContract) {
+      const firstError = validation.errors[0]?.messageVi;
+      throw new BadRequestException({
+        code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
+        message: firstError ? `${customMessage} (${firstError})` : customMessage,
+        details: validation.errors,
+      });
+    }
+  }
+
   async validateContractIntegrity(contractIdOrNumber: string) {
     let contract: any = null;
     if (Types.ObjectId.isValid(contractIdOrNumber)) {

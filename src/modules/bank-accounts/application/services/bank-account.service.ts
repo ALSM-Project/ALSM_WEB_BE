@@ -637,6 +637,51 @@ export class BankAccountService {
     };
   }
 
+  /**
+   * Resolves the active receiving bank account (preferring the default VND account)
+   * with decrypted account number for VietQR / payment instruction generation.
+   */
+  async getActiveReceivingConfig(currency: string = 'VND'): Promise<{
+    id: string;
+    bankId: string;
+    bankName: string;
+    accountNumber: string;
+    accountName: string;
+    isActive: boolean;
+    approvedBy: string;
+    approvedAt: Date;
+  } | null> {
+    const doc = await this.bankAccountModel
+      .findOne({ status: 'active', currency: currency.toUpperCase() })
+      .sort({ isDefault: -1, updatedAt: -1 })
+      .exec();
+
+    if (!doc || !doc.bin || !/^\d{6}$/.test(doc.bin) || !doc.accountNumberEncrypted) {
+      return null;
+    }
+
+    try {
+      const accountNumber = this.encryption.decryptAccountNumber(doc.accountNumberEncrypted);
+      if (!accountNumber) return null;
+
+      return {
+        id: doc._id.toString(),
+        bankId: doc.bin,
+        bankName: doc.bankName,
+        accountNumber,
+        accountName: doc.accountHolderName,
+        isActive: true,
+        approvedBy: doc.updatedBy?.toString() || doc.createdBy?.toString() || 'PLATFORM_ADMIN',
+        approvedAt: doc.updatedAt || doc.createdAt || new Date(),
+      };
+    } catch (err) {
+      this.logger.warn(
+        `Failed to decrypt active bank account ${doc._id.toString()}: ${(err as Error)?.message || err}`,
+      );
+      return null;
+    }
+  }
+
   private sanitize(doc: BankAccountDocument): BankAccountSanitized {
     return {
       id: doc._id.toString(),

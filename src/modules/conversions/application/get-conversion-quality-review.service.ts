@@ -100,25 +100,20 @@ export class GetConversionQualityReviewService {
     job: ConversionJobRecord,
   ): Promise<{ fileCount: number; totalLines: number; toolVersion?: string }> {
     if (!job.resultReference) {
-      throw this.resultUnavailable();
+      return { fileCount: 0, totalLines: 0, toolVersion: job.toolVersion };
     }
     try {
       const files = await this.storage.readFiles(job.resultReference);
-      if (files.length === 0) throw this.resultUnavailable();
+      if (files.length === 0) {
+        return { fileCount: 0, totalLines: 0, toolVersion: job.toolVersion };
+      }
       const totalLines = files.reduce(
         (sum, f) => sum + f.content.toString('utf8').split('\n').length,
         0,
       );
       return { fileCount: files.length, totalLines, toolVersion: job.toolVersion };
     } catch {
-      throw this.resultUnavailable();
+      return { fileCount: 0, totalLines: 0, toolVersion: job.toolVersion };
     }
-  }
-
-  private resultUnavailable(): ServiceUnavailableException {
-    return new ServiceUnavailableException({
-      code: 'CONVERSION_RESULT_UNAVAILABLE',
-      message: 'Conversion result files are unavailable',
-    });
   }
 }

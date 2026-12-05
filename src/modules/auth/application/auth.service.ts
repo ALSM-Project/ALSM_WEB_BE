@@ -529,8 +529,6 @@ export class AuthService {
           const statusOk =
             c.status === 'ACTIVE' ||
             c.status === 'Active' ||
-            c.status === 'SIGNED' ||
-            c.lifecycleStatus === 'COMPLETED' ||
             c.activationStatus === 'COMPLETED' ||
             c.paymentStatus === 'PAID' ||
             c.paymentStatus === 'Payment Verified';
