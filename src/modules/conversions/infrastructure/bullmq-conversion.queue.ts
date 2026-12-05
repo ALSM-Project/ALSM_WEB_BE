@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
-import { ConversionPriority, ConversionQueuePort } from '../domain/conversion-job.types';
+import { ConversionPriority, ConversionQueueHealth, ConversionQueuePort } from '../domain/conversion-job.types';
 
 export const CONVERSION_QUEUE_NAME = 'conversion';
 export const CONVERSION_QUEUE_READY_TIMEOUT_MS = 3000;
@@ -97,6 +97,58 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
     const state = await job.getState();
     if (state === 'unknown') return 'missing';
     return state === 'failed' || state === 'completed' ? 'terminal' : 'pending';
+  }
+
+  async getHealth(): Promise<ConversionQueueHealth> {
+    const workerEnabled = Boolean(this.config.get<boolean>('CONVERSION_WORKER_ENABLED'));
+    const checkedAt = new Date().toISOString();
+    if (!workerEnabled || !this.queue) {
+      return {
+        workerEnabled,
+        queueConnected: false,
+        workerAvailable: false,
+        workerCount: 0,
+        waiting: 0,
+        active: 0,
+        completed: 0,
+        failed: 0,
+        delayed: 0,
+        checkedAt,
+      };
+    }
+    try {
+      await this.waitForReady(this.queue);
+      const [counts, workers] = await Promise.all([
+        this.queue.getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed'),
+        this.queue.getWorkers().catch(() => []),
+      ]);
+      const workerCount = Array.isArray(workers) ? workers.length : 0;
+      return {
+        workerEnabled: true,
+        queueConnected: true,
+        workerAvailable: workerCount > 0,
+        workerCount,
+        waiting: counts.waiting ?? 0,
+        active: counts.active ?? 0,
+        completed: counts.completed ?? 0,
+        failed: counts.failed ?? 0,
+        delayed: counts.delayed ?? 0,
+        checkedAt,
+      };
+    } catch {
+      return {
+        workerEnabled: true,
+        queueConnected: false,
+        workerAvailable: false,
+        workerCount: 0,
+        waiting: 0,
+        active: 0,
+        completed: 0,
+        failed: 0,
+        delayed: 0,
+        checkedAt,
+      };
+    }
   }
 
   private async waitForReady(queue: Queue): Promise<void> {

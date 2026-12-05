@@ -144,57 +144,122 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
     }));
   }
 
-  async findOrganizationQuota(organizationId: string): Promise<OrganizationQuotaProps | null> {
-    if (!this.orgModel || !organizationId) {
+  async findOrganizationQuota(organizationId: string, userId?: string): Promise<OrganizationQuotaProps | null> {
+    if (!organizationId && !userId) {
       return null;
     }
 
     let org: OrganizationDocument | null = null;
-    if (Types.ObjectId.isValid(organizationId)) {
-      const objId = new Types.ObjectId(organizationId);
-      org = await this.orgModel.findOne({
-        $or: [
-          { _id: objId },
-          { 'members.userId': objId },
-        ],
-      }).exec();
-    } else {
-      org = await this.orgModel.findOne({
-        'members.userId': organizationId,
-      }).exec();
+    if (this.orgModel && organizationId) {
+      if (Types.ObjectId.isValid(organizationId)) {
+        const objId = new Types.ObjectId(organizationId);
+        org = await this.orgModel.findOne({
+          $or: [
+            { _id: objId },
+            { 'members.userId': objId },
+          ],
+        }).exec();
+      } else {
+        org = await this.orgModel.findOne({
+          'members.userId': organizationId,
+        }).exec();
+      }
     }
 
-    if (!org) return null;
-
     // 1. Authoritative check: Check contracts collection for any contract (active, signed, completed)
+    // matching organizationId, user's primary organizationId, customer contact email, or userId.
     if (this.connection?.db) {
       try {
+        const contractOrgCandidates = new Set<string>();
+        if (organizationId) contractOrgCandidates.add(organizationId);
+        if (org?._id) contractOrgCandidates.add(org._id.toString());
+
+        const emailCandidates = new Set<string>();
+        if (org?.contactEmail) {
+          emailCandidates.add(org.contactEmail.toLowerCase().trim());
+        }
+
+        const userIdCandidates = new Set<string>();
+        if (userId) userIdCandidates.add(userId);
+        if (org?.members) {
+          for (const member of org.members) {
+            if (member.userId) userIdCandidates.add(member.userId.toString());
+          }
+        }
+
+        if (userIdCandidates.size > 0) {
+          const usersCol = this.connection.db.collection('users');
+          const userQueries: any[] = [];
+          for (const uid of userIdCandidates) {
+            if (Types.ObjectId.isValid(uid)) {
+              userQueries.push({ _id: new Types.ObjectId(uid) });
+            }
+            userQueries.push({ _id: uid });
+          }
+          const userDocs = await usersCol
+            .find({ $or: userQueries }, { projection: { email: 1, organizationId: 1 } })
+            .toArray();
+          for (const u of userDocs) {
+            if (typeof u.email === 'string' && u.email.trim()) {
+              emailCandidates.add(u.email.toLowerCase().trim());
+            }
+            if (u.organizationId) {
+              contractOrgCandidates.add(u.organizationId.toString());
+            }
+          }
+        }
+
         const contractsCol = this.connection.db.collection('contracts');
-        const query: any = {
-          $or: [
-            ...(org._id ? [{ organizationId: org._id }, { organizationId: org._id.toString() }] : []),
-            ...(Types.ObjectId.isValid(organizationId)
-              ? [{ organizationId: new Types.ObjectId(organizationId) }, { organizationId: organizationId }]
-              : [{ organizationId }]),
-            ...(org.name ? [{ 'customer.companyName': org.name }, { organizationName: org.name }] : []),
-          ],
-        };
-        const contracts = await contractsCol
-          .find(query, {
-            projection: {
-              status: 1,
-              lifecycleStatus: 1,
-              activationStatus: 1,
-              scope: 1,
-              screensQuota: 1,
-              maxScreens: 1,
-              quotas: 1,
-              contractCapacity: 1,
-              programsQuota: 1,
-              storageGb: 1,
-            },
-          })
-          .toArray();
+        const orConditions: any[] = [];
+        for (const oid of contractOrgCandidates) {
+          if (Types.ObjectId.isValid(oid)) {
+            orConditions.push({ organizationId: new Types.ObjectId(oid) });
+          }
+          orConditions.push({ organizationId: oid });
+        }
+        if (org?.name) {
+          orConditions.push({ 'customer.companyName': org.name }, { organizationName: org.name });
+        }
+        for (const email of emailCandidates) {
+          orConditions.push(
+            { 'customer.contactEmail': email },
+            { 'signingProcess.customerSigner.email': email },
+          );
+        }
+        for (const uid of userIdCandidates) {
+          if (Types.ObjectId.isValid(uid)) {
+            const uObj = new Types.ObjectId(uid);
+            orConditions.push({ customerUserId: uObj }, { createdByUserId: uObj });
+          }
+          orConditions.push({ customerUserId: uid }, { createdByUserId: uid });
+        }
+
+        const contracts =
+          orConditions.length > 0
+            ? await contractsCol
+                .find(
+                  { $or: orConditions },
+                  {
+                    projection: {
+                      contractNumber: 1,
+                      plan: 1,
+                      packageTitle: 1,
+                      title: 1,
+                      status: 1,
+                      lifecycleStatus: 1,
+                      activationStatus: 1,
+                      scope: 1,
+                      screensQuota: 1,
+                      maxScreens: 1,
+                      quotas: 1,
+                      contractCapacity: 1,
+                      programsQuota: 1,
+                      storageGb: 1,
+                    },
+                  },
+                )
+                .toArray()
+            : [];
 
         const activeContract =
           contracts.find(
@@ -241,7 +306,7 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
             'Enterprise Core Modernization';
 
           return {
-            organizationId: org._id.toString(),
+            organizationId: org?._id?.toString() ?? organizationId,
             planTier: 'ENTERPRISE',
             planName: planName,
             contractNumber: activeContract.contractNumber,
@@ -255,6 +320,10 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
       } catch {
         // Fallback gracefully on query error
       }
+    }
+
+    if (!org) {
+      return null;
     }
 
     const engagementTypeName = org.engagementType || 'Trial';

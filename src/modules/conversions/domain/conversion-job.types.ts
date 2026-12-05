@@ -35,6 +35,41 @@ export interface ConversionJobRecord {
   startedAt?: Date;
   completedAt?: Date;
 }
+export interface OperationalJobQuery {
+  organizationIds?: string[];
+  projectIds?: string[];
+  status?: ConversionJobStatus;
+  conversionType?: ConversionType;
+  from?: Date;
+  to?: Date;
+  search?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface OperationalStatusCounts {
+  total: number;
+  queued: number;
+  processing: number;
+  completed: number;
+  failed: number;
+  dead: number;
+  cancelled: number;
+}
+
+export interface ConversionQueueHealth {
+  workerEnabled: boolean;
+  queueConnected: boolean;
+  workerAvailable: boolean;
+  workerCount: number;
+  waiting: number;
+  active: number;
+  completed: number;
+  failed: number;
+  delayed: number;
+  checkedAt: string;
+}
+
 export interface ConversionJobRepository {
   create(
     input: Omit<ConversionJobRecord, 'id' | 'createdAt' | 'updatedAt'>,
@@ -47,6 +82,12 @@ export interface ConversionJobRepository {
     screenId: string,
     organizationId: string,
   ): Promise<ConversionJobRecord[]>;
+  queryOperationalJobs?(query: OperationalJobQuery): Promise<{
+    items: ConversionJobRecord[];
+    total: number;
+    counts: OperationalStatusCounts;
+  }>;
+  findLatestCompletedAt?(organizationIds?: string[], projectIds?: string[]): Promise<Date | null>;
   /** FAILED/DEAD -> QUEUED with attempts reset; `priority` also moves it up the queue. */
   retry(
     id: string,
@@ -100,6 +141,7 @@ export interface ConversionQueuePort {
     priority: ConversionPriority,
     executionGeneration?: number,
   ): Promise<void>;
+  getHealth?(): Promise<ConversionQueueHealth>;
 }
 export const CONVERSION_QUEUE = Symbol('CONVERSION_QUEUE');
 export interface ConversionEngineInput {

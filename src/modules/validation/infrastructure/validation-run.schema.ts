@@ -21,6 +21,8 @@ export class ValidationRun {
 
   @Prop() screenId?: string;
 
+  @Prop() targetFilePath?: string;
+
   @Prop({ enum: ValidationRunStatus, required: true })
   status!: ValidationRunStatus;
 

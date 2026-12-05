@@ -5,9 +5,11 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Patch,
   Post,
+  ServiceUnavailableException,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -25,8 +27,13 @@ import { ValidationReadService } from '../application/validation-read.service';
 import { ReviewValidationFindingService } from '../application/review-validation-finding.service';
 import { TriggerAiValidationService } from '../application/trigger-ai-validation.service';
 import { ApplyAiFixService } from '../application/apply-ai-fix.service';
+import { AiSuggestedFixService } from '../application/ai-suggested-fix.service';
 import {
+  ApplyAiSuggestionRequestDto,
+  GenerateAiSuggestionRequestDto,
+  RejectAiSuggestionRequestDto,
   ReviewValidationFindingRequestDto,
+  TriggerValidationRunRequestDto,
   ValidationFindingResponseDto,
   ValidationRunResponseDto,
 } from './validation.dto';
@@ -46,6 +53,7 @@ export class ValidationController {
     private readonly triggerAiValidation: TriggerAiValidationService,
     private readonly reviewValidationFinding: ReviewValidationFindingService,
     private readonly applyAiFixService: ApplyAiFixService,
+    @Optional() private readonly suggestedFixService?: AiSuggestedFixService,
   ) {}
 
   @Post('projects/:projectId/conversions/:conversionJobId/validation-runs')
@@ -63,12 +71,14 @@ export class ValidationController {
     @Headers('x-organization-id') organizationId: string | undefined,
     @Param('projectId') projectId: string,
     @Param('conversionJobId') conversionJobId: string,
+    @Body() body?: TriggerValidationRunRequestDto,
   ) {
     const result = await this.triggerAiValidation.execute(
       user.userId,
       organizationId,
       projectId,
       conversionJobId,
+      body?.targetFilePath,
     );
     return result.run;
   }
@@ -176,5 +186,130 @@ export class ValidationController {
       validationRunId,
       findingId,
     });
+  }
+
+  @Get('projects/:projectId/validation-runs/:validationRunId/findings/:findingId/ai-suggestions')
+  @ApiOperation({ summary: 'List AI fix suggestions for a validation finding' })
+  async listAiSuggestions(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('validationRunId') validationRunId: string,
+    @Param('findingId') findingId: string,
+    @Headers('x-organization-id') organizationId?: string,
+  ) {
+    return this.requireSuggestedFixService().listByFinding({
+      userId: user.userId,
+      organizationHeader: organizationId,
+      projectId,
+      validationRunId,
+      findingId,
+    });
+  }
+
+  @Post('projects/:projectId/validation-runs/:validationRunId/findings/:findingId/ai-suggestions')
+  @ApiOperation({ summary: 'Generate a read-only AI Suggested Fix diff preview via security gateway' })
+  async generateAiSuggestion(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('validationRunId') validationRunId: string,
+    @Param('findingId') findingId: string,
+    @Body() body: GenerateAiSuggestionRequestDto,
+    @Headers('x-organization-id') organizationId?: string,
+  ) {
+    return this.requireSuggestedFixService().generatePreview({
+      userId: user.userId,
+      organizationHeader: organizationId,
+      projectId,
+      validationRunId,
+      findingId,
+      instruction: body?.instruction,
+    });
+  }
+
+  @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/validate')
+  @ApiOperation({ summary: 'Validate and compile-check an AI Suggested Fix in an isolated workspace' })
+  async validateAiSuggestion(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('validationRunId') validationRunId: string,
+    @Param('suggestionId') suggestionId: string,
+    @Headers('x-organization-id') organizationId?: string,
+  ) {
+    return this.requireSuggestedFixService().validateSuggestion({
+      userId: user.userId,
+      organizationHeader: organizationId,
+      projectId,
+      validationRunId,
+      suggestionId,
+    });
+  }
+
+  @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/apply')
+  @ApiOperation({ summary: 'Apply a validated AI Suggested Fix after explicit human confirmation' })
+  async applyAiSuggestion(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('validationRunId') validationRunId: string,
+    @Param('suggestionId') suggestionId: string,
+    @Body() body: ApplyAiSuggestionRequestDto,
+    @Headers('x-organization-id') organizationId?: string,
+  ) {
+    return this.requireSuggestedFixService().applySuggestion({
+      userId: user.userId,
+      organizationHeader: organizationId,
+      projectId,
+      validationRunId,
+      suggestionId,
+      confirmApply: body?.confirmApply === true,
+      reviewNote: body?.reviewNote,
+    });
+  }
+
+  @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/reject')
+  @ApiOperation({ summary: 'Reject an AI Suggested Fix without modifying generated deliverables' })
+  async rejectAiSuggestion(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('validationRunId') validationRunId: string,
+    @Param('suggestionId') suggestionId: string,
+    @Body() body: RejectAiSuggestionRequestDto,
+    @Headers('x-organization-id') organizationId?: string,
+  ) {
+    return this.requireSuggestedFixService().rejectSuggestion({
+      userId: user.userId,
+      organizationHeader: organizationId,
+      projectId,
+      validationRunId,
+      suggestionId,
+      reviewNote: body?.reviewNote,
+    });
+  }
+
+  @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/rollback')
+  @ApiOperation({ summary: 'Rollback an applied AI Suggested Fix to the preserved prior deliverable version' })
+  async rollbackAiSuggestion(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('validationRunId') validationRunId: string,
+    @Param('suggestionId') suggestionId: string,
+    @Headers('x-organization-id') organizationId?: string,
+  ) {
+    return this.requireSuggestedFixService().rollbackSuggestion({
+      userId: user.userId,
+      organizationHeader: organizationId,
+      projectId,
+      validationRunId,
+      suggestionId,
+    });
+  }
+
+  private requireSuggestedFixService(): AiSuggestedFixService {
+    if (!this.suggestedFixService) {
+      throw new ServiceUnavailableException({
+        code: 'AI_SUGGESTED_FIX_UNAVAILABLE',
+        message: 'AI Suggested Fix service is not configured',
+      });
+    }
+    return this.suggestedFixService;
   }
 }

@@ -16,6 +16,18 @@ export class OrganizationContextService {
     @Optional() @Inject(USER_REPOSITORY) private readonly users?: UserRepository,
   ) {}
 
+  async isPlatformAdmin(userId: string): Promise<boolean> {
+    if (!this.users) return false;
+    const user = await this.users.findById(userId);
+    if (!user) return false;
+    const adminRoles = new Set(['ADMIN', 'PLATFORM_ADMIN', 'SYSTEM_ADMIN']);
+    return Boolean(
+      (user as { isPlatformAdmin?: boolean }).isPlatformAdmin ||
+        (user.role && adminRoles.has(user.role.toUpperCase())) ||
+        user.roles?.some((r) => adminRoles.has(r.toUpperCase())),
+    );
+  }
+
   async isInternalOrAdmin(userId: string): Promise<boolean> {
     if (!this.users) return false;
     try {
@@ -59,7 +71,7 @@ export class OrganizationContextService {
     if (requestedOrganizationId) {
       const memberOrg = await this.organizations.findForMember(requestedOrganizationId, userId);
       if (memberOrg) return memberOrg;
-      if (await this.isInternalOrAdmin(userId)) {
+      if (await this.isPlatformAdmin(userId)) {
         const org = await this.organizations.findById(requestedOrganizationId);
         if (org) {
           return { ...org, members: [...org.members, { userId, role: OrganizationRole.MEMBER }] };
@@ -107,9 +119,9 @@ export class OrganizationContextService {
     }
     if (!project || project.deletedAt) return null;
 
-    const isInternal = await this.isInternalOrAdmin(userId);
+    const isPlatformAdmin = await this.isPlatformAdmin(userId);
     const isAllocated =
-      isInternal ||
+      isPlatformAdmin ||
       (project as any).assignedTeamLeadId === userId ||
       (project as any).assignedStaffId === userId ||
       (Array.isArray((project as any).assignedStaff) && (project as any).assignedStaff.includes(userId));

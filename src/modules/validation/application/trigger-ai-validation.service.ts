@@ -3,8 +3,11 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
+import { AiSecurityGatewayService } from './ai-security-gateway.service';
 import {
   CONVERSION_JOB_REPOSITORY,
   ConversionJobRepository,
@@ -40,6 +43,8 @@ export class TriggerAiValidationService {
     private readonly authorization: OrganizationAuthorizationService,
     private readonly projects: ProjectService,
     private readonly runtimeGuard: AiValidationRuntimeGuard,
+    @Optional() private readonly projectAccess?: ConversionProjectAccessService,
+    @Optional() private readonly gateway?: AiSecurityGatewayService,
   ) {}
 
   async execute(
@@ -47,13 +52,21 @@ export class TriggerAiValidationService {
     organizationHeader: string | undefined,
     projectId: string,
     conversionJobId: string,
+    rawTargetFilePath?: string,
   ): Promise<TriggerAiValidationResult> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
+    if (this.projectAccess) {
+      await this.projectAccess.requireAssignment(userId, organization.id, projectId);
+    }
     await this.projects.getForOrganization(projectId, organization.id);
 
     const conversion = await this.conversionJobs.findById(conversionJobId, organization.id);
@@ -80,13 +93,35 @@ export class TriggerAiValidationService {
       });
     }
 
-    const metadata = this.runtimeGuard.assertAvailable(conversion.conversionType);
+    const operation =
+      conversion.conversionType === ConversionType.BMS_DSPF_TO_FRONTEND ||
+      conversion.conversionType === ConversionType.BMS_DSPF_TO_REACT
+        ? 'BMS_VALIDATION'
+        : 'COBOL_VALIDATION';
+    const metadata = this.gateway
+      ? await this.gateway.assertPolicyAndRateLimit({
+          actorUserId: userId,
+          organizationId: organization.id,
+          organization,
+          projectId,
+          conversionJobId,
+          conversionType: conversion.conversionType,
+          operation,
+        })
+      : this.runtimeGuard.assertAvailable(conversion.conversionType, {
+          operation,
+          organization,
+          requireOrganizationPolicy: true,
+        });
+
+    const targetFilePath = this.normalizeTargetFilePath(rawTargetFilePath);
 
     const claim = await this.validationRuns.createOrGetActiveAiRun({
       organizationId: organization.id,
       projectId,
       conversionJobId,
       screenId: conversion.screenId,
+      ...(targetFilePath ? { targetFilePath } : {}),
       status: ValidationRunStatus.QUEUED,
       ruleValidationEnabled: false,
       aiValidationEnabled: true,
@@ -114,6 +149,20 @@ export class TriggerAiValidationService {
     }
 
     return claim;
+  }
+
+  private normalizeTargetFilePath(raw?: string): string | undefined {
+    const trimmed = raw?.trim().replace(/\\/g, '/');
+    if (!trimmed) return undefined;
+    const segments = trimmed.split('/');
+    if (
+      trimmed.startsWith('/') ||
+      trimmed.includes(':') ||
+      segments.some((s) => !s || s === '.' || s === '..')
+    ) {
+      return undefined;
+    }
+    return trimmed;
   }
 
   private async failEnqueue(run: ValidationRunRecord): Promise<void> {

@@ -48,6 +48,11 @@ export class ExportConfigurationDto {
   @IsBoolean()
   includeDocumentation!: boolean;
 
+  @ApiProperty({ example: false, required: false })
+  @IsOptional()
+  @IsBoolean()
+  includeMigratedData?: boolean;
+
   @ApiProperty({ example: ['scr-login', 'scr-dashboard'], type: [String] })
   @IsArray()
   @IsString({ each: true })
@@ -84,6 +89,11 @@ export class PartnerExportOptionsDto {
   @ApiProperty({ example: true, description: 'README, setup guide and release notes' })
   @IsBoolean()
   includeDocumentation!: boolean;
+
+  @ApiProperty({ example: false, required: false, description: 'Include prepared VSAM-to-PostgreSQL CSV datasets and import scripts' })
+  @IsOptional()
+  @IsBoolean()
+  includeMigratedData?: boolean;
 
   @ApiProperty({ example: 'Core Banking Screens', required: false })
   @IsOptional()

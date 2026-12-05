@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Headers,
   Optional,
@@ -49,9 +50,26 @@ export class CrmConversationController {
     );
   }
 
+  private async assertConversationAccess(
+    user: AuthenticatedUser,
+    organizationId: string | undefined,
+    allowedPermissions: string[],
+  ): Promise<void> {
+    if (user?.isPlatformAdmin) return;
+    if (this.effectivePermissionsService && user?.userId) {
+      const perms = await this.effectivePermissionsService.getEffectivePermissions(user.userId);
+      if (allowedPermissions.some((p) => perms.includes(p))) return;
+    }
+    if (user?.userId && (await this.conversationService.isOrganizationMember(user.userId, organizationId))) {
+      return;
+    }
+    throw new ForbiddenException({
+      code: 'FORBIDDEN',
+      message: 'You do not have permission to perform this action',
+    });
+  }
+
   @Get()
-  @UseGuards(PermissionsGuard)
-  @RequireAnyPermissions('conversations.view', 'sales.leads.view', 'organizations.impersonate')
   @ApiOperation({ summary: 'List CRM customer conversations with filters' })
   async listConversations(
     @CurrentUser() user: AuthenticatedUser,
@@ -65,10 +83,16 @@ export class CrmConversationController {
     @Query('channel') channel?: string,
     @Query('unreadOnly') unreadOnly?: string,
   ): Promise<CrmConversationItem[]> {
+    const resolvedOrgId = queryOrgId || organizationHeader;
+    await this.assertConversationAccess(user, resolvedOrgId, [
+      'conversations.view',
+      'sales.leads.view',
+      'organizations.impersonate',
+    ]);
     return this.conversationService.listConversations(
       {
         leadId,
-        organizationId: queryOrgId || organizationHeader,
+        organizationId: resolvedOrgId,
         projectId,
         conversationType,
         status,
@@ -98,14 +122,14 @@ export class CrmConversationController {
   }
 
   @Post()
-  @UseGuards(PermissionsGuard)
-  @RequireAnyPermissions('conversations.create', 'sales.leads.manage')
   @ApiOperation({ summary: 'Initiate a new conversation with a customer or prospect' })
   async createConversation(
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationHeader: string | undefined,
     @Body() dto: CreateConversationDto,
   ): Promise<CrmConversationItem> {
+    const resolvedOrgId = dto.organizationId || organizationHeader;
+    await this.assertConversationAccess(user, resolvedOrgId, ['conversations.create', 'sales.leads.manage']);
     const userName = (user as any).fullName || user.email || 'User';
     return this.conversationService.createConversation(
       user.userId,

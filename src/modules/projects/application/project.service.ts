@@ -2,9 +2,11 @@ import { BadRequestException, Inject, Injectable, NotFoundException, Optional } 
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
+import { ORGANIZATION_REPOSITORY, OrganizationRepository } from '../../organizations/domain/organization.repository';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import { RbacService } from '../../rbac/application/rbac.service';
 import { WorkforceService } from '../../workforce/application/workforce.service';
+import { NotificationsService } from '../../notifications/notifications.service';
 import {
   ConversionType,
   MANAGED_PROJECT_STAGE_ORDER,
@@ -24,6 +26,8 @@ export class ProjectService {
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
     @Optional() private readonly workforce?: WorkforceService,
     @Optional() private readonly rbac?: RbacService,
+    @Optional() @Inject(ORGANIZATION_REPOSITORY) private readonly organizations?: OrganizationRepository,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   async create(
@@ -78,6 +82,26 @@ export class ProjectService {
         status: project.status,
       },
     });
+
+    if (this.notifications) {
+      await this.notifications
+        .createForOrganizationMembers({
+          organizationId: organization.id,
+          roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+          excludeUserIds: [userId],
+          type: isManaged ? 'MANAGED_PROJECT_SUBMITTED' : 'PROJECT_CREATED',
+          category: 'PROJECT',
+          actorId: userId,
+          title: isManaged ? 'Managed Project Submitted' : 'New Organization Project Created',
+          message: `Project "${project.name}" (${project.conversionType}) has been ${isManaged ? 'submitted for managed modernization' : 'created'}.`,
+          resourceType: 'PROJECT',
+          resourceId: project.id,
+          actionUrl: isManaged ? `/managed-projects/${project.id}` : '/organisation/projects',
+          eventKey: `project-created-${project.id}`,
+          metadata: { projectName: project.name, conversionType: project.conversionType, status: project.status },
+        })
+        .catch(() => {});
+    }
 
     return project;
   }
@@ -174,6 +198,25 @@ export class ProjectService {
       },
     });
 
+    if (this.notifications) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [teamLeadId],
+          type: 'PROJECT_TEAM_LEAD_ASSIGNED',
+          category: 'PROJECT',
+          organizationId: project.organizationId,
+          actorId: userId,
+          title: 'Assigned as Project Team Lead',
+          message: `You were assigned as Team Lead for project "${project.name}".`,
+          resourceType: 'PROJECT',
+          resourceId: project.id,
+          actionUrl: `/team-lead/projects`,
+          eventKey: `project-lead-${project.id}-${teamLeadId}`,
+          metadata: { projectName: project.name, status: project.status },
+        })
+        .catch(() => {});
+    }
+
     return project;
   }
 
@@ -234,6 +277,43 @@ export class ProjectService {
       },
     });
 
+    if (this.notifications) {
+      const targetOwners = existing.createdBy ? [existing.createdBy] : [];
+      await Promise.all([
+        this.notifications.createForOrganizationMembers({
+          organizationId: existing.organizationId,
+          roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+          excludeUserIds: [userId],
+          type: 'PROJECT_STAGE_UPDATED',
+          category: 'PROJECT',
+          actorId: userId,
+          title: 'Project Stage Updated',
+          message: `Project "${existing.name}" advanced to ${targetStage.replace(/_/g, ' ')} (${progressPct}%).`,
+          resourceType: 'PROJECT',
+          resourceId: projectId,
+          actionUrl: `/managed-projects/${projectId}`,
+          eventKey: `project-stage-${projectId}-${targetStage}-${updated.status}`,
+          metadata: { projectName: existing.name, stage: targetStage, progressPct, status: updated.status },
+        }),
+        targetOwners.length && !targetOwners.includes(userId)
+          ? this.notifications.createForUsers({
+              recipientUserIds: targetOwners,
+              type: 'PROJECT_STAGE_UPDATED',
+              category: 'PROJECT',
+              organizationId: existing.organizationId,
+              actorId: userId,
+              title: 'Project Stage Updated',
+              message: `Project "${existing.name}" advanced to ${targetStage.replace(/_/g, ' ')} (${progressPct}%).`,
+              resourceType: 'PROJECT',
+              resourceId: projectId,
+              actionUrl: `/managed-projects/${projectId}`,
+              eventKey: `project-stage-${projectId}-${targetStage}-${updated.status}`,
+              metadata: { projectName: existing.name, stage: targetStage, progressPct, status: updated.status },
+            })
+          : Promise.resolve(0),
+      ]).catch(() => {});
+    }
+
     return updated;
   }
 
@@ -276,6 +356,32 @@ export class ProjectService {
       },
     });
 
+    if (this.notifications) {
+      const reviewLabel =
+        action === 'APPROVE'
+          ? 'Approved for Assignment'
+          : action === 'REQUEST_INFO'
+          ? 'Additional Info Requested'
+          : 'Review Rejected';
+      await this.notifications
+        .createForOrganizationMembers({
+          organizationId: existing.organizationId,
+          roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+          excludeUserIds: [userId],
+          type: `PROJECT_REVIEW_${action}`,
+          category: 'PROJECT',
+          actorId: userId,
+          title: `Project Review: ${reviewLabel}`,
+          message: `Project "${existing.name}" status changed to ${newStatus}.${notes ? ` Notes: ${notes}` : ''}`,
+          resourceType: 'PROJECT',
+          resourceId: projectId,
+          actionUrl: `/managed-projects/${projectId}`,
+          eventKey: `project-review-${projectId}-${action}-${Date.now()}`,
+          metadata: { projectName: existing.name, action, status: newStatus },
+        })
+        .catch(() => {});
+    }
+
     return updated;
   }
 
@@ -315,7 +421,70 @@ export class ProjectService {
       },
     });
 
+    if (this.notifications) {
+      const staffRecipients = [existing.assignedTeamLeadId, existing.assignedStaffId].filter(
+        (id): id is string => Boolean(id && id !== userId),
+      );
+      if (staffRecipients.length) {
+        await this.notifications
+          .createForUsers({
+            recipientUserIds: staffRecipients,
+            type: 'PROJECT_ACCEPTED_BY_CUSTOMER',
+            category: 'PROJECT',
+            organizationId: organization.id,
+            actorId: userId,
+            title: 'Project Accepted by Customer',
+            message: `Customer accepted deliverables for project "${existing.name}".`,
+            resourceType: 'PROJECT',
+            resourceId: projectId,
+            actionUrl: `/partners/projects/${projectId}/workspace`,
+            eventKey: `project-accepted-${projectId}`,
+            metadata: { projectName: existing.name, status: updated.status },
+          })
+          .catch(() => {});
+      }
+    }
+
     return updated;
+  }
+
+  private async enrichPartnerMetadata(
+    items: ProjectRecord[],
+  ): Promise<Array<ProjectRecord & { organizationName?: string; partnerContactEmail?: string }>> {
+    if ((!this.organizations && !this.rbac) || items.length === 0) {
+      return items;
+    }
+
+    const [allUsers, orgsList] = await Promise.all([
+      this.rbac ? this.rbac.getAllUsers().catch(() => []) : Promise.resolve([]),
+      this.organizations?.findAll ? this.organizations.findAll().catch(() => []) : Promise.resolve([]),
+    ]);
+
+    const userEmailById = new Map<string, string>();
+    for (const u of allUsers) {
+      if (u.id && u.email) userEmailById.set(u.id, u.email);
+    }
+
+    const orgById = new Map(orgsList.map((o) => [o.id, o]));
+
+    return Promise.all(
+      items.map(async (project) => {
+        let org = orgById.get(project.organizationId);
+        if (!org && this.organizations) {
+          org = (await this.organizations.findById(project.organizationId).catch(() => null)) ?? undefined;
+        }
+        const ownerMember = org?.members?.find((m) => m.role === OrganizationRole.OWNER) ?? org?.members?.[0];
+        const email =
+          (project.createdBy ? userEmailById.get(project.createdBy) : undefined) ||
+          (ownerMember ? userEmailById.get(ownerMember.userId) : undefined);
+
+        return {
+          ...project,
+          ...(org?.name ? { organizationName: org.name } : {}),
+          ...(email ? { partnerContactEmail: email } : {}),
+        };
+      }),
+    );
   }
 
   async list(
@@ -324,14 +493,14 @@ export class ProjectService {
     isPlatformAdmin = false,
   ): Promise<ProjectRecord[]> {
     if (isPlatformAdmin && !organizationHeader?.trim()) {
-      return this.projects.findAll();
+      return this.enrichPartnerMetadata(await this.projects.findAll());
     }
     const isInternal =
       typeof this.organizationContext?.isInternalOrAdmin === 'function'
         ? await this.organizationContext.isInternalOrAdmin(userId).catch(() => false)
         : false;
     if (isInternal && !organizationHeader?.trim()) {
-      return this.projects.findAll();
+      return this.enrichPartnerMetadata(await this.projects.findAll());
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader).catch(() => null);
     const own = organization ? await this.projects.findAll(organization.id) : [];
@@ -350,7 +519,7 @@ export class ProjectService {
         result.push(p);
       }
     }
-    return result;
+    return this.enrichPartnerMetadata(result);
   }
 
   async get(
@@ -368,10 +537,13 @@ export class ProjectService {
         project = all.find((p) => p.id === id || p.name === id) ?? null;
       }
       if (!project) throw this.notFound();
-      return project;
+      const [enriched] = await this.enrichPartnerMetadata([project]);
+      return enriched;
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, id);
-    return this.requireProject(id, organization.id);
+    const project = await this.requireProject(id, organization.id);
+    const [enriched] = await this.enrichPartnerMetadata([project]);
+    return enriched;
   }
 
   async update(

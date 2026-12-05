@@ -247,6 +247,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
       projectId: document.projectId.toString(),
       conversionJobId: document.conversionJobId.toString(),
       screenId: document.screenId,
+      targetFilePath: document.targetFilePath,
       status: document.status,
       ruleValidationEnabled: document.ruleValidationEnabled,
       aiValidationEnabled: document.aiValidationEnabled,

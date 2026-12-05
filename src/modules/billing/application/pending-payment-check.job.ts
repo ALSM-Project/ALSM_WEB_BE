@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectModel, InjectConnection } from '@nestjs/mongoose';
 import { Model, Connection, Types } from 'mongoose';
@@ -7,6 +7,7 @@ import { Subscription, SubscriptionDocument } from '../infrastructure/subscripti
 import { InvoiceStatus, SubscriptionStatus } from '../domain/billing.types';
 import { AuditLog, AuditLogDocument } from '../../audit/infrastructure/audit-log.schema';
 import { SystemNotification, NotificationDocument } from '../../notifications/notification.schema';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 /**
  * Background Processing & Scheduled Job:
@@ -31,6 +32,8 @@ export class PendingPaymentCheckJob {
     private readonly notificationModel: Model<NotificationDocument>,
     @InjectConnection()
     private readonly connection: Connection,
+    @Optional()
+    private readonly notifications?: NotificationsService,
   ) {}
 
   /**
@@ -157,21 +160,44 @@ export class PendingPaymentCheckJob {
 
           // 6. Notify Customer
           if (inv.userId) {
-            await this.notificationModel
-              .create({
-                userId: inv.userId,
-                type: 'PAYMENT_EXPIRED',
-                title: 'Web 3 Upgrade Canceled (Payment Overdue)',
-                message: `The 7-day grace period for invoice ${invoiceNum} has expired without payment. Your Web 3 upgrade request has been canceled.`,
-                resourceType: 'INVOICE',
-                resourceId: invIdStr,
-                link: `/billing/invoices/${invIdStr}`,
-                eventKey: `notif-payment-expired-${invIdStr}`,
-                isRead: false,
-              })
-              .catch((err) => {
-                this.logger.warn(`Failed to create user notification for ${invIdStr}: ${err.message}`);
-              });
+            if (this.notifications) {
+              await this.notifications
+                .createForUsers({
+                  recipientUserIds: [String(inv.userId)],
+                  type: 'PAYMENT_EXPIRED',
+                  category: 'CONTRACT_BILLING',
+                  organizationId: inv.organizationId ? String(inv.organizationId) : undefined,
+                  title: 'Web 3 Upgrade Canceled (Payment Overdue)',
+                  message: `The 7-day grace period for invoice ${invoiceNum} has expired without payment. Your Web 3 upgrade request has been canceled.`,
+                  resourceType: 'INVOICE',
+                  resourceId: invIdStr,
+                  actionUrl: `/billing/invoices`,
+                  eventKey: `notif-payment-expired-${invIdStr}`,
+                  metadata: { invoiceNumber: invoiceNum },
+                })
+                .catch((err) => {
+                  this.logger.warn(`Failed to create user notification for ${invIdStr}: ${err.message}`);
+                });
+            } else {
+              await this.notificationModel
+                .create({
+                  userId: inv.userId,
+                  type: 'PAYMENT_EXPIRED',
+                  category: 'CONTRACT_BILLING',
+                  organizationId: inv.organizationId,
+                  title: 'Web 3 Upgrade Canceled (Payment Overdue)',
+                  message: `The 7-day grace period for invoice ${invoiceNum} has expired without payment. Your Web 3 upgrade request has been canceled.`,
+                  resourceType: 'INVOICE',
+                  resourceId: invIdStr,
+                  actionUrl: '/billing/invoices',
+                  link: `/billing/invoices/${invIdStr}`,
+                  eventKey: `notif-payment-expired-${invIdStr}`,
+                  isRead: false,
+                })
+                .catch((err) => {
+                  this.logger.warn(`Failed to create user notification for ${invIdStr}: ${err.message}`);
+                });
+            }
           }
 
           cancelledInvoices.push(invoiceNum);

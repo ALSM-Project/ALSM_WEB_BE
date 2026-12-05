@@ -22,7 +22,10 @@ import type { Response } from 'express';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { PermissionsGuard } from '../../../shared/security/permissions.guard';
-import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
+import {
+  RequireAnyPermissions,
+  RequirePermissions,
+} from '../../../shared/security/require-permissions.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { PartnerBundleService } from '../application/partner-bundle.service';
 import { PublishPartnerExportService } from '../application/publish-partner-export.service';
@@ -125,7 +128,7 @@ export class PartnerExportController {
   }
 
   @Get('bundles/:bundleId/download')
-  @RequirePermissions('conversion_result.export')
+  @RequireAnyPermissions('conversion_result.export', 'project_deliverables.download', 'partner_portal.download')
   @ApiOperation({ summary: 'Download the exact ZIP that was released' })
   @ApiResponse({ status: 404, description: 'EXPORT_BUNDLE_NOT_FOUND / EXPORT_BUNDLE_FILE_MISSING' })
   async downloadReleased(

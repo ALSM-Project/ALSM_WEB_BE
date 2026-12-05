@@ -13,6 +13,7 @@ export interface ValidationRunRecord extends ValidationExecutionMetadata {
   projectId: string;
   conversionJobId: string;
   screenId?: string;
+  targetFilePath?: string;
   status: ValidationRunStatus;
   ruleValidationEnabled: boolean;
   aiValidationEnabled: boolean;

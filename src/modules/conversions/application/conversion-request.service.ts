@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -21,6 +22,7 @@ import {
   ManagedProjectStage,
   ProjectStatus,
 } from '../../projects/domain/project.types';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface CreateConversionRequestDto {
   projectName: string;
@@ -74,6 +76,7 @@ export class ConversionRequestService {
     private readonly requestModel: Model<ConversionRequestDocument>,
     @InjectModel(Project.name)
     private readonly projectModel: Model<ProjectDocument>,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   private async generateRequestNumber(): Promise<string> {
@@ -284,6 +287,31 @@ export class ConversionRequestService {
         .exec();
     }
 
+    if (this.notifications && request.createdBy) {
+      const statusLabel =
+        dto.status === ConversionRequestStatus.ACCEPTED
+          ? 'Approved'
+          : dto.status === ConversionRequestStatus.REJECTED
+          ? 'Rejected'
+          : 'Under Review';
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [request.createdBy.toString()],
+          type: `CONVERSION_REQUEST_${dto.status}`,
+          category: 'MODERNIZATION',
+          organizationId: request.organizationId?.toString(),
+          actorId: reviewer.userId,
+          title: `Conversion Request ${statusLabel}`,
+          message: `Managed conversion request "${request.projectName}" (${request.requestNumber}) is now ${statusLabel}.${dto.feedback ? ` Feedback: ${dto.feedback}` : ''}`,
+          resourceType: 'CONVERSION_REQUEST',
+          resourceId: String(saved._id),
+          actionUrl: `/conversion-requests/${String(saved._id)}`,
+          eventKey: `conv-req-review-${String(saved._id)}-${dto.status}-${Date.now()}`,
+          metadata: { projectName: request.projectName, status: dto.status },
+        })
+        .catch(() => {});
+    }
+
     return { ...saved.toObject(), id: String(saved._id) };
   }
 
@@ -330,6 +358,25 @@ export class ConversionRequestService {
     request.linkedProjectId = savedProject._id as Types.ObjectId;
     request.projectCreatedAt = new Date();
     await request.save();
+
+    if (this.notifications && request.createdBy) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [request.createdBy.toString()],
+          type: 'CONVERSION_REQUEST_PROJECT_CREATED',
+          category: 'PROJECT',
+          organizationId: request.organizationId?.toString(),
+          actorId: adminUser.userId,
+          title: 'Managed Project Initialized',
+          message: `Managed project "${savedProject.name}" has been created from conversion request ${request.requestNumber}.`,
+          resourceType: 'PROJECT',
+          resourceId: String(savedProject._id),
+          actionUrl: `/managed-projects/${String(savedProject._id)}`,
+          eventKey: `conv-req-project-${String(savedProject._id)}`,
+          metadata: { projectName: savedProject.name, requestNumber: request.requestNumber },
+        })
+        .catch(() => {});
+    }
 
     return {
       request: { ...request.toObject(), id: String(request._id) },

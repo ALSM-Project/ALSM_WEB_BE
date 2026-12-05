@@ -2,7 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Organization, OrganizationDocument } from './organization.schema';
-import { OrganizationRecord, OrganizationRepository } from '../domain/organization.repository';
+import {
+  OrganizationAiProcessingPolicy,
+  OrganizationRecord,
+  OrganizationRepository,
+} from '../domain/organization.repository';
 import { OrganizationRole } from '../domain/organization.types';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
 
@@ -55,6 +59,11 @@ export class MongoOrganizationRepository implements OrganizationRepository {
     return doc ? this.map(doc) : null;
   }
 
+  async findAll(): Promise<OrganizationRecord[]> {
+    const docs = await this.model.find().sort({ name: 1 }).exec();
+    return docs.map((doc) => this.map(doc));
+  }
+
   async addMember(
     organizationId: string,
     member: { userId: string; role: OrganizationRole },
@@ -69,11 +78,60 @@ export class MongoOrganizationRepository implements OrganizationRepository {
       .exec();
   }
 
+  async updateAiPrivacyPolicy(
+    organizationId: string,
+    input: {
+      aiPrivacyPolicy: OrganizationAiProcessingPolicy;
+      aiValidationEnabled: boolean;
+      aiSuggestedFixEnabled: boolean;
+      updatedBy: string;
+      updatedAt: Date;
+    },
+  ): Promise<OrganizationRecord | null> {
+    const orgObjId = toValidObjectId(organizationId);
+    const updated = await this.model
+      .findOneAndUpdate(
+        { $or: [{ _id: orgObjId }, { _id: organizationId }] },
+        {
+          $set: {
+            aiPrivacyPolicy: input.aiPrivacyPolicy,
+            aiPolicyUpdatedAt: input.updatedAt,
+            aiPolicyUpdatedBy: input.updatedBy,
+            'limits.aiValidationEnabled': input.aiValidationEnabled,
+            'limits.aiSuggestedFixEnabled': input.aiSuggestedFixEnabled,
+          },
+        },
+        { new: true },
+      )
+      .exec();
+    return updated ? this.map(updated) : null;
+  }
+
   private map(doc: OrganizationDocument): OrganizationRecord {
+    const aiPrivacyPolicy: OrganizationAiProcessingPolicy =
+      doc.aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED' ? 'EXTERNAL_AI_ALLOWED' : 'RULE_BASED_ONLY';
     return {
       id: doc.id,
       name: doc.name,
       type: doc.type,
+      serviceMode: doc.serviceMode,
+      status: doc.status,
+      activeContractNumber: doc.activeContractNumber,
+      aiPrivacyPolicy,
+      aiPolicyUpdatedAt: doc.aiPolicyUpdatedAt,
+      aiPolicyUpdatedBy: doc.aiPolicyUpdatedBy,
+      limits: {
+        maxScreens: doc.limits?.maxScreens,
+        maxPrograms: doc.limits?.maxPrograms,
+        maxStorageGb: doc.limits?.maxStorageGb,
+        maxProjects: doc.limits?.maxProjects,
+        maxConversionsPerMonth: doc.limits?.maxConversionsPerMonth,
+        aiValidationEnabled: doc.limits?.aiValidationEnabled === true,
+        aiSuggestedFixEnabled: doc.limits?.aiSuggestedFixEnabled === true,
+        trialScreens: doc.limits?.trialScreens,
+        trialPrograms: doc.limits?.trialPrograms,
+        trialStorageGb: doc.limits?.trialStorageGb,
+      },
       members: doc.members.map((member) => ({
         userId: member.userId.toString(),
         role: member.role,

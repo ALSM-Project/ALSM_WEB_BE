@@ -196,7 +196,15 @@ export class PlatformAdminService {
       contactEmail: org.contactEmail,
       engagementType: org.engagementType || 'Trial',
       trialExpiresAt: org.trialExpiresAt,
-      limits: org.limits,
+      aiPrivacyPolicy:
+        org.aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED' ? 'EXTERNAL_AI_ALLOWED' : 'RULE_BASED_ONLY',
+      aiPolicyUpdatedAt: org.aiPolicyUpdatedAt,
+      aiPolicyUpdatedBy: org.aiPolicyUpdatedBy,
+      limits: {
+        ...org.limits,
+        aiValidationEnabled: org.limits?.aiValidationEnabled === true,
+        aiSuggestedFixEnabled: org.limits?.aiSuggestedFixEnabled === true,
+      },
       projectCount,
       conversionJobCount: jobCount,
       usageStats: {
@@ -416,6 +424,7 @@ export class PlatformAdminService {
       engagementType?: string;
       status?: 'ACTIVE' | 'SUSPENDED' | 'TRIAL';
       trialExpiresAt?: string;
+      aiPrivacyPolicy?: 'RULE_BASED_ONLY' | 'EXTERNAL_AI_ALLOWED';
       limits?: OrganizationEngagementLimitsDto;
     },
   ) {
@@ -436,11 +445,26 @@ export class PlatformAdminService {
     if (dto.trialExpiresAt !== undefined && Number.isNaN(Date.parse(dto.trialExpiresAt))) {
       throw new BadRequestException({ code: 'INVALID_TRIAL_EXPIRY', message: 'Enter a valid trial expiry date.' });
     }
+    if (
+      dto.aiPrivacyPolicy !== undefined &&
+      !['RULE_BASED_ONLY', 'EXTERNAL_AI_ALLOWED'].includes(dto.aiPrivacyPolicy)
+    ) {
+      throw new BadRequestException({
+        code: 'INVALID_AI_PRIVACY_POLICY',
+        message: 'Select a valid AI processing policy.',
+      });
+    }
     const allowedLimitKeys = new Set([
-      'maxProjects', 'maxConversionsPerMonth', 'maxStorageGb', 'aiValidationEnabled',
-      'trialScreens', 'trialPrograms', 'trialStorageGb',
+      'maxProjects',
+      'maxConversionsPerMonth',
+      'maxStorageGb',
+      'aiValidationEnabled',
+      'aiSuggestedFixEnabled',
+      'trialScreens',
+      'trialPrograms',
+      'trialStorageGb',
     ]);
-    const limitEntries = Object.entries(dto.limits ?? {});
+    const limitEntries = Object.entries(dto.limits ?? {}).filter(([, value]) => value !== undefined);
     if (Object.keys(dto).length === 0 || dto.limits === null || (dto.limits && limitEntries.length === 0)) {
       throw new BadRequestException({ code: 'EMPTY_ENGAGEMENT_UPDATE', message: 'Change at least one engagement setting.' });
     }
@@ -448,9 +472,9 @@ export class PlatformAdminService {
       if (!allowedLimitKeys.has(key)) {
         throw new BadRequestException({ code: 'INVALID_ENGAGEMENT_LIMIT', message: 'The submitted engagement limit is not supported.' });
       }
-      if (key === 'aiValidationEnabled') {
+      if (key === 'aiValidationEnabled' || key === 'aiSuggestedFixEnabled') {
         if (typeof value !== 'boolean') {
-          throw new BadRequestException({ code: 'INVALID_ENGAGEMENT_LIMIT', message: 'AI validation must be enabled or disabled.' });
+          throw new BadRequestException({ code: 'INVALID_ENGAGEMENT_LIMIT', message: 'AI policy flags must be enabled or disabled.' });
         }
         continue;
       }
@@ -473,17 +497,41 @@ export class PlatformAdminService {
         status: org.status,
         engagementType: org.engagementType,
         trialExpiresAt: org.trialExpiresAt?.toISOString(),
+        aiPrivacyPolicy: org.aiPrivacyPolicy,
         limits: JSON.stringify(org.limits ?? {}),
       };
       if (dto.status !== undefined) org.status = dto.status;
       if (engagementType !== undefined) org.engagementType = engagementType;
       if (dto.trialExpiresAt !== undefined) org.trialExpiresAt = new Date(dto.trialExpiresAt);
-      if (dto.limits) org.limits = { ...org.limits, ...dto.limits };
+      if (dto.aiPrivacyPolicy !== undefined) {
+        org.aiPrivacyPolicy = dto.aiPrivacyPolicy;
+        org.aiPolicyUpdatedAt = new Date();
+        org.aiPolicyUpdatedBy = actorUserId;
+      }
+      if (limitEntries.length > 0) {
+        const sanitizedLimits = Object.fromEntries(limitEntries) as Partial<typeof org.limits>;
+        org.limits = { ...org.limits, ...sanitizedLimits };
+        if (
+          sanitizedLimits.aiValidationEnabled !== undefined ||
+          sanitizedLimits.aiSuggestedFixEnabled !== undefined
+        ) {
+          org.aiPolicyUpdatedAt = new Date();
+          org.aiPolicyUpdatedBy = actorUserId;
+        }
+      }
+      if (dto.aiPrivacyPolicy === 'RULE_BASED_ONLY') {
+        org.limits = {
+          ...org.limits,
+          aiValidationEnabled: false,
+          aiSuggestedFixEnabled: false,
+        };
+      }
 
       const changedFields = [
         previous.status !== org.status ? 'status' : undefined,
         previous.engagementType !== org.engagementType ? 'engagementType' : undefined,
         previous.trialExpiresAt !== org.trialExpiresAt?.toISOString() ? 'trialExpiresAt' : undefined,
+        previous.aiPrivacyPolicy !== org.aiPrivacyPolicy ? 'aiPrivacyPolicy' : undefined,
         previous.limits !== JSON.stringify(org.limits ?? {}) ? 'limits' : undefined,
       ].filter((field): field is string => Boolean(field));
       if (changedFields.length === 0) return;

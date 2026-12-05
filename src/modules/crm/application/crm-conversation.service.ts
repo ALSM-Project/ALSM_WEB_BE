@@ -44,6 +44,19 @@ export class CrmConversationService {
     private readonly projectModel?: Model<any>,
   ) {}
 
+  async isOrganizationMember(userId: string, organizationId?: string): Promise<boolean> {
+    if (!userId || !this.leadModel?.db) return false;
+    const userFilter = Types.ObjectId.isValid(userId)
+      ? { $in: [new Types.ObjectId(userId), userId] }
+      : userId;
+    const query: Record<string, unknown> = { 'members.userId': userFilter };
+    if (organizationId && Types.ObjectId.isValid(organizationId)) {
+      query._id = new Types.ObjectId(organizationId);
+    }
+    const org = await this.leadModel.db.collection('organizations').findOne(query, { projection: { _id: 1 } });
+    return Boolean(org);
+  }
+
   private mapConversationDoc(item: any): CrmConversationItem {
     return {
       id: item._id ? item._id.toString() : item.id,
@@ -64,7 +77,13 @@ export class CrmConversationService {
       assignedToUserId: item.assignedToUserId?.toString(),
       assignedToEmail: item.assignedToEmail,
       assignedToName: item.assignedToName,
-      participants: item.participants || [],
+      participants: (item.participants || []).filter(
+        (p: any) =>
+          !(
+            p?.type === 'ALSM' &&
+            (/engineer|conversion_staff/i.test(p?.role || '') || /^staff@/i.test(p?.email || ''))
+          ),
+      ),
       lastMessage: item.lastMessage,
       lastMessageAt: item.lastMessageAt,
       unreadCount: item.unreadCount || 0,
@@ -119,7 +138,6 @@ export class CrmConversationService {
 
           if (!existing) {
             const teamLead = proj.assignedTeamLeadName || 'Solutions Architect';
-            const staff = proj.assignedStaffName || 'Modernization Engineer';
             const participants = [
               {
                 email: actor?.email || 'customer@enterprise.com',
@@ -131,12 +149,6 @@ export class CrmConversationService {
                 email: 'lead@alsm.io',
                 name: teamLead,
                 role: 'ALSM Team Lead',
-                type: 'ALSM' as const,
-              },
-              {
-                email: 'staff@alsm.io',
-                name: staff,
-                role: 'ALSM Engineer',
                 type: 'ALSM' as const,
               },
             ];

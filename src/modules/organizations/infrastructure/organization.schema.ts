@@ -101,6 +101,14 @@ export class Organization {
     concurrentJobs: number;
     storageGb: number;
   };
+  @Prop({
+    type: String,
+    enum: ['RULE_BASED_ONLY', 'EXTERNAL_AI_ALLOWED'],
+    default: 'RULE_BASED_ONLY',
+  })
+  aiPrivacyPolicy?: 'RULE_BASED_ONLY' | 'EXTERNAL_AI_ALLOWED';
+  @Prop() aiPolicyUpdatedAt?: Date;
+  @Prop() aiPolicyUpdatedBy?: string;
   @Prop() trialExpiresAt?: Date;
   @Prop({
     type: {
@@ -109,12 +117,19 @@ export class Organization {
       maxStorageGb: { type: Number, default: 5 },
       maxProjects: { type: Number, default: 10 },
       maxConversionsPerMonth: { type: Number, default: 100 },
-      aiValidationEnabled: { type: Boolean, default: true },
+      aiValidationEnabled: { type: Boolean, default: false },
+      aiSuggestedFixEnabled: { type: Boolean, default: false },
       trialScreens: { type: Number, default: 15 },
       trialPrograms: { type: Number, default: 8 },
       trialStorageGb: { type: Number, default: 5 },
     },
-    default: () => ({ maxScreens: 20, maxPrograms: 10, maxStorageGb: 5 }),
+    default: () => ({
+      maxScreens: 20,
+      maxPrograms: 10,
+      maxStorageGb: 5,
+      aiValidationEnabled: false,
+      aiSuggestedFixEnabled: false,
+    }),
   })
   limits!: {
     maxScreens: number;
@@ -123,6 +138,7 @@ export class Organization {
     maxProjects: number;
     maxConversionsPerMonth: number;
     aiValidationEnabled: boolean;
+    aiSuggestedFixEnabled?: boolean;
     trialScreens: number;
     trialPrograms: number;
     trialStorageGb: number;

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   Inject,
   Injectable,
@@ -22,7 +23,9 @@ import {
   ConversionJobRepository,
   ConversionJobStatus,
   ConversionPriority,
+  ConversionQueueHealth,
   ConversionQueuePort,
+  OperationalStatusCounts,
 } from '../domain/conversion-job.types';
 import { OrganizationRecord } from '../../organizations/domain/organization.repository';
 import { ConversionType, ProjectRecord } from '../../projects/domain/project.types';
@@ -50,6 +53,79 @@ export interface SkippedConversion {
 export interface BulkConversionStartResult {
   jobs: ConversionJobRecord[];
   skipped: SkippedConversion[];
+}
+
+export type OperationalServiceModel = 'PLATFORM_BASED' | 'MANAGED_SERVICES';
+export type FailureCategory = 'INFRASTRUCTURE' | 'SOURCE_OR_VALIDATION' | 'UNKNOWN';
+
+export interface OperationalJobSummary {
+  id: string;
+  correlationId: string;
+  organizationId: string;
+  organizationName: string;
+  projectId: string;
+  projectName: string;
+  serviceMode: OperationalServiceModel;
+  screenId?: string;
+  conversionType: ConversionType;
+  status: ConversionJobStatus;
+  priority: ConversionPriority;
+  attemptCount: number;
+  maxAttempts: number;
+  createdAt: Date;
+  updatedAt: Date;
+  startedAt?: Date;
+  completedAt?: Date;
+  durationMs: number | null;
+  errorCode?: string;
+  errorMessage?: string;
+  failureCategory: FailureCategory;
+  responsibility: 'ALSM_OPERATIONS' | 'CUSTOMER_OR_STAFF';
+  toolVersion?: string;
+}
+
+export interface OperationalMonitoringListResponse {
+  items: OperationalJobSummary[];
+  total: number;
+  page: number;
+  limit: number;
+  metrics: OperationalStatusCounts;
+  scope: 'PLATFORM' | 'ASSIGNED' | 'ORGANIZATION';
+  organizations: { id: string; name: string; serviceMode: OperationalServiceModel }[];
+  projects: { id: string; name: string; organizationId: string; serviceMode: OperationalServiceModel }[];
+}
+
+export interface OperationalJobDetail extends OperationalJobSummary {
+  statusHistory: { status: string; timestamp?: Date; note: string }[];
+}
+
+export interface OperationalWorkerHealthResponse extends ConversionQueueHealth {
+  lastCompletedAt: string | null;
+}
+
+function resolveOperationalServiceMode(
+  orgServiceMode?: 'ALSM_MANAGED' | 'CUSTOMER_SELF_SERVICE',
+): OperationalServiceModel {
+  return orgServiceMode === 'ALSM_MANAGED' ? 'MANAGED_SERVICES' : 'PLATFORM_BASED';
+}
+
+function classifyFailureCategory(errorCode?: string, errorMessage?: string): FailureCategory {
+  if (!errorCode && !errorMessage) return 'UNKNOWN';
+  const combined = `${errorCode || ''} ${errorMessage || ''}`;
+  if (/(QUEUE|REDIS|TIMEOUT|UNAVAILABLE|RUNNER|STORAGE|SYSTEM|INTERNAL|ENGINE_UNAVAILABLE|ECONNREFUSED|SPAWN|TIMED OUT)/i.test(combined)) {
+    return 'INFRASTRUCTURE';
+  }
+  return 'SOURCE_OR_VALIDATION';
+}
+
+function sanitizeOperationalErrorMessage(message?: string): string | undefined {
+  if (!message) return undefined;
+  const firstLine = message.split(/\r?\n\s+at\s+/)[0] || message;
+  const redacted = firstLine
+    .replace(/(?:[A-Za-z]:\\[^\s'"]+|\/(?:app|tmp|var|home|Users)\/[^\s'"]+)/g, '[redacted-path]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
+    .trim();
+  return redacted.length > 320 ? `${redacted.slice(0, 317)}...` : redacted;
 }
 
 const IN_FLIGHT_STATUSES = new Set<ConversionJobStatus>([
@@ -408,6 +484,241 @@ export class ConversionJobService {
     return this.access.listQueueProjects(userId, organizationHeader);
   }
 
+  async listOperationalJobs(
+    userId: string,
+    organizationHeader: string | undefined,
+    filters: {
+      organizationId?: string;
+      projectId?: string;
+      serviceMode?: OperationalServiceModel;
+      status?: ConversionJobStatus;
+      conversionType?: ConversionType;
+      from?: string;
+      to?: string;
+      search?: string;
+      page?: number;
+      limit?: number;
+    },
+  ): Promise<OperationalMonitoringListResponse> {
+    const scope = await this.access.resolveMonitoringScope(userId, organizationHeader);
+    const orgMap = new Map(scope.organizations.map((org) => [org.id, org]));
+    const projectMap = new Map(scope.projects.map((proj) => [proj.id, proj]));
+
+    const organizationsList = scope.organizations.map((org) => ({
+      id: org.id,
+      name: org.name,
+      serviceMode: resolveOperationalServiceMode(org.serviceMode),
+    }));
+    const projectsList = scope.projects.map((proj) => ({
+      id: proj.id,
+      name: proj.name,
+      organizationId: proj.organizationId,
+      serviceMode: resolveOperationalServiceMode(orgMap.get(proj.organizationId)?.serviceMode),
+    }));
+
+    const page = Math.max(1, Number(filters.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(filters.limit) || 20));
+
+    let allowedOrgIds: string[] | undefined =
+      scope.scope === 'PLATFORM' ? undefined : scope.organizations.map((org) => org.id);
+    if (filters.serviceMode) {
+      const matchingOrgIds = organizationsList
+        .filter((org) => org.serviceMode === filters.serviceMode)
+        .map((org) => org.id);
+      allowedOrgIds = allowedOrgIds
+        ? allowedOrgIds.filter((id) => matchingOrgIds.includes(id))
+        : matchingOrgIds;
+    }
+    if (filters.organizationId) {
+      allowedOrgIds = allowedOrgIds
+        ? allowedOrgIds.filter((id) => id === filters.organizationId)
+        : scope.scope === 'PLATFORM'
+        ? [filters.organizationId]
+        : [];
+    }
+
+    let allowedProjectIds: string[] | undefined =
+      scope.scope === 'ASSIGNED' ? scope.projects.map((p) => p.id) : undefined;
+    if (filters.projectId) {
+      const inScope =
+        scope.scope === 'PLATFORM' || scope.projects.some((p) => p.id === filters.projectId);
+      allowedProjectIds = inScope ? [filters.projectId] : [];
+    }
+
+    const fromDate = filters.from ? new Date(filters.from) : undefined;
+    const toDate = filters.to ? new Date(filters.to) : undefined;
+
+    if (!this.jobs.queryOperationalJobs) {
+      return {
+        items: [],
+        total: 0,
+        page,
+        limit,
+        metrics: { total: 0, queued: 0, processing: 0, completed: 0, failed: 0, dead: 0, cancelled: 0 },
+        scope: scope.scope,
+        organizations: organizationsList,
+        projects: projectsList,
+      };
+    }
+
+    const result = await this.jobs.queryOperationalJobs({
+      organizationIds: allowedOrgIds,
+      projectIds: allowedProjectIds,
+      status: filters.status,
+      conversionType: filters.conversionType,
+      from: fromDate && !Number.isNaN(fromDate.getTime()) ? fromDate : undefined,
+      to: toDate && !Number.isNaN(toDate.getTime()) ? toDate : undefined,
+      search: filters.search,
+      page,
+      limit,
+    });
+
+    const items = result.items.map((job) =>
+      this.toOperationalSummary(job, orgMap, projectMap),
+    );
+
+    return {
+      items,
+      total: result.total,
+      page,
+      limit,
+      metrics: result.counts,
+      scope: scope.scope,
+      organizations: organizationsList,
+      projects: projectsList,
+    };
+  }
+
+  async getOperationalJobDetail(
+    userId: string,
+    organizationHeader: string | undefined,
+    id: string,
+  ): Promise<OperationalJobDetail> {
+    const scope = await this.access.resolveMonitoringScope(userId, organizationHeader);
+    const job = await this.jobs.findByIdAnyOrganization(id);
+    if (!job) throw this.notFound();
+
+    const orgAllowed =
+      scope.scope === 'PLATFORM'
+        ? !organizationHeader?.trim() || job.organizationId === organizationHeader.trim()
+        : scope.organizations.some((org) => org.id === job.organizationId);
+    const projAllowed =
+      scope.scope === 'ASSIGNED'
+        ? scope.projects.some((proj) => proj.id === job.projectId)
+        : true;
+    if (!orgAllowed || !projAllowed) {
+      throw this.notFound();
+    }
+
+    const orgMap = new Map(scope.organizations.map((org) => [org.id, org]));
+    const projectMap = new Map(scope.projects.map((proj) => [proj.id, proj]));
+    const summary = this.toOperationalSummary(job, orgMap, projectMap);
+
+    const statusHistory: OperationalJobDetail['statusHistory'] = [
+      { status: ConversionJobStatus.QUEUED, timestamp: job.createdAt, note: 'Job submitted to conversion queue' },
+    ];
+    if (job.startedAt) {
+      statusHistory.push({
+        status: ConversionJobStatus.PROCESSING,
+        timestamp: job.startedAt,
+        note: `Worker started execution (attempt ${Math.max(1, job.attemptCount)}/${job.maxAttempts})`,
+      });
+    }
+    if (job.completedAt || [ConversionJobStatus.COMPLETED, ConversionJobStatus.FAILED, ConversionJobStatus.DEAD, ConversionJobStatus.CANCELLED].includes(job.status)) {
+      statusHistory.push({
+        status: job.status,
+        timestamp: job.completedAt ?? job.updatedAt,
+        note:
+          job.status === ConversionJobStatus.COMPLETED
+            ? 'Conversion completed'
+            : summary.errorMessage || `Ended with status ${job.status}`,
+      });
+    }
+
+    return {
+      ...summary,
+      statusHistory,
+    };
+  }
+
+  async getWorkerHealth(
+    userId: string,
+    organizationHeader?: string,
+  ): Promise<OperationalWorkerHealthResponse> {
+    const scope = await this.access.resolveMonitoringScope(userId, organizationHeader);
+    const health: ConversionQueueHealth = this.queue.getHealth
+      ? await this.queue.getHealth()
+      : {
+          workerEnabled: false,
+          queueConnected: false,
+          workerAvailable: false,
+          workerCount: 0,
+          waiting: 0,
+          active: 0,
+          completed: 0,
+          failed: 0,
+          delayed: 0,
+          checkedAt: new Date().toISOString(),
+        };
+
+    const orgIds =
+      scope.scope === 'PLATFORM' ? undefined : scope.organizations.map((org) => org.id);
+    const projIds =
+      scope.scope === 'ASSIGNED' ? scope.projects.map((proj) => proj.id) : undefined;
+    const lastCompleted = this.jobs.findLatestCompletedAt
+      ? await this.jobs.findLatestCompletedAt(orgIds, projIds)
+      : null;
+
+    return {
+      ...health,
+      lastCompletedAt: lastCompleted ? lastCompleted.toISOString() : null,
+    };
+  }
+
+  private toOperationalSummary(
+    job: ConversionJobRecord,
+    orgMap: Map<string, OrganizationRecord>,
+    projectMap: Map<string, ProjectRecord>,
+  ): OperationalJobSummary {
+    const org = orgMap.get(job.organizationId);
+    const project = projectMap.get(job.projectId);
+    const serviceMode = resolveOperationalServiceMode(org?.serviceMode);
+    const failureCategory =
+      job.status === ConversionJobStatus.FAILED || job.status === ConversionJobStatus.DEAD
+        ? classifyFailureCategory(job.errorCode, job.errorMessage)
+        : 'UNKNOWN';
+    const durationMs =
+      job.startedAt && job.completedAt
+        ? Math.max(0, new Date(job.completedAt).getTime() - new Date(job.startedAt).getTime())
+        : null;
+
+    return {
+      id: job.id,
+      correlationId: job.id,
+      organizationId: job.organizationId,
+      organizationName: org?.name || job.organizationId,
+      projectId: job.projectId,
+      projectName: project?.name || job.projectId,
+      serviceMode,
+      screenId: job.screenId,
+      conversionType: job.conversionType,
+      status: job.status,
+      priority: job.priority,
+      attemptCount: job.attemptCount,
+      maxAttempts: job.maxAttempts,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      startedAt: job.startedAt,
+      completedAt: job.completedAt,
+      durationMs,
+      errorCode: job.errorCode,
+      errorMessage: sanitizeOperationalErrorMessage(job.errorMessage),
+      failureCategory,
+      responsibility: failureCategory === 'INFRASTRUCTURE' ? 'ALSM_OPERATIONS' : 'CUSTOMER_OR_STAFF',
+      toolVersion: job.toolVersion,
+    };
+  }
+
   async list(
     userId: string,
     organizationHeader: string | undefined,
@@ -453,28 +764,56 @@ export class ConversionJobService {
     userId: string,
     organizationHeader: string | undefined,
     id: string,
+    reason?: string,
   ): Promise<ConversionJobRecord> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
-    this.authorization.require(organization, userId, [
-      OrganizationRole.OWNER,
-      OrganizationRole.ADMIN,
-      OrganizationRole.MEMBER,
-    ]);
-    const existing = await this.jobs.findById(id, organization.id);
-    if (!existing) throw this.notFound();
-    await this.access.requireAssignment(userId, organization.id, existing.projectId);
-    await this.projects.getForOrganization(existing.projectId, organization.id);
-    await this.requireSourceAccess(
-      organization.id,
-      existing.projectId,
-      existing.inputReference,
-      existing.screenId,
-    );
-    const job = await this.jobs.retry(id, organization.id);
+    let targetOrgId: string;
+    let retryScope: 'ORGANIZATION' | 'OPERATIONS' = 'ORGANIZATION';
+
+    try {
+      const organization = await this.organizationContext.resolve(userId, organizationHeader);
+      this.authorization.require(organization, userId, [
+        OrganizationRole.OWNER,
+        OrganizationRole.ADMIN,
+        OrganizationRole.MEMBER,
+      ]);
+      const existing = await this.jobs.findById(id, organization.id);
+      if (!existing) throw this.notFound();
+      await this.access.requireAssignment(userId, organization.id, existing.projectId);
+      await this.projects.getForOrganization(existing.projectId, organization.id);
+      await this.requireSourceAccess(
+        organization.id,
+        existing.projectId,
+        existing.inputReference,
+        existing.screenId,
+      );
+      targetOrgId = organization.id;
+    } catch (err) {
+      const scope =
+        typeof this.access.resolveMonitoringScope === 'function'
+          ? await this.access.resolveMonitoringScope(userId, organizationHeader).catch(() => null)
+          : null;
+      if (
+        !scope ||
+        scope.scope !== 'PLATFORM' ||
+        !scope.permissions.includes('conversions.retry')
+      ) {
+        throw err;
+      }
+      const existing = await this.jobs.findByIdAnyOrganization(id);
+      if (!existing) throw this.notFound();
+      const targetOrg = scope.organizations.find((o) => o.id === existing.organizationId);
+      if (targetOrg?.status === 'SUSPENDED') {
+        throw new ForbiddenException({
+          code: 'ORGANIZATION_SUSPENDED',
+          message: 'Cannot retry conversions for a suspended organization',
+        });
+      }
+      targetOrgId = existing.organizationId;
+      retryScope = 'OPERATIONS';
+    }
+
+    const job = await this.jobs.retry(id, targetOrgId);
     if (!job) throw this.notFound();
-    // jobs.retry() only flips the Mongo record back to QUEUED — it was never actually
-    // re-enqueued in BullMQ, so a "retried" job just sat there forever with nothing to ever
-    // pick it up (same class of bug as the original create-job enqueue swallow).
     try {
       await this.queue.enqueue(job.id, job.priority, job.executionGeneration ?? 0);
     } catch (error) {
@@ -493,10 +832,15 @@ export class ConversionJobService {
     }
     await this.audit.append({
       actorUserId: userId,
-      organizationId: organization.id,
+      organizationId: targetOrgId,
       action: 'CONVERSION_JOB_RETRIED',
       resourceType: 'CONVERSION_JOB',
       resourceId: job.id,
+      metadata: {
+        outcome: 'QUEUED',
+        scope: retryScope,
+        ...(reason?.trim() ? { reason: reason.trim().slice(0, 200) } : {}),
+      },
     });
     return job;
   }

@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   RESOURCE_TRANSFER_REQUEST_REPOSITORY,
@@ -27,6 +28,7 @@ import {
   CreateTransferRequestDto,
   RejectTransferRequestDto,
 } from '../presentation/resource-transfer-request.dto';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export const RESOURCE_TRANSFER_APPROVED = 'RESOURCE_TRANSFER_APPROVED';
 export const RESOURCE_TRANSFER_REJECTED = 'RESOURCE_TRANSFER_REJECTED';
@@ -42,6 +44,8 @@ export class ResourceTransferApprovalService {
     private readonly rbac: RbacService,
     @Inject(AUDIT_REPOSITORY)
     private readonly audit: AuditRepository,
+    @Optional()
+    private readonly notifications?: NotificationsService,
   ) {}
 
   /**
@@ -377,6 +381,25 @@ export class ResourceTransferApprovalService {
       },
     });
 
+    if (this.notifications && request.requestedById) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [request.requestedById],
+          type: 'RESOURCE_TRANSFER_APPROVED',
+          category: 'PROJECT',
+          organizationId: request.organizationId,
+          actorId: actorUserId,
+          title: 'Project Transfer Approved',
+          message: `Your transfer request for project "${updatedProject.name}" was approved by ${approverName}.`,
+          resourceType: 'PROJECT',
+          resourceId: request.projectId,
+          actionUrl: `/partners/projects/${request.projectId}/workspace`,
+          eventKey: `transfer-approved-${request.id}`,
+          metadata: { projectName: updatedProject.name, requestId: request.id },
+        })
+        .catch(() => {});
+    }
+
     return {
       success: true,
       request: updatedRequest,
@@ -457,6 +480,25 @@ export class ResourceTransferApprovalService {
         rejectionReason,
       },
     });
+
+    if (this.notifications && request.requestedById) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [request.requestedById],
+          type: 'RESOURCE_TRANSFER_REJECTED',
+          category: 'PROJECT',
+          organizationId: request.organizationId,
+          actorId: actorUserId,
+          title: 'Project Transfer Rejected',
+          message: `Your transfer request was declined by ${approverName}: ${rejectionReason}`,
+          resourceType: 'PROJECT',
+          resourceId: request.projectId,
+          actionUrl: '/team-lead/projects',
+          eventKey: `transfer-rejected-${request.id}`,
+          metadata: { requestId: request.id },
+        })
+        .catch(() => {});
+    }
 
     return {
       success: true,

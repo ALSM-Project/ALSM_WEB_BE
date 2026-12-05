@@ -1,5 +1,6 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
+import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
 import { ProjectService } from '../../projects/application/project.service';
 import {
   CONVERSION_JOB_REPOSITORY,
@@ -27,6 +28,7 @@ export class ValidationReadService {
     private readonly conversionJobs: ConversionJobRepository,
     private readonly organizationContext: OrganizationContextService,
     private readonly projects: ProjectService,
+    @Optional() private readonly projectAccess?: ConversionProjectAccessService,
   ) {}
 
   async listRuns(
@@ -72,8 +74,15 @@ export class ValidationReadService {
     organizationHeader: string | undefined,
     projectId: string,
   ): Promise<string> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     await this.projects.getForOrganization(projectId, organization.id);
+    if (this.projectAccess) {
+      await this.projectAccess.requireAssignment(userId, organization.id, projectId);
+    }
     return organization.id;
   }
 

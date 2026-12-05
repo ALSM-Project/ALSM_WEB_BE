@@ -113,6 +113,14 @@ export class RbacSeedService implements OnApplicationBootstrap {
     // Diagnostics & System
     await this.ensurePermission('diagnostics.view', 'View Diagnostics', 'system', 'View system diagnostics and health');
 
+    // VSAM-to-PostgreSQL Data Migration
+    await this.ensurePermission('data_migration.view', 'View Data Migration', 'data_migration', 'View VSAM datasets, copybook layouts, and target PostgreSQL schemas');
+    await this.ensurePermission('data_migration.upload', 'Upload Legacy Data', 'data_migration', 'Upload extracted legacy data files (.txt, .dat, .csv, .zip)');
+    await this.ensurePermission('data_migration.map', 'Map Data Layouts', 'data_migration', 'Configure copybook-to-PostgreSQL field mappings');
+    await this.ensurePermission('data_migration.transform', 'Transform Legacy Data', 'data_migration', 'Queue and run asynchronous VSAM-to-PostgreSQL CSV transformations');
+    await this.ensurePermission('data_migration.import', 'Import Data to PostgreSQL', 'data_migration', 'Execute transactional data load into target PostgreSQL databases');
+    await this.ensurePermission('data_migration.reconcile', 'Reconcile Migrated Data', 'data_migration', 'Verify row counts and numeric sums against target PostgreSQL');
+
     // Section 3.A: Partner Management — Internal Staff
     await this.ensurePermission('partner.view', 'View Partners', 'partners', 'View the Partner list and Partner details');
     await this.ensurePermission('partner.create', 'Create Partner', 'partners', 'Create a new Partner profile');
@@ -297,6 +305,12 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.result.view',
       'partner_portal.error.view',
       'partner_portal.download',
+      'data_migration.view',
+      'data_migration.upload',
+      'data_migration.map',
+      'data_migration.transform',
+      'data_migration.import',
+      'data_migration.reconcile',
     ];
 
     await this.grantRolePermissions('ADMIN', allCatalogPermissionKeys);
@@ -350,6 +364,14 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'conversion_result.view_generated_code',
       'conversion_result.export',
       'conversion_result.notify_partner',
+      'conversations.view',
+      'conversations.create',
+      'data_migration.view',
+      'data_migration.upload',
+      'data_migration.map',
+      'data_migration.transform',
+      'data_migration.import',
+      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('SALES_MANAGER', [
@@ -437,11 +459,21 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'conversion_result.view_generated_code',
       'conversion_result.export',
       'conversion_result.notify_partner',
+      'conversations.view',
+      'conversations.create',
+      'data_migration.view',
+      'data_migration.upload',
+      'data_migration.map',
+      'data_migration.transform',
+      'data_migration.import',
+      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('ENTERPRISE_MEMBER', [
       'meetings.create',
       'meetings.view',
+      'conversations.view',
+      'conversations.create',
       'billing.usage.view',
       'partner_portal.dashboard.view',
       'partner_portal.project.view',
@@ -449,6 +481,12 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.result.view',
       'partner_portal.error.view',
       'partner_portal.download',
+      'data_migration.view',
+      'data_migration.upload',
+      'data_migration.map',
+      'data_migration.transform',
+      'data_migration.import',
+      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('ORGANIZATION_OWNER', [
@@ -492,6 +530,12 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_portal.progress.view',
       'partner_portal.result.view',
       'partner_portal.download',
+      'data_migration.view',
+      'data_migration.upload',
+      'data_migration.map',
+      'data_migration.transform',
+      'data_migration.import',
+      'data_migration.reconcile',
     ]);
 
     await this.grantRolePermissions('PARTNER', [
@@ -499,12 +543,15 @@ export class RbacSeedService implements OnApplicationBootstrap {
       'partner_project.view',
       'projects.demo.view',
       'meetings.view',
+      'conversations.view',
+      'conversations.create',
       'partner_portal.dashboard.view',
       'partner_portal.project.view',
       'partner_portal.progress.view',
       'partner_portal.result.view',
       'partner_portal.error.view',
       'partner_portal.download',
+      'data_migration.view',
     ]);
 
     // Startup initializes RBAC metadata only. Identity provisioning must never run here.
@@ -549,9 +596,10 @@ export class RbacSeedService implements OnApplicationBootstrap {
 
   private async grantRolePermissions(roleId: string, permissionKeys: string[]): Promise<void> {
     const current = await this.rbacService.getRolePermissions(roleId);
-    const missing = permissionKeys.filter((k) => !current.includes(k));
+    const missing = permissionKeys.filter((k) => !current.includes(k) && this.existingPermissions.has(k));
     if (missing.length > 0) {
-      await this.rbacService.updateRolePermissions(roleId, [...current, ...missing]);
+      const next = [...current, ...missing].filter((k) => this.existingPermissions.has(k));
+      await this.rbacService.updateRolePermissions(roleId, next);
     }
   }
 }

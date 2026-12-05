@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { MailService } from '../../../shared/mail/mail.service';
 import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
+import { NotificationsService } from '../../notifications/notifications.service';
 import {
   CreateEnterpriseContractDto,
   ReviewContractDto,
@@ -50,6 +51,14 @@ export class EnterpriseContractService {
     @Optional() private readonly config?: ConfigService,
     @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
+
+  private getNotificationsService(): NotificationsService | undefined {
+    try {
+      return this.moduleRef?.get(NotificationsService, { strict: false });
+    } catch {
+      return undefined;
+    }
+  }
 
   private get contractsCol() {
     return this.connection.db!.collection('contracts');
@@ -1009,6 +1018,31 @@ export class EnterpriseContractService {
       },
     );
 
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const recipients = [contract.createdBy, contract.assignedSalesId].filter(
+        (id): id is string => Boolean(id && id !== actorUserId),
+      );
+      if (recipients.length) {
+        await notifications
+          .createForUsers({
+            recipientUserIds: recipients,
+            type: `CONTRACT_REVIEW_${dto.action}`,
+            category: 'CONTRACT_BILLING',
+            organizationId: contract.organizationId ? String(contract.organizationId) : undefined,
+            actorId: actorUserId,
+            title: `Enterprise Contract ${dto.action.replace('_', ' ')}`,
+            message: `Contract ${contract.contractNumber || contractId} moved to ${newLifecycle}.${dto.reason ? ` Notes: ${dto.reason}` : ''}`,
+            resourceType: 'CONTRACT',
+            resourceId: contractId,
+            actionUrl: `/billing/contracts/${contractId}`,
+            eventKey: `ctr-review-${contractId}-${dto.action}-${now.getTime()}`,
+            metadata: { contractNumber: contract.contractNumber, status: newLifecycle },
+          })
+          .catch(() => {});
+      }
+    }
+
     return this.getContractDetail(contractId);
   }
 
@@ -1048,6 +1082,46 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+      await Promise.all([
+        orgIdStr
+          ? notifications.createForOrganizationMembers({
+              organizationId: orgIdStr,
+              roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+              excludeUserIds: [actorUserId],
+              type: 'CONTRACT_SENT_TO_CUSTOMER',
+              category: 'CONTRACT_BILLING',
+              actorId: actorUserId,
+              title: 'Enterprise Contract Ready for Review & Signature',
+              message: `Contract ${contract.contractNumber || contractId} has been dispatched to your organization for review and e-signing.`,
+              resourceType: 'CONTRACT',
+              resourceId: contractId,
+              actionUrl: `/billing/contracts/${contractId}`,
+              eventKey: `ctr-sent-org-${contractId}-${now.getTime()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+        contract.customer?.contactEmail
+          ? notifications.createForEmails({
+              recipientEmails: [contract.customer.contactEmail],
+              type: 'CONTRACT_SENT_TO_CUSTOMER',
+              category: 'CONTRACT_BILLING',
+              organizationId: orgIdStr,
+              actorId: actorUserId,
+              title: 'Enterprise Contract Ready for Review & Signature',
+              message: `Contract ${contract.contractNumber || contractId} is ready for your review and signature.`,
+              resourceType: 'CONTRACT',
+              resourceId: contractId,
+              actionUrl: `/billing/contracts/${contractId}`,
+              eventKey: `ctr-sent-email-${contractId}-${now.getTime()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+      ]).catch(() => {});
+    }
 
     return {
       success: true,
@@ -1098,6 +1172,31 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const salesRecipients = [contract.createdBy, contract.assignedSalesId].filter(
+        (id): id is string => Boolean(id && id !== actorUserId),
+      );
+      if (salesRecipients.length) {
+        await notifications
+          .createForUsers({
+            recipientUserIds: salesRecipients,
+            type: `CONTRACT_CUSTOMER_${dto.action}`,
+            category: 'CONTRACT_BILLING',
+            organizationId: contract.organizationId ? String(contract.organizationId) : undefined,
+            actorId: actorUserId,
+            title: `Customer Contract Decision: ${dto.action.replace('_', ' ')}`,
+            message: `Customer responded "${dto.action}" on contract ${contract.contractNumber || contractId}.`,
+            resourceType: 'CONTRACT',
+            resourceId: contractId,
+            actionUrl: `/sales/contracts/${contractId}`,
+            eventKey: `ctr-cust-decision-${contractId}-${dto.action}-${now.getTime()}`,
+            metadata: { contractNumber: contract.contractNumber, decision: dto.action },
+          })
+          .catch(() => {});
+      }
+    }
 
     return this.getContractDetail(contractId);
   }
@@ -1324,6 +1423,43 @@ export class EnterpriseContractService {
         };
 
         await this.invoicesCol.insertOne(newInvoice);
+
+        const notifications = this.getNotificationsService();
+        if (notifications) {
+          const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+          await Promise.all([
+            orgIdStr
+              ? notifications.createForOrganizationMembers({
+                  organizationId: orgIdStr,
+                  roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+                  type: 'INVOICE_ISSUED',
+                  category: 'CONTRACT_BILLING',
+                  title: 'New Invoice Issued',
+                  message: `Invoice ${invoiceNumber} for contract ${contract.contractNumber} (${total.toLocaleString()} ${contract.currency || 'VND'}) has been issued.`,
+                  resourceType: 'INVOICE',
+                  resourceId: String(newInvoice._id),
+                  actionUrl: '/billing/invoices',
+                  eventKey: `inv-issued-${String(newInvoice._id)}`,
+                  metadata: { invoiceNumber, contractNumber: contract.contractNumber, amountVnd: total },
+                })
+              : Promise.resolve(0),
+            signerRecord.email
+              ? notifications.createForEmails({
+                  recipientEmails: [signerRecord.email],
+                  type: 'INVOICE_ISSUED',
+                  category: 'CONTRACT_BILLING',
+                  organizationId: orgIdStr,
+                  title: 'New Invoice Issued',
+                  message: `Invoice ${invoiceNumber} for contract ${contract.contractNumber} has been issued and is awaiting payment.`,
+                  resourceType: 'INVOICE',
+                  resourceId: String(newInvoice._id),
+                  actionUrl: '/billing/invoices',
+                  eventKey: `inv-issued-email-${String(newInvoice._id)}`,
+                  metadata: { invoiceNumber, contractNumber: contract.contractNumber, amountVnd: total },
+                })
+              : Promise.resolve(0),
+          ]).catch(() => {});
+        }
 
         // Send Email Notification
         if (this.mailService && signerRecord.email) {
@@ -2324,6 +2460,46 @@ export class EnterpriseContractService {
     );
 
     const updated = await this.getContractDetail(contract._id.toString());
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+      await Promise.all([
+        orgIdStr
+          ? notifications.createForOrganizationMembers({
+              organizationId: orgIdStr,
+              roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+              type: 'CONTRACT_PAYMENT_CONFIRMED',
+              category: 'CONTRACT_BILLING',
+              actorId: adminUserId,
+              title: 'Contract Payment Verified & Workspace Activated',
+              message: `Payment for contract ${contract.contractNumber} has been verified. Organization quotas are now active.`,
+              resourceType: 'CONTRACT',
+              resourceId: contract._id.toString(),
+              actionUrl: `/billing/contracts/${contract._id.toString()}`,
+              eventKey: `ctr-payment-confirmed-${contract._id.toString()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+        contract.customer?.contactEmail
+          ? notifications.createForEmails({
+              recipientEmails: [contract.customer.contactEmail],
+              type: 'CONTRACT_PAYMENT_CONFIRMED',
+              category: 'CONTRACT_BILLING',
+              organizationId: orgIdStr,
+              actorId: adminUserId,
+              title: 'Contract Payment Verified & Workspace Activated',
+              message: `Payment for contract ${contract.contractNumber} has been confirmed.`,
+              resourceType: 'CONTRACT',
+              resourceId: contract._id.toString(),
+              actionUrl: `/billing/contracts/${contract._id.toString()}`,
+              eventKey: `ctr-payment-confirmed-email-${contract._id.toString()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+      ]).catch(() => {});
+    }
+
     return {
       success: true,
       activation,
@@ -2739,6 +2915,30 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+      if (orgIdStr) {
+        await notifications
+          .createForOrganizationMembers({
+            organizationId: orgIdStr,
+            roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+            excludeUserIds: [actorUserId],
+            type: 'CONTRACT_TERMINATED',
+            category: 'CONTRACT_BILLING',
+            actorId: actorUserId,
+            title: 'Enterprise Contract Terminated',
+            message: `Contract ${contract.contractNumber || contractId} was terminated effective ${dto.effectiveTerminationDate}.`,
+            resourceType: 'CONTRACT',
+            resourceId: contractId,
+            actionUrl: `/billing/contracts/${contractId}`,
+            eventKey: `ctr-terminated-${contractId}`,
+            metadata: { contractNumber: contract.contractNumber, reason: dto.reason },
+          })
+          .catch(() => {});
+      }
+    }
 
     return this.getContractDetail(contractId);
   }
