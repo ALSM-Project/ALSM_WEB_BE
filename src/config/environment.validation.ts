@@ -47,6 +47,8 @@ export const environmentValidationSchema = Joi.object({
   GOOGLE_CLIENT_ID: Joi.string().allow('').default(''),
   CONVERSION_WORKER_ENABLED: Joi.boolean().default(false),
   CONVERSION_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(8).default(4),
+  DATA_MIGRATION_WORKER_ENABLED: Joi.boolean().optional(),
+  DATA_MIGRATION_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(4).default(2),
   STORAGE_ROOT: Joi.string().default('./storage'),
   CONTRACT_EVIDENCE_ENCRYPTION_KEY: Joi.string().allow('').default(''),
   CONTRACT_PDF_FONT_PATH: Joi.string().allow('').default(''),
@@ -137,6 +139,12 @@ export const environmentValidationSchema = Joi.object({
   GEMINI_ALLOWED_MODELS: Joi.string()
     .pattern(/^[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\s*,\s*[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/)
     .default('gemini-3.5-flash'),
+  AI_PROVIDER_PRIVACY_APPROVED: Joi.boolean().default(false),
+  AI_SECRET_BLOCK_MODE: Joi.string()
+    .valid('BLOCK_HIGH_CONFIDENCE', 'BLOCK_ALL', 'REDACT_ONLY')
+    .default('BLOCK_HIGH_CONFIDENCE'),
+  AI_RATE_LIMIT_MAX_PER_MIN: Joi.number().integer().min(1).max(600).default(20),
+  AI_VALIDATION_ARTIFACT_RETENTION_DAYS: Joi.number().integer().min(1).max(3650).default(30),
   AI_TIMEOUT_MS: Joi.number().integer().min(1_000).max(300_000).default(60_000),
   AI_MAX_RETRIES: Joi.number().integer().min(0).max(5).default(2),
   GEMINI_MIN_REQUEST_INTERVAL_MS: Joi.number().integer().min(0).max(60_000).default(0),

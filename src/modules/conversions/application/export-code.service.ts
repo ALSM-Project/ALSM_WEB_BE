@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional, UnprocessableEntityException } from '@nestjs/common';
 import type JSZipType from 'jszip';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const JSZip = require('jszip') as typeof JSZipType;
@@ -11,7 +11,8 @@ import {
   ConversionJobStatus,
 } from '../domain/conversion-job.types';
 import type { ExportConfiguration, ExportFileItem, BundleMetrics } from '../domain/export.types';
-import { buildSpringBootProjectTree } from './spring-boot-scaffold';
+import { DataMigrationService } from '../../data-migration/application/data-migration.service';
+import { buildSpringBootProjectTree, type MigratedDataBundleInput } from './spring-boot-scaffold';
 
 export interface ScreenExport {
   screenId: string;
@@ -27,7 +28,44 @@ export class ExportCodeService {
     @Inject(STORAGE_PORT) private readonly storage: StoragePort,
     private readonly organizationContext: OrganizationContextService,
     private readonly projects: ProjectService,
+    @Optional() private readonly dataMigration?: DataMigrationService,
   ) {}
+
+  private async resolveMigratedDataBundle(
+    userId: string,
+    organizationHeader: string | undefined,
+    projectId: string,
+    includeMigratedData?: boolean,
+  ): Promise<MigratedDataBundleInput | undefined> {
+    if (!includeMigratedData) return undefined;
+    if (!this.dataMigration) {
+      throw new UnprocessableEntityException({
+        code: 'DATA_MIGRATION_NOT_READY',
+        message: 'Data migration service is unavailable for this export.',
+      });
+    }
+    const overview = await this.dataMigration.getOverview(userId, organizationHeader, projectId);
+    if (overview.isTrial) {
+      throw new UnprocessableEntityException({
+        code: 'TRIAL_DATA_MIGRATION_RESTRICTED',
+        message: 'Trial plans cannot export transformed VSAM data packages. Upgrade your plan or export Source Code & Schema only.',
+      });
+    }
+    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    const artifacts = await this.dataMigration.getPreparedExportBundleArtifacts(projectId, organization.id);
+    if (!artifacts.ready) {
+      throw new UnprocessableEntityException({
+        code: 'DATA_MIGRATION_NOT_READY',
+        message:
+          artifacts.incompleteReason ||
+          'VSAM data migration is incomplete. Transform datasets first or export Source Code & Schema only.',
+      });
+    }
+    return {
+      files: artifacts.files,
+      manifest: artifacts.manifest,
+    };
+  }
 
   /**
    * Generates file tree structure preview and bundle metrics for backend REST API,
@@ -39,9 +77,12 @@ export class ExportCodeService {
     projectId: string,
     config: ExportConfiguration,
   ): Promise<{ fileTree: ExportFileItem[]; metrics: BundleMetrics }> {
-    const { screens } = await this.loadScreenExports(userId, organizationHeader, projectId, config);
+    const [{ screens }, migratedData] = await Promise.all([
+      this.loadScreenExports(userId, organizationHeader, projectId, config),
+      this.resolveMigratedDataBundle(userId, organizationHeader, projectId, config.includeMigratedData),
+    ]);
     const projectName = config.projectName || 'Modernized System';
-    const fileTree = this.buildFileTree(config, projectName, screens);
+    const fileTree = this.buildFileTree(config, projectName, screens, migratedData);
     const metrics = this.calculateMetrics(screens, fileTree);
     return { fileTree, metrics };
   }
@@ -56,13 +97,18 @@ export class ExportCodeService {
     projectId: string,
     config: ExportConfiguration,
   ): Promise<{ buffer: Buffer; filename: string }> {
-    const { screens } = await this.loadScreenExports(userId, organizationHeader, projectId, config);
+    const [{ screens }, migratedData] = await Promise.all([
+      this.loadScreenExports(userId, organizationHeader, projectId, config),
+      this.resolveMigratedDataBundle(userId, organizationHeader, projectId, config.includeMigratedData),
+    ]);
     const projectName = config.projectName || 'Modernized System';
-    const tree = this.buildFileTree(config, projectName, screens);
+    const tree = this.buildFileTree(config, projectName, screens, migratedData);
     const buffer = await this.zipFileTree(tree);
 
     const safeName = projectName.toLowerCase().replace(/[^a-z0-9]/g, '-');
-    const filename = `${safeName}-export-code.zip`;
+    const filename = config.includeMigratedData
+      ? `${safeName}-export-code-and-data.zip`
+      : `${safeName}-export-code.zip`;
 
     return { buffer, filename };
   }
@@ -87,7 +133,8 @@ export class ExportCodeService {
             addItemsToZip(item.children, subFolder);
           }
         } else if (item.content !== undefined) {
-          currentFolder.file(item.name, item.content);
+          const unixPermissions = item.name === 'mvnw' || item.name === 'import-data.sh' ? 0o755 : 0o644;
+          currentFolder.file(item.name, item.content, { unixPermissions });
         }
       }
     };
@@ -100,6 +147,7 @@ export class ExportCodeService {
 
     return zip.generateAsync({
       type: 'nodebuffer',
+      platform: 'UNIX',
       compression: 'DEFLATE',
       compressionOptions: { level: 9 },
     });
@@ -164,6 +212,7 @@ export class ExportCodeService {
     config: ExportConfiguration,
     projectName: string,
     screens: ScreenExport[],
+    migratedData?: MigratedDataBundleInput,
   ): ExportFileItem[] {
     const safeProjectName = projectName.toLowerCase().replace(/\s+/g, '-');
     const convertedScreens = screens.filter((s) => s.files.length > 0);
@@ -186,6 +235,7 @@ export class ExportCodeService {
         includeUnitTests: config.includeUnitTests,
         includeDocumentation: config.includeDocumentation,
         targetJavaVersion,
+        migratedData,
       });
     }
 

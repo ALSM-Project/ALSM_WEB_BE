@@ -10,6 +10,7 @@ import { AppModule } from './app.module';
 import { ApiExceptionFilter } from './shared/errors/api-exception.filter';
 import { ConversionWorkerRunner } from './modules/conversions/infrastructure/conversion-worker.runner';
 import { ValidationWorkerRunner } from './modules/validation/infrastructure/validation-worker.runner';
+import { DataMigrationWorkerRunner } from './modules/data-migration/infrastructure/data-migration-worker.runner';
 import { ContractNotificationEmailOutboxWorker } from './modules/crm/infrastructure/contract-notification-email-outbox.worker';
 import { CrmChatWebSocketService } from './modules/crm/infrastructure/crm-chat.websocket';
 import { createCorsOptions } from './config/cors-policy';
@@ -87,6 +88,8 @@ async function bootstrap(): Promise<void> {
       conversionWorker.start();
       const validationWorker = app.get(ValidationWorkerRunner);
       validationWorker.start();
+      const dataMigrationWorker = app.get(DataMigrationWorkerRunner);
+      dataMigrationWorker.start();
     }
     const contractEmailWorker = app.get(ContractNotificationEmailOutboxWorker);
     contractEmailWorker.start();

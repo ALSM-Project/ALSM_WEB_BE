@@ -13,7 +13,9 @@ import {
   IRole,
   IPermission,
 } from '../domain/rbac.repository.interface';
+import { ModuleRef } from '@nestjs/core';
 import { AUDIT_REPOSITORY, AuditRepository, AuditResourceType } from '../../audit/domain/audit.repository';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface IRoleResponse extends IRole {
   key: string;
@@ -28,6 +30,8 @@ export class RbacService {
     @Optional()
     @Inject(AUDIT_REPOSITORY)
     private readonly audit?: AuditRepository,
+    @Optional()
+    private readonly moduleRef?: ModuleRef,
   ) {}
 
   async getRoles(): Promise<IRoleResponse[]> {
@@ -362,6 +366,25 @@ export class RbacService {
           roles: validRoleIds.join(','),
         },
       });
+    }
+
+    const notifications = this.moduleRef?.get(NotificationsService, { strict: false });
+    if (notifications) {
+      await notifications
+        .createForUsers({
+          recipientUserIds: [userId],
+          type: 'USER_ROLES_UPDATED',
+          category: 'TEAM_MANAGEMENT',
+          actorId,
+          title: 'Account Roles Updated',
+          message: `Your system roles have been updated to: ${validRoleIds.join(', ') || 'None'}.`,
+          resourceType: 'USER',
+          resourceId: userId,
+          actionUrl: '/settings/roles',
+          eventKey: `user-roles-${userId}-${[...validRoleIds].sort().join('-')}-${Date.now()}`,
+          metadata: { roles: validRoleIds },
+        })
+        .catch(() => {});
     }
 
     return updated;

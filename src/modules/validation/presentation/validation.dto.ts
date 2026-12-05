@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import {
   HUMAN_REVIEW_TARGET_STATUSES,
   HumanReviewTargetStatus,
@@ -13,6 +13,14 @@ import {
 } from '../domain/validation-finding.types';
 import { ValidationRunStatus } from '../domain/validation-run.types';
 import { ValidationExecutionOutcome } from '../domain/validation-execution-metadata';
+
+export class TriggerValidationRunRequestDto {
+  @ApiPropertyOptional({ maxLength: 260 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(260)
+  targetFilePath?: string;
+}
 
 export class ReviewValidationFindingRequestDto {
   @ApiProperty({ enum: HUMAN_REVIEW_TARGET_STATUSES })
@@ -32,6 +40,7 @@ export class ValidationRunResponseDto {
   @ApiProperty() projectId!: string;
   @ApiProperty() conversionJobId!: string;
   @ApiPropertyOptional() screenId?: string;
+  @ApiPropertyOptional() targetFilePath?: string;
   @ApiProperty({ enum: ValidationRunStatus }) status!: ValidationRunStatus;
   @ApiProperty() ruleValidationEnabled!: boolean;
   @ApiProperty() aiValidationEnabled!: boolean;
@@ -95,4 +104,33 @@ export class ValidationFindingResponseDto {
   @ApiPropertyOptional({ maxLength: MAX_REVIEW_NOTE_LENGTH }) reviewNote?: string;
   @ApiProperty() createdAt!: Date;
   @ApiProperty() updatedAt!: Date;
+}
+
+export class GenerateAiSuggestionRequestDto {
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  instruction?: string;
+}
+
+export class ApplyAiSuggestionRequestDto {
+  @ApiProperty()
+  @IsOptional()
+  @IsBoolean()
+  confirmApply?: boolean;
+
+  @ApiPropertyOptional({ maxLength: MAX_REVIEW_NOTE_LENGTH })
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_REVIEW_NOTE_LENGTH)
+  reviewNote?: string;
+}
+
+export class RejectAiSuggestionRequestDto {
+  @ApiPropertyOptional({ maxLength: MAX_REVIEW_NOTE_LENGTH })
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_REVIEW_NOTE_LENGTH)
+  reviewNote?: string;
 }

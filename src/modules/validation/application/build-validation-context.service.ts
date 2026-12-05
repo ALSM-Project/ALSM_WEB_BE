@@ -13,6 +13,7 @@ export interface BuildValidationContextInput {
   organizationId: string;
   projectId: string;
   conversionJobId: string;
+  targetFilePath?: string;
 }
 
 @Injectable()
@@ -53,11 +54,11 @@ export class BuildValidationContextService {
       });
     }
 
-    let screenName: string | undefined;
+    let screenName: string | undefined = (conversion as { screenName?: string }).screenName;
     if (conversion.screenId && this.screens) {
       try {
         const screen = await this.screens.findById(conversion.screenId, input.organizationId);
-        screenName = screen?.name;
+        if (screen?.name) screenName = screen.name;
       } catch {
         // ignore
       }
@@ -68,23 +69,35 @@ export class BuildValidationContextService {
       this.storage.readFiles(conversion.resultReference),
     ]);
 
-    const decodedSourceFiles = rawSourceFiles.map((file) => this.decode(file.relativePath, file.content));
-    const decodedTargetFiles = rawTargetFiles.map((file) => this.decode(file.relativePath, file.content));
+    const decodedSourceFiles = rawSourceFiles
+      .filter((file) => !this.isExcludedDataArtifact(file.relativePath))
+      .map((file) => this.decode(file.relativePath, file.content));
+    const decodedTargetFiles = rawTargetFiles
+      .filter((file) => !this.isExcludedDataArtifact(file.relativePath))
+      .map((file) => this.decode(file.relativePath, file.content));
 
-    // When an entire repository is uploaded, inputReference holds dozens or hundreds of files.
-    // For validating a specific screen/program conversion, select the relevant source files:
-    // 1. The primary program source file matching the screen name
-    // 2. Any copybooks (.cpy) referenced by the program
+    // Select only the relevant source/target files whenever a program/screen is targeted,
+    // preferring the explicit targetFilePath from the editor when it matches a screen in the bundle.
     let filteredSourceFiles = decodedSourceFiles;
-    if (decodedSourceFiles.length > 5 && screenName) {
-      const cleanScreenName = path.basename(screenName).toLowerCase();
+    let filteredTargetFiles = decodedTargetFiles;
+    const requestedStem = this.resolveRequestedStem(
+      input.targetFilePath,
+      decodedSourceFiles,
+      decodedTargetFiles,
+    );
+    const effectiveScreenName = requestedStem ?? screenName;
+
+    if (effectiveScreenName) {
+      const cleanScreenName = path.basename(effectiveScreenName).toLowerCase();
       const cleanBaseWithoutExt = cleanScreenName.replace(/\.[^/.]+$/, '');
-      const primaryFile = decodedSourceFiles.find(
-        (f) => path.basename(f.path).toLowerCase() === cleanScreenName,
-      );
+      const primaryFile =
+        decodedSourceFiles.find((f) => path.basename(f.path).toLowerCase() === cleanScreenName) ??
+        decodedSourceFiles.find(
+          (f) =>
+            path.basename(f.path).toLowerCase().replace(/\.[^/.]+$/, '') === cleanBaseWithoutExt,
+        );
 
       if (primaryFile) {
-        // Extract COPY references: e.g. COPY "CVACT01Y" or COPY CVACT01Y.
         const referencedCopybooks = new Set<string>();
         const copyMatches = primaryFile.content.matchAll(/COPY\s+['"]?([A-Za-z0-9_-]+)['"]?/gi);
         for (const match of copyMatches) {
@@ -94,27 +107,32 @@ export class BuildValidationContextService {
         const relevant = decodedSourceFiles.filter((f) => {
           const base = path.basename(f.path).toLowerCase();
           const baseWithoutExt = base.replace(/\.[^/.]+$/, '');
-          // Always keep the primary file
-          if (base === cleanScreenName) return true;
-          // Keep copybooks that are referenced
+          if (f === primaryFile || base === cleanScreenName) return true;
           if (base.endsWith('.cpy') && referencedCopybooks.has(baseWithoutExt)) return true;
           return false;
         });
 
-        // If at least the primary file is found, use the relevant set (or add top copybooks if none referenced)
-        if (relevant.length > 0) {
-          filteredSourceFiles = relevant;
-        } else {
-          filteredSourceFiles = [primaryFile];
-        }
+        filteredSourceFiles = relevant.length > 0 ? relevant : [primaryFile];
       } else {
-        // Fallback: match by base name without ext
         const matchingFiles = decodedSourceFiles.filter(
           (f) => path.basename(f.path).toLowerCase().startsWith(cleanBaseWithoutExt),
         );
         if (matchingFiles.length > 0) {
           filteredSourceFiles = matchingFiles;
         }
+      }
+
+      const matchingTargets = decodedTargetFiles.filter((f) => {
+        const base = path.basename(f.path).toLowerCase().replace(/\.[^/.]+$/, '');
+        return (
+          base === cleanBaseWithoutExt ||
+          base.startsWith(`${cleanBaseWithoutExt}.`) ||
+          base.endsWith(`_${cleanBaseWithoutExt}`) ||
+          base.includes(cleanBaseWithoutExt)
+        );
+      });
+      if (matchingTargets.length > 0) {
+        filteredTargetFiles = matchingTargets;
       }
     }
 
@@ -126,9 +144,52 @@ export class BuildValidationContextService {
       screenName,
       conversionType: conversion.conversionType,
       sourceFiles: filteredSourceFiles,
-      targetFiles: decodedTargetFiles,
+      targetFiles: filteredTargetFiles,
       toolVersion: conversion.toolVersion,
     };
+  }
+
+  private resolveRequestedStem(
+    targetFilePath: string | undefined,
+    sourceFiles: ValidationCodeFile[],
+    targetFiles: ValidationCodeFile[],
+  ): string | undefined {
+    if (!targetFilePath) return undefined;
+    const baseWithoutExt = path
+      .basename(targetFilePath.replace(/\\/g, '/'))
+      .toLowerCase()
+      .replace(/\.[^/.]+$/, '');
+    if (
+      !baseWithoutExt ||
+      baseWithoutExt === 'bmsroutes' ||
+      baseWithoutExt === 'routes' ||
+      baseWithoutExt === 'router'
+    ) {
+      return undefined;
+    }
+    const hasMatchingTarget = targetFiles.some((f) => {
+      const targetStem = path.basename(f.path).toLowerCase().replace(/\.[^/.]+$/, '');
+      return targetStem === baseWithoutExt || targetStem.startsWith(`${baseWithoutExt}.`);
+    });
+    const matchingSource = sourceFiles.find((f) => {
+      const sourceStem = path.basename(f.path).toLowerCase().replace(/\.[^/.]+$/, '');
+      return sourceStem === baseWithoutExt || sourceStem.startsWith(`${baseWithoutExt}.`);
+    });
+    return hasMatchingTarget && matchingSource ? path.basename(matchingSource.path) : undefined;
+  }
+
+  private isExcludedDataArtifact(relativePath: string): boolean {
+    const normalized = relativePath.replace(/\\/g, '/').toLowerCase();
+    const base = path.basename(normalized);
+    if (
+      normalized.includes('data-migration/') ||
+      normalized.startsWith('vsam-data/') ||
+      base.startsWith('rejected') ||
+      base === 'import-manifest.json'
+    ) {
+      return true;
+    }
+    return /\.(dat|csv|rdb|vsam|parquet|xlsx?|zip|jar|class|exe|dll|so)$/i.test(base);
   }
 
   private decode(filePath: string, content: Buffer): ValidationCodeFile {

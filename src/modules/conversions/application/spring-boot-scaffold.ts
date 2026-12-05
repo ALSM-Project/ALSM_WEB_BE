@@ -1,9 +1,45 @@
 import type { ExcludedExportItem, ExportFileItem } from '../domain/export.types';
 import { ALSM_RUNTIME_SOURCES } from './alsm-runtime-sources';
+import {
+  MAVEN_WRAPPER_CMD,
+  MAVEN_WRAPPER_PROPERTIES,
+  MAVEN_WRAPPER_SH,
+  composeYmlContent,
+  defaultDatabaseNameFor,
+  deploymentGuideContent,
+  dockerfileContent,
+  dockerignoreContent,
+  envExampleContent,
+  gitignoreContent,
+} from './spring-boot-deployment';
+import {
+  analyzeConvertedVsamMetadata,
+  buildApiDocumentation,
+  buildMigrationReport,
+  isDomainRuntimeArtifact,
+  springBatchMetadataSql,
+  vsamDomainSchemaSql,
+  type VsamAnalysisResult,
+  type VsamTableMapping,
+} from './vsam-postgres-schema';
 
 export interface JavaSourceFile {
   relativePath: string;
   content: string;
+}
+
+export interface MigratedDataBundleInput {
+  files: { path: string; content: Buffer | string }[];
+  manifest?: {
+    importOrder: string[];
+    tables: {
+      tableName: string;
+      sourceFileName: string;
+      sourceRecords: number;
+      preparedRecords: number;
+      rejectedRecords: number;
+    }[];
+  };
 }
 
 export interface SpringBootScaffoldInput {
@@ -13,6 +49,7 @@ export interface SpringBootScaffoldInput {
   includeUnitTests: boolean;
   includeDocumentation: boolean;
   targetJavaVersion?: '17' | '21';
+  migratedData?: MigratedDataBundleInput;
 }
 
 const APPLICATION_PACKAGE = 'com.alsm.modernized';
@@ -343,22 +380,10 @@ function pomXml(
 ): string {
   const embedsRuntime = usesEmbeddedRuntime(profile, externalImports);
   const stillExternal = externalImports.filter((p) => !(embedsRuntime && p.startsWith(LEGACY_RUNTIME_PREFIX)));
-  // The runtime sources are part of this project (src/main/java/jp/co/alsm) and use JPA.
-  const runtimeDependency = embedsRuntime
-    ? `
-    <!-- The bundled converter runtime (jp.co.alsm) uses JPA for its data access helpers. -->
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-data-jpa</artifactId>
-    </dependency>`
-    : '';
   const lombokProperty = `
     <!-- The Lombok Spring Boot manages is too old for the newest JDKs. -->
     <lombok.version>${LOMBOK_VERSION}</lombok.version>`;
-  // On JDK 9+ "release" also checks the code only uses Java 8 APIs, so the jar runs on Java 8 too;
-  // JDK 8 itself has no --release flag and compiles with source/target 1.8.
-  const legacyBuild = profile.legacy
-    ? `
+  const compilerReleaseProfile = `
   <profiles>
     <profile>
       <id>release-target</id>
@@ -369,8 +394,7 @@ function pomXml(
         <maven.compiler.release>${profile.java}</maven.compiler.release>
       </properties>
     </profile>
-  </profiles>`
-    : '';
+  </profiles>`;
   // Config.properties sits at the project root for editing and is also packed into the jar.
   const configResource = profile.legacy
     ? `
@@ -395,11 +419,32 @@ function pomXml(
       before running "mvn package" - the build fails to compile until they resolve.
     -->`
     : '';
-  const testDependency = includeUnitTests
+  const flywayDependencies = profile.legacy
+    ? `
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-core</artifactId>
+      <version>9.22.3</version>
+    </dependency>`
+    : `
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-database-postgresql</artifactId>
+    </dependency>`;
+  const testDependencies = includeUnitTests
     ? `
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.h2database</groupId>
+      <artifactId>h2</artifactId>
       <scope>test</scope>
     </dependency>`
     : '';
@@ -438,14 +483,12 @@ function pomXml(
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-data-jpa</artifactId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
     </dependency>
-    <!-- Spring Batch keeps its job repository in a database; H2 makes the app start out of the box. -->
     <dependency>
-      <groupId>com.h2database</groupId>
-      <artifactId>h2</artifactId>
-      <scope>runtime</scope>
-    </dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-data-jpa</artifactId>
+    </dependency>${flywayDependencies}
     <dependency>
       <groupId>org.postgresql</groupId>
       <artifactId>postgresql</artifactId>
@@ -455,7 +498,7 @@ function pomXml(
       <groupId>org.projectlombok</groupId>
       <artifactId>lombok</artifactId>
       <optional>true</optional>
-    </dependency>${runtimeDependency}${testDependency}${externalNote}
+    </dependency>${testDependencies}${externalNote}
   </dependencies>
 
   <build>
@@ -491,7 +534,7 @@ function pomXml(
         </configuration>
       </plugin>
     </plugins>
-  </build>${legacyBuild}
+  </build>${compilerReleaseProfile}
 </project>
 `;
 }
@@ -515,52 +558,146 @@ isFixedFormat = true
 # 6-MS Access, 7-Sybase SQL Anywhere, 8-MySQL.
 sqlDatabaseType = 1
 
-# Database Spring Batch keeps its job history in. H2 runs in memory and needs nothing installed;
-# to use another one change spring.datasource in src/main/resources/application.yml.
-database.type = H2
+# Spring Batch & JPA database settings live in src/main/resources/application.yml
+# (configured via DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD / SPRING_DATASOURCE_*).
+database.type = POSTGRESQL
 `;
 }
 
 function applicationYml(projectName: string, profile: BuildProfile): string {
-  return `spring:
+  const artifactId = artifactIdOf(projectName);
+  const defaultDb = defaultDatabaseNameFor(artifactId);
+  return `server:
+  port: \${SERVER_PORT:8080}
+
+spring:
   application:
-    name: ${artifactIdOf(projectName)}
+    name: ${artifactId}
+  profiles:
+    default: local
   batch:
     jdbc:
-      initialize-schema: always${profile.legacy ? '\n      # The runtime brings JPA; JPA cannot take the stricter lock Spring Batch asks for by default.\n      isolation-level-for-create: default' : ''}
+      # Flyway owns Spring Batch and domain DDL via src/main/resources/db/migration/.
+      initialize-schema: never${profile.legacy ? '\n      # The runtime brings JPA; JPA cannot take the stricter lock Spring Batch asks for by default.\n      isolation-level-for-create: default' : ''}
     job:
-      # ${profile.legacy ? `${LEGACY_APPLICATION_CLASS} decides which job runs, so Spring Boot must not start them all.` : 'Converted programs are Spring Batch tasklets; wire them into jobs before enabling this.'}
+      # ${profile.legacy ? `${LEGACY_APPLICATION_CLASS} runs a job only when explicitly requested via CLI or /api/jobs/run/{jobName}.` : 'Converted programs are Spring Batch tasklets; wire them into jobs before enabling automatic launch.'}
       enabled: false
+  sql:
+    init:
+      mode: never
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
   datasource:
-    url: \${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/carddemo}
-    username: \${SPRING_DATASOURCE_USERNAME:postgres}
-    password: \${SPRING_DATASOURCE_PASSWORD:hoang180904}
+    url: \${SPRING_DATASOURCE_URL:jdbc:postgresql://\${DB_HOST:localhost}:\${DB_PORT:5432}/\${DB_NAME:${defaultDb}}}
+    username: \${SPRING_DATASOURCE_USERNAME:\${DB_USER:alsm_app}}
+    password: \${SPRING_DATASOURCE_PASSWORD:\${DB_PASSWORD:}}
     driver-class-name: org.postgresql.Driver
   jpa:
+    open-in-view: false
     hibernate:
-      ddl-auto: update
-    properties:
-      hibernate:
-        dialect: org.hibernate.dialect.PostgreSQLDialect
-        format_sql: false
+      ddl-auto: validate
     show-sql: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when-authorized
+`;
+}
+
+function applicationLocalYml(): string {
+  return `# Local development profile
+spring:
+  jpa:
+    show-sql: false
+
+logging:
+  level:
+    org.flywaydb: INFO
+`;
+}
+
+function applicationProdYml(): string {
+  return `# Production profile: non-destructive schema validation and restricted health details
+spring:
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+
+management:
+  endpoint:
+    health:
+      show-details: never
+`;
+}
+
+function applicationTestYml(): string {
+  return `# Automated test profile using H2 in PostgreSQL compatibility mode
+spring:
+  datasource:
+    url: jdbc:h2:mem:testdb;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
+  batch:
+    jdbc:
+      initialize-schema: never
+  sql:
+    init:
+      mode: never
+  jpa:
+    hibernate:
+      ddl-auto: validate
 `;
 }
 
 /**
- * Spring Batch 4 jobs (JobBuilderFactory) need @EnableBatchProcessing. The app runs the job named
- * by its first argument (`java -jar app.jar Model01`) or, without one, the first job it finds, then
- * exits with 0 only when that job COMPLETED. A wrong name lists the jobs that do exist.
+ * Spring Batch 4 runner supporting two explicit runtime modes:
+ * - Web API mode (no job argument): starts Tomcat on configurable server.port and exposes only generated endpoints.
+ * - Batch CLI mode (job name passed): runs without HTTP server (WebApplicationType.NONE) and exits with job exit code.
  */
-function legacyApplicationClass(scanPackages: string[]): string {
+function legacyApplicationClass(
+  scanPackages: string[],
+  mappedTables: VsamTableMapping[],
+  hasBatchJobs: boolean,
+): string {
   const packages = [
     LEGACY_APPLICATION_PACKAGE,
     ...scanPackages.filter((p) => p !== LEGACY_APPLICATION_PACKAGE && !p.startsWith(`${LEGACY_APPLICATION_PACKAGE}.`)),
   ];
+  const hasEntities = mappedTables.length > 0;
+  const jpaImports = hasEntities
+    ? `\nimport org.springframework.boot.autoconfigure.domain.EntityScan;\nimport org.springframework.data.jpa.repository.config.EnableJpaRepositories;`
+    : '';
+  const jpaAnnotations = hasEntities
+    ? `\n@EnableJpaRepositories(basePackages = {"jp.co.alsm.repository"})\n@EntityScan(basePackages = {"jp.co.alsm.entity"})`
+    : '';
+  const endpointBannerLines = [
+    '      System.out.println("   - GET  /api/health");',
+    '      System.out.println("   - GET  /actuator/health");',
+    ...(hasBatchJobs
+      ? [
+          '      System.out.println("   - GET  /api/jobs");',
+          '      System.out.println("   - POST /api/jobs/run/{jobName}");',
+        ]
+      : []),
+    ...mappedTables.map((t) => `      System.out.println("   - CRUD ${t.apiPath}");`),
+  ].join('\n');
+
   return `package ${LEGACY_APPLICATION_PACKAGE};
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -574,15 +711,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.ExitCodeGenerator;
 import org.springframework.boot.SpringApplication;
-import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.autoconfigure.domain.EntityScan;
-import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.SpringBootApplication;${jpaImports}
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.PropertySource;
 
-@SpringBootApplication(scanBasePackages = {${packages.map((p) => `"${p}"`).join(', ')}})
-@EnableJpaRepositories(basePackages = {"jp.co.alsm.repository"})
-@EntityScan(basePackages = {"jp.co.alsm.entity"})
+@SpringBootApplication(scanBasePackages = {${packages.map((p) => `"${p}"`).join(', ')}})${jpaAnnotations}
 @EnableBatchProcessing
 @PropertySource(value = {"classpath:Config.properties", "file:Config.properties"}, ignoreResourceNotFound = true)
 public class ${LEGACY_APPLICATION_CLASS} implements CommandLineRunner, ExitCodeGenerator {
@@ -596,14 +731,24 @@ public class ${LEGACY_APPLICATION_CLASS} implements CommandLineRunner, ExitCodeG
   private int exitCode;
 
   public static void main(String[] args) {
-    SpringApplication.run(${LEGACY_APPLICATION_CLASS}.class, args);
+    String requested = firstJobArgument(args);
+    SpringApplication app = new SpringApplication(${LEGACY_APPLICATION_CLASS}.class);
+    if (requested != null) {
+      // Batch CLI mode: run without starting an HTTP server, then exit with the job exit code.
+      app.setWebApplicationType(WebApplicationType.NONE);
+      ConfigurableApplicationContext ctx = app.run(args);
+      System.exit(SpringApplication.exit(ctx));
+    } else {
+      // Web API mode: keep HTTP server running on configurable server.port.
+      app.run(args);
+    }
   }
 
   @Override
   public void run(String... args) throws Exception {
-    Map<String, Job> jobs = new TreeMap<>(context.getBeansOfType(Job.class));
     String requested = firstJobArgument(args);
     if (requested != null) {
+      Map<String, Job> jobs = new TreeMap<>(context.getBeansOfType(Job.class));
       String name = findJob(jobs, requested);
       if (name != null && jobLauncher != null) {
         JobParametersBuilder parameters = new JobParametersBuilder().addLong("run.id", System.currentTimeMillis());
@@ -614,20 +759,18 @@ public class ${LEGACY_APPLICATION_CLASS} implements CommandLineRunner, ExitCodeG
           }
         }
         JobExecution execution = jobLauncher.run(jobs.get(name), parameters.toJobParameters());
-        System.out.println("Job " + name + " finished via CLI with status " + execution.getStatus());
+        System.out.println("Job " + name + " finished with status: [" + execution.getStatus() + "]");
         exitCode = execution.getStatus() == BatchStatus.COMPLETED ? 0 : 1;
       } else {
         System.err.println("There is no job named \\"" + requested + "\\". Jobs you can run: " + jobs.keySet());
         exitCode = 2;
       }
     } else {
+      String port = context.getEnvironment().getProperty("server.port", "8080");
       System.out.println("=================================================================");
-      System.out.println("   ALSM Modernized Web Application Started on Port 8080!        ");
-      System.out.println("   Ready for REST API testing via Postman:                      ");
-      System.out.println("   - GET  http://localhost:8080/api/accounts                   ");
-      System.out.println("   - GET  http://localhost:8080/api/accounts/{id}              ");
-      System.out.println("   - GET  http://localhost:8080/api/jobs                       ");
-      System.out.println("   - POST http://localhost:8080/api/jobs/run/{jobName}         ");
+      System.out.println("   ALSM Modernized Web Application Started on Port " + port);
+      System.out.println("   Available endpoints:");
+${endpointBannerLines}
       System.out.println("=================================================================");
     }
   }
@@ -659,13 +802,55 @@ public class ${LEGACY_APPLICATION_CLASS} implements CommandLineRunner, ExitCodeG
     }
     return null;
   }
+}
+`;
+}
 
-  private static List<String> scanned() {
-    List<String> packages = new ArrayList<>();
-    for (String p : ${LEGACY_APPLICATION_CLASS}.class.getAnnotation(SpringBootApplication.class).scanBasePackages()) {
-      packages.add(p);
+function healthControllerPath(profile: BuildProfile): string {
+  return profile.legacy
+    ? 'src/main/java/jp/co/alsm/controller/HealthController.java'
+    : `src/main/java/${APPLICATION_PACKAGE.replace(/\./g, '/')}/HealthController.java`;
+}
+
+function healthControllerSource(profile: BuildProfile): string {
+  const pkg = profile.legacy ? 'jp.co.alsm.controller' : APPLICATION_PACKAGE;
+  return `package ${pkg};
+
+import java.sql.Connection;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import javax.sql.DataSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class HealthController {
+
+  @Autowired(required = false)
+  private DataSource dataSource;
+
+  @GetMapping("/api/health")
+  public ResponseEntity<Map<String, Object>> health() {
+    Map<String, Object> body = new LinkedHashMap<>();
+    body.put("status", "UP");
+    if (dataSource != null) {
+      try (Connection conn = dataSource.getConnection()) {
+        boolean valid = conn.isValid(2);
+        body.put("database", valid ? "UP" : "DOWN");
+        if (!valid) {
+          body.put("status", "DOWN");
+          return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+        }
+      } catch (Exception ex) {
+        body.put("status", "DOWN");
+        body.put("database", "DOWN");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+      }
     }
-    return packages;
+    return ResponseEntity.ok(body);
   }
 }
 `;
@@ -677,8 +862,13 @@ function applicationClassPath(profile: BuildProfile): string {
     : `src/main/java/${APPLICATION_PACKAGE.replace(/\./g, '/')}/ModernizedApplication.java`;
 }
 
-function applicationClass(scanPackages: string[], profile: BuildProfile): string {
-  if (profile.legacy) return legacyApplicationClass(scanPackages);
+function applicationClass(
+  scanPackages: string[],
+  profile: BuildProfile,
+  mappedTables: VsamTableMapping[],
+  hasBatchJobs: boolean,
+): string {
+  if (profile.legacy) return legacyApplicationClass(scanPackages, mappedTables, hasBatchJobs);
   const packages = [APPLICATION_PACKAGE, ...scanPackages.filter((p) => p !== APPLICATION_PACKAGE)];
   return `package ${APPLICATION_PACKAGE};
 
@@ -693,6 +883,39 @@ public class ModernizedApplication {
   }
 }
 `;
+}
+
+function contextSmokeTest(profile: BuildProfile): ExportFileItem {
+  const pkg = profile.legacy ? LEGACY_APPLICATION_PACKAGE : APPLICATION_PACKAGE;
+  const appClass = profile.legacy ? LEGACY_APPLICATION_CLASS : 'ModernizedApplication';
+  const folder = pkg.replace(/\./g, '/');
+  const content = `package ${pkg};
+
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
+import org.springframework.test.context.ActiveProfiles;
+
+@SpringBootTest(
+    classes = ${appClass}.class,
+    webEnvironment = SpringBootTest.WebEnvironment.NONE
+)
+@ActiveProfiles("test")
+class ApplicationContextSmokeTest {
+
+  @Autowired
+  private ApplicationContext context;
+
+  @Test
+  void contextLoadsWithFlywayAndJpaValidation() {
+    assertNotNull(context);
+  }
+}
+`;
+  return fileItem(`src/test/java/${folder}/ApplicationContextSmokeTest.java`, content, 'java');
 }
 
 /** A smoke test per generated class: it only proves the class compiles and loads. */
@@ -723,13 +946,22 @@ function readme(
   embedsRuntime = false,
   jobNames: string[] = [],
   calledPrograms: CalledProgram[] = [],
+  vsamAnalysis: VsamAnalysisResult = {
+    mappedTables: [],
+    detectedDatasets: [],
+    unmappedDatasets: [],
+    complexFeatures: [],
+  },
 ): string {
+  const artifactId = artifactIdOf(input.projectName);
+  const defaultDb = defaultDatabaseNameFor(artifactId);
   const exampleJob = jobNames[0] ?? '<jobName>';
-  const jobList = jobNames.length
+  const hasBatchJobs = jobNames.length > 0;
+  const jobList = hasBatchJobs
     ? jobNames.map((name) => `- \`${name}\``).join('\n')
-    : '- (no job names could be read from the generated code; look for the `@Bean` methods in the `*Job` or `*Configuration` classes)';
+    : '- (no Spring Batch `@Bean` jobs were detected in this bundle)';
   const notConverted = calledPrograms.length
-    ? `\n## Programs called but not converted\n\nThese COBOL programs are called by the converted ones but were not part of the conversion. Each has a stand-in class that fails with a clear message if it is reached; convert the program too and replace the stand-in:\n\n${calledPrograms
+    ? `\n## Programs called but not converted\n\nThese COBOL programs are called by the converted ones but were not part of the conversion. Each has a stand-in class that fails with a clear message if reached:\n\n${calledPrograms
         .map((p) => `- \`${p.programName}\` (\`${p.packageName}.${p.className}\`)`)
         .join('\n')}\n`
     : '';
@@ -740,91 +972,222 @@ function readme(
   const external = externalImports.length
     ? `\n## Before you build\n\nThe generated code imports packages that are not part of this bundle:\n\n${externalImports
         .map((p) => `- \`${p}\``)
-        .join('\n')}\n\nAdd the library that provides them to \`pom.xml\` (see the comment in its \`<dependencies>\`). Until then \`mvn package\` stops with "package does not exist" errors.\n`
+        .join('\n')}\n\nAdd the library that provides them to \`pom.xml\` (see the comment in its \`<dependencies>\`). Until then \`./mvnw package\` stops with "package does not exist" errors.\n`
     : '';
   const tests = input.includeUnitTests
-    ? `\n## Run the tests\n\n\`\`\`bash\nmvn test\n\`\`\`\n\nEach generated class has a smoke test that only checks it compiles and loads. Verify the business behaviour against the original COBOL program before going to production.\n`
+    ? `\n## Run the tests\n\n\`\`\`bash\n./mvnw test\n\`\`\`\n\nAutomated tests include per-class classpath smoke tests${externalImports.length === 0 ? ' plus `ApplicationContextSmokeTest` (running under the `test` profile with H2 PostgreSQL-compatibility mode, Flyway migrations, and JPA `ddl-auto: validate`)' : ''}. Verify business behaviour against the original COBOL programs before production cutover.\n`
     : '';
-  const javaVersion = profile.java === '1.8' ? '8' : profile.java;
-  const jar = `target/${artifactIdOf(input.projectName)}.jar`;
-  const run = profile.legacy
-    ? `The application starts the Spring context, runs one job and exits - with code 0 only when the job ended \`COMPLETED\`.
+  const javaVersion = profile.java;
+  const jar = `target/${artifactId}.jar`;
+  const endpointsSummary = [
+    '- `GET /api/health` — application and PostgreSQL connectivity check',
+    '- `GET /actuator/health` — Spring Boot Actuator health probe',
+    ...(hasBatchJobs
+      ? [
+          '- `GET /api/jobs` — list registered Spring Batch jobs',
+          '- `POST /api/jobs/run/{jobName}` — trigger a Spring Batch job with optional JSON `DDNAME` parameters',
+        ]
+      : []),
+    ...vsamAnalysis.mappedTables.map((t) => `- \`${t.apiPath}\` — CRUD endpoints for \`${t.tableName}\` (mapped from \`${t.ddNames.join(', ')}\`)`),
+  ].join('\n');
 
-- **No argument:** it runs the first job (by name). If there are several it also prints the names of the others.
-- **A job name as the first argument:** it runs that job. The name is not case sensitive (\`model01\` finds \`Model01\`); a name that does not exist prints the list of jobs you can run.
-- **Files:** give each file the job reads or writes as \`DDNAME=path\` after the job name (the name in its \`SELECT ... ASSIGN TO\`), for example \`java -jar ${jar} ${exampleJob} CARDFILE=data/carddata.txt\`. Text files with one record per line are read as they are.
+  const batchCliSection = profile.legacy && hasBatchJobs
+    ? `### Batch CLI Mode (Single Job Execution)
+
+Pass a job name as the first non-option argument. In Batch CLI mode, the application disables the HTTP server (\`WebApplicationType.NONE\`), executes the requested job, prints \`status: [COMPLETED]\` (or failure status), and exits with code \`0\` on \`COMPLETED\`, \`1\` on failure, or \`2\` if the job name does not exist.
+
+- **DD file inputs/outputs:** pass \`DDNAME=path\` after the job name (matching \`SELECT ... ASSIGN TO\`), e.g. \`CARDFILE=data/carddata.txt\`.
+
+\`\`\`bash
+java -jar ${jar} ${exampleJob}
+./mvnw spring-boot:run "-Dspring-boot.run.arguments=${exampleJob}"
+\`\`\`
+
+Keep the quotes in PowerShell so Maven does not split \`-Dspring-boot.run.arguments\` at the first dot.`
+    : profile.legacy
+      ? `### Batch CLI Mode\n\nNo Spring Batch \`Job\` beans were detected in this bundle.`
+      : `### Batch Execution\n\nConverted programs are Spring Batch tasklets; wire them into \`Job\` beans before launching batch jobs.`;
+
+  const tablesNote = vsamAnalysis.mappedTables.length > 0
+    ? `Flyway creates ${vsamAnalysis.mappedTables.length} project-specific table(s) in \`V2__vsam_domain_schema.sql\`: ${vsamAnalysis.mappedTables.map((t) => `\`${t.tableName}\``).join(', ')}.`
+    : 'No VSAM dataset mappings matched supported relational tables in this bundle, so only Spring Batch metadata (`V1__spring_batch_metadata.sql`) is created.';
+
+  const dataMigrationSection = input.migratedData
+    ? `\n## Legacy Data Migration & Import
+
+This package includes prepared PostgreSQL-compatible CSV datasets and idempotent import scripts under \`data/\` and \`scripts/\`:
+
+- **Manifest:** \`data/import-manifest.json\` (import order: ${input.migratedData.manifest?.importOrder.join(', ') || 'see manifest'})
+- **Scripts:** \`./scripts/import-data.sh\` (Bash/Docker) and \`.\\scripts\\import-data.ps1\` (Windows PowerShell)
+${
+  input.migratedData.manifest?.tables?.length
+    ? `\n| Target Table | Source Dataset | Source Rows | Prepared Rows | Rejected Rows |\n| --- | --- | ---: | ---: | ---: |\n${input.migratedData.manifest.tables
+        .map(
+          (t) =>
+            `| \`${t.tableName}\` | \`${t.sourceFileName}\` | ${t.sourceRecords} | ${t.preparedRecords} | ${t.rejectedRecords} |`,
+        )
+        .join('\n')}\n`
+    : ''
+}
+When starting via Docker Compose, the \`data-seed\` service waits for \`app\` (and Flyway schema creation) to become healthy and **automatically imports** all prepared CSV datasets when target tables are empty:
+
+\`\`\`bash
+docker compose up --build -d
+\`\`\`
+
+Manual scripts are also included for external PostgreSQL instances or forced re-imports:
+
+\`\`\`powershell
+.\\scripts\\import-data.ps1
+\`\`\`
+
+Or on Linux / macOS:
+
+\`\`\`bash
+chmod +x scripts/import-data.sh
+./scripts/import-data.sh
+\`\`\`\n`
+    : '';
+
+  const configNote = profile.legacy
+    ? `\n- **Config.properties:** holds conversion runtime settings (\`encoding = MS932\`, \`sqlDatabaseType\`, package roots) and is packed into the JAR; a \`Config.properties\` in the working directory overrides it.\n- **Packages:** converted programs live under \`${BATCH_PACKAGE}.<program>\`; runtime classes live under \`jp.co.alsm.{common,helper,config,logging}\`.`
+    : '';
+
+  return `# ${input.projectName}
+
+${profile.label} project generated by ALSM from the COBOL programs converted in this project. The files under \`src/main/java\` (other than scaffold bootstrap classes) are the real conversion output - ${classCount} class(es) from:
+
+${programList}
+${excluded}${embedsRuntime ? '\n## Bundled runtime\n\nThe classes under `src/main/java/jp/co/alsm` (`Console`, `Record`, `Compare`, `FileRecord`, `SqlSupport`, ...) are included as source so this project builds independently without external ALSM repositories.\n' : ''}${external}
+## Technology stack
+
+- **Java:** ${javaVersion} (Maven compiler \`--release ${javaVersion}\`)
+- **Framework:** Spring Boot ${profile.springBoot} (Spring Web, Spring Batch, Spring Data JPA, Spring Actuator)
+- **Database & Migrations:** PostgreSQL + Flyway (\`ddl-auto: validate\`)
+- **Build & Packaging:** Maven Wrapper (\`./mvnw\` / \`mvnw.cmd\`), Docker & Docker Compose
+
+## Prerequisites
+
+- **Docker Quick Start:** Docker Engine / Docker Desktop with Compose v2 (\`docker compose\`)
+- **Local Maven Build/Run:** JDK ${javaVersion}+ and PostgreSQL 14+ (Maven Wrapper downloads Maven automatically)
+
+## Quick start (Docker Compose — recommended)
+
+1. Copy the environment template and set a strong database password:
+   \`\`\`bash
+   cp .env.example .env
+   \`\`\`
+2. Start PostgreSQL and the Spring Boot application:
+   \`\`\`bash
+   docker compose up --build -d
+   \`\`\`
+3. Verify health:
+   \`\`\`bash
+   curl http://localhost:8080/api/health
+   curl http://localhost:8080/actuator/health
+   \`\`\`
+
+PostgreSQL runs on the internal Compose network (\`postgres:5432\`) with persistent volume \`postgres_data\` and is not exposed publicly by default.
+
+## Local Maven setup (without Docker)
+
+1. Provision a PostgreSQL database and non-superuser role (replace password with your own):
+   \`\`\`sql
+   CREATE ROLE alsm_app WITH LOGIN PASSWORD '<strong_password>';
+   CREATE DATABASE ${defaultDb} OWNER alsm_app;
+   \`\`\`
+2. Copy \`.env.example\` to \`.env\` (or export environment variables):
+   - Windows PowerShell:
+     \`\`\`powershell
+     $env:DB_HOST="localhost"
+     $env:DB_PORT="5432"
+     $env:DB_NAME="${defaultDb}"
+     $env:DB_USER="alsm_app"
+     $env:DB_PASSWORD="<strong_password>"
+     \`\`\`
+   - Linux / macOS:
+     \`\`\`bash
+     export DB_HOST=localhost DB_PORT=5432 DB_NAME=${defaultDb} DB_USER=alsm_app DB_PASSWORD='<strong_password>'
+     \`\`\`
+3. Build and run:
+   \`\`\`bash
+   ./mvnw clean package
+   java -jar ${jar}
+   \`\`\`
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| \`SPRING_PROFILES_ACTIVE\` | \`local\` (\`prod\` in Docker) | Active Spring profile (\`local\`, \`prod\`) |
+| \`SERVER_PORT\` | \`8080\` | HTTP server port for Web API mode |
+| \`DB_HOST\` | \`localhost\` | PostgreSQL host (Compose sets \`postgres\`) |
+| \`DB_PORT\` | \`5432\` | PostgreSQL port |
+| \`DB_NAME\` | \`${defaultDb}\` | Target PostgreSQL database name |
+| \`DB_USER\` | \`alsm_app\` | PostgreSQL application role (non-superuser supported) |
+| \`DB_PASSWORD\` | *(required)* | PostgreSQL password (never commit real secrets) |
+| \`SPRING_DATASOURCE_URL\` | derived from \`DB_*\` | Optional full JDBC URL override |
+| \`SPRING_DATASOURCE_USERNAME\` | derived from \`DB_USER\` | Optional JDBC username override |
+| \`SPRING_DATASOURCE_PASSWORD\` | derived from \`DB_PASSWORD\` | Optional JDBC password override |
+
+## Database initialization & migration
+
+- **Single schema owner:** Flyway (\`src/main/resources/db/migration/\`) executes all DDL on startup.
+- \`spring.batch.jdbc.initialize-schema\` is \`never\` and \`spring.sql.init.mode\` is \`never\` to prevent duplicate initialization conflicts.
+- \`spring.jpa.hibernate.ddl-auto\` is \`validate\` across base and \`prod\` profiles (non-destructive).
+- \`V1__spring_batch_metadata.sql\` creates Spring Batch metadata tables and sequences.
+- ${tablesNote}
+- **Schema vs. Data Migration:** Flyway creates empty PostgreSQL tables. Legacy VSAM/EBCDIC data extraction, decoding, loading, and reconciliation are separate steps — see \`MIGRATION_REPORT.md\`.
+
+## Runtime modes
+
+### Web API Mode (Default)
+
+Running with no job argument starts the HTTP server on \`SERVER_PORT\` (default \`8080\`), runs Flyway migrations, and keeps the server alive without automatically executing batch jobs (\`spring.batch.job.enabled=false\`).
 
 \`\`\`bash
 java -jar ${jar}
-java -jar ${jar} ${exampleJob}
+# or
+./mvnw spring-boot:run
 \`\`\`
 
-or without building the jar first:
+Endpoints exposed by this bundle (see \`API.md\` for full details):
+${endpointsSummary}
 
-\`\`\`bash
-mvn spring-boot:run "-Dspring-boot.run.arguments=${exampleJob}"
-\`\`\`
+${batchCliSection}
 
-Keep the quotes: without them PowerShell splits the argument at the first dot and Maven reports \`Unknown lifecycle phase ".run.arguments=..."\`.
-
-The jar is self-contained (every dependency is inside), so it can be copied to any machine with Java ${javaVersion} or newer.`
-    : `The application starts the Spring context and then runs the job whose name you pass as the first argument. Without a name it starts and does nothing (\`spring.batch.job.enabled\` is \`false\` on purpose: otherwise every job would run at start-up).
-
-\`\`\`bash
-mvn spring-boot:run "-Dspring-boot.run.arguments=${exampleJob}"
-\`\`\`
-
-or, after \`mvn package\`:
-
-\`\`\`bash
-java -jar ${jar} ${exampleJob}
-\`\`\``;
-  const config = profile.legacy
-    ? `\n- **Config.properties** (in this folder) holds the conversion settings - packages, \`encoding = MS932\`, \`sqlDatabaseType\` - and is packed into the jar. A \`Config.properties\` in the folder you run \`java -jar\` from overrides it, so values can change without rebuilding.\n- **Packages:** every converted program is in \`${BATCH_PACKAGE}.<program>\`; the runtime is in \`jp.co.alsm.common\`, \`jp.co.alsm.helper\`, \`jp.co.alsm.config\`. \`${LEGACY_APPLICATION_CLASS}\` scans \`jp.co.alsm\`, so a class moved elsewhere is not found.`
-    : '';
-  return `# ${input.projectName}
-
-${profile.label} project generated by ALSM from the COBOL programs converted in this project. The files under \`src/main/java\` (other than \`${applicationClassPath(profile).replace('src/main/java/', '')}\`) are the real conversion output - ${classCount} class(es) from:
-
-${programList}
-${excluded}${embedsRuntime ? '\n## Bundled runtime\n\nThe classes under `src/main/java/jp/co/alsm` are the converter runtime (`Console`, `Record`, `Compare`, `Logger`, `PropertiesHelper`, ...) that the converted programs call. They are part of this project, so nothing needs to be installed before `mvn package`.\n' : ''}${external}
-## Requirements
-
-- JDK ${javaVersion} or newer${profile.legacy ? ' (8, 11, 17 and 21 all work)' : ''}
-- Maven 3.9 or newer
-
-## Build
-
-\`\`\`bash
-mvn clean package
-\`\`\`
-
-## Run
-
-${run}
-
-Jobs you can start:
+Jobs registered in this bundle:
 
 ${jobList}
 
-A finished run ends with a log line containing \`status: [COMPLETED]\`.
+## Build & packaging
 
-## Quick start
+\`\`\`bash
+./mvnw clean package
+\`\`\`
 
-1. Install JDK ${javaVersion} or newer and Maven 3.9 or newer (\`java -version\`, \`mvn -version\`).
-2. In this folder run \`mvn clean package\` - it compiles the code and runs the smoke tests.
-3. Run a job as shown above.
+This produces a self-contained executable JAR at \`${jar}\`.
+${tests}
+## Additional documentation
 
-## Good to know
+- [DEPLOYMENT.md](./DEPLOYMENT.md) — Production PostgreSQL permissions, Docker deployment, and health checks
+- [API.md](./API.md) — REST endpoints compiled into this bundle
+- [MIGRATION_REPORT.md](./MIGRATION_REPORT.md) — VSAM-to-PostgreSQL mappings, unmapped DDs, and manual migration notes
 
-- **Database:** Spring Batch keeps its job history in an in-memory H2 database (\`jdbc:h2:mem:batchdb\`), so nothing needs to be installed. It is lost when the program stops. To use your own database, change \`spring.datasource\` in \`src/main/resources/application.yml\` and add its driver to \`pom.xml\`.
-- **Running the same job twice** is fine: every run gets its own run id.
-- **Output** of the converted programs (\`DISPLAY\`) is printed to the console.${config}
-- **"package does not exist" while compiling:** the project is incomplete - make sure you opened the whole folder, not a single file, and that Maven finished downloading dependencies.
-${notConverted}${tests}`;
+## Troubleshooting
+
+- **\`password authentication failed\` or connection refused:** ensure PostgreSQL is running and \`DB_HOST\`, \`DB_PORT\`, \`DB_NAME\`, \`DB_USER\`, \`DB_PASSWORD\` match your database.
+- **Schema validation failure on startup:** verify Flyway migrations ran against a clean or compatible database (\`flyway_schema_history\`). Never run \`ddl-auto: create-drop\` in production.
+- **\`Unknown lifecycle phase ".run.arguments=..."\` in PowerShell:** keep double quotes around \`"-Dspring-boot.run.arguments=..."\`.
+- **\`package does not exist\` during build:** verify the entire ZIP archive was extracted before running \`./mvnw\`.
+
+## Known conversion limitations
+
+- Converted \`Tasklet\` classes read/write line-sequential or indexed files via \`FileRecord\` unless refactored to use JPA repositories directly.
+- Complex COBOL constructs (\`COMP-3\`, \`REDEFINES\`, \`OCCURS\`, multi-part VSAM keys) require review and data-migration verification — see \`MIGRATION_REPORT.md\`.${configNote}${notConverted}${dataMigrationSection}`;
 }
 
-/** Runnable Spring Boot 3.3 project around real tool2java output (UC-48). */
+/** Runnable Spring Boot project around real tool2java output (UC-16 / UC-48). */
 export function buildSpringBootProjectTree(input: SpringBootScaffoldInput): ExportFileItem[] {
   const converted = input.programs.flatMap((p) => p.files);
   // Decided on the converter's own packages: after normalizing every file mentions jp.co.alsm.
@@ -836,6 +1199,11 @@ export function buildSpringBootProjectTree(input: SpringBootScaffoldInput): Expo
   const embedsRuntime = usesEmbeddedRuntime(profile, externalImports);
   const externalLeft = externalImports.filter((p) => !(embedsRuntime && p.startsWith(LEGACY_RUNTIME_PREFIX)));
   const addListener = profile.legacy && needsJobListener(allFiles, placed);
+  const jobNames = findJobNames(allFiles);
+  const hasBatchJobs = jobNames.length > 0;
+  const vsamAnalysis = analyzeConvertedVsamMetadata(input.programs);
+  const artifactId = artifactIdOf(input.projectName);
+
   const scanPackages = [
     ...new Set([
       ...(placed
@@ -849,10 +1217,34 @@ export function buildSpringBootProjectTree(input: SpringBootScaffoldInput): Expo
 
   const children: ExportFileItem[] = [
     fileItem('pom.xml', pomXml(input.projectName, input.includeUnitTests, externalImports, profile)),
+    fileItem('.mvn/wrapper/maven-wrapper.properties', MAVEN_WRAPPER_PROPERTIES),
+    fileItem('mvnw', MAVEN_WRAPPER_SH),
+    fileItem('mvnw.cmd', MAVEN_WRAPPER_CMD),
     fileItem('src/main/resources/application.yml', applicationYml(input.projectName, profile)),
-    fileItem(applicationClassPath(profile), applicationClass(scanPackages, profile), 'java'),
+    fileItem('src/main/resources/application-local.yml', applicationLocalYml()),
+    fileItem('src/main/resources/application-prod.yml', applicationProdYml()),
+    fileItem(
+      'src/main/resources/db/migration/V1__spring_batch_metadata.sql',
+      springBatchMetadataSql(profile.legacy),
+    ),
+    fileItem(
+      applicationClassPath(profile),
+      applicationClass(scanPackages, profile, vsamAnalysis.mappedTables, hasBatchJobs),
+      'java',
+    ),
+    fileItem(healthControllerPath(profile), healthControllerSource(profile), 'java'),
     ...placed.map((f) => fileItem(f.path, f.content, 'java')),
   ];
+
+  if (vsamAnalysis.mappedTables.length > 0) {
+    children.push(
+      fileItem(
+        'src/main/resources/db/migration/V2__vsam_domain_schema.sql',
+        vsamDomainSchemaSql(vsamAnalysis.mappedTables),
+      ),
+    );
+  }
+
   if (profile.legacy) {
     children.push(fileItem('Config.properties', configProperties()));
   }
@@ -869,27 +1261,79 @@ export function buildSpringBootProjectTree(input: SpringBootScaffoldInput): Expo
     children.push(fileItem(path, calledProgramStub(program), 'java'));
   }
   if (embedsRuntime) {
+    const allowedDomainPaths = new Set(
+      vsamAnalysis.mappedTables.flatMap((t) => [t.entityPath, t.repositoryPath, t.controllerPath]),
+    );
     const have = new Set(children.map((c) => c.path));
     for (const [relativePath, content] of Object.entries(ALSM_RUNTIME_SOURCES)) {
+      if (isDomainRuntimeArtifact(relativePath) && !allowedDomainPaths.has(relativePath)) {
+        continue;
+      }
+      if (relativePath === 'jp/co/alsm/controller/BatchJobController.java' && !hasBatchJobs) {
+        continue;
+      }
       const path = `src/main/java/${relativePath}`;
       if (!have.has(path)) children.push(fileItem(path, content, 'java'));
     }
   }
   if (input.includeUnitTests) {
+    children.push(fileItem('src/test/resources/application-test.yml', applicationTestYml()));
     for (const file of placed) {
       const test = classTest(file);
       if (test) children.push(test);
     }
+    if (externalLeft.length === 0) {
+      children.push(contextSmokeTest(profile));
+    }
   }
-  children.push(fileItem('.gitignore', 'target/\n.idea/\n*.iml\n.vscode/\n'));
+
+  children.push(
+    fileItem('.gitignore', gitignoreContent()),
+    fileItem('.dockerignore', dockerignoreContent()),
+    fileItem('.env.example', envExampleContent(artifactId)),
+    fileItem('Dockerfile', dockerfileContent(artifactId, profile.java, profile.legacy)),
+    fileItem('compose.yml', composeYmlContent(artifactId, Boolean(input.migratedData))),
+  );
+
   if (input.includeDocumentation) {
-    children.push(fileItem('README.md', readme(input, externalLeft, placed.length, profile, embedsRuntime, findJobNames(allFiles), calledPrograms), 'markdown'));
+    children.push(
+      fileItem(
+        'README.md',
+        readme(input, externalLeft, placed.length, profile, embedsRuntime, jobNames, calledPrograms, vsamAnalysis),
+        'markdown',
+      ),
+      fileItem(
+        'DEPLOYMENT.md',
+        deploymentGuideContent(input.projectName, artifactId, profile.java, vsamAnalysis.mappedTables.length > 0),
+        'markdown',
+      ),
+      fileItem(
+        'API.md',
+        buildApiDocumentation(input.projectName, hasBatchJobs, jobNames, vsamAnalysis.mappedTables),
+        'markdown',
+      ),
+      fileItem(
+        'MIGRATION_REPORT.md',
+        buildMigrationReport(input.projectName, input.programs, input.excludedItems, vsamAnalysis, calledPrograms),
+        'markdown',
+      ),
+    );
+  }
+
+  if (input.migratedData) {
+    for (const dataFile of input.migratedData.files) {
+      const text =
+        typeof dataFile.content === 'string'
+          ? dataFile.content
+          : dataFile.content.toString('utf8');
+      children.push(fileItem(dataFile.path, text));
+    }
   }
 
   return [
     {
       path: 'project-root',
-      name: artifactIdOf(input.projectName),
+      name: artifactId,
       size: 'Root',
       type: 'dir',
       children: nest(children),

@@ -19,7 +19,7 @@ export class UsageService {
 
     // Check organization quota & contract first for enterprise organizations
     const orgQuota = this.usageRepo.findOrganizationQuota
-      ? await this.usageRepo.findOrganizationQuota(organizationId)
+      ? await this.usageRepo.findOrganizationQuota(organizationId, userId)
       : null;
 
     let planTier: string = 'STARTER';

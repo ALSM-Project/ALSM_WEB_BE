@@ -199,7 +199,7 @@ export interface IBillingUsageRepository {
     organizationId: string,
     sinceDate: Date,
   ): Promise<Array<{ month: string; count: number }>>;
-  findOrganizationQuota?(organizationId: string): Promise<OrganizationQuotaProps | null>;
+  findOrganizationQuota?(organizationId: string, userId?: string): Promise<OrganizationQuotaProps | null>;
 }
 
 export interface QuoteRequestProps {

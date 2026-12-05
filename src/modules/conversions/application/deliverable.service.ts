@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -9,12 +10,15 @@ import { DeliverableDocument } from '../infrastructure/deliverable.schema';
 import { DeliverableRecord } from '../domain/deliverable.types';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { CreateDeliverableCandidateDto } from '../presentation/deliverable.dto';
+import { NotificationsService } from '../../notifications/notifications.service';
+import { OrganizationRole } from '../../organizations/domain/organization.types';
 
 @Injectable()
 export class DeliverableService {
   constructor(
     @InjectModel(DeliverableDocument.name)
     private readonly deliverableModel: Model<DeliverableDocument>,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   private map(doc: DeliverableDocument): DeliverableRecord {
@@ -154,6 +158,27 @@ export class DeliverableService {
     };
 
     await doc.save();
+    if (this.notifications && doc.uploadedByUserId && doc.uploadedByUserId !== user.userId) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [doc.uploadedByUserId],
+          type: 'DELIVERABLE_TEAM_LEAD_REVIEWED',
+          category: 'DOWNLOAD',
+          organizationId: doc.organizationId.toString(),
+          actorId: user.userId,
+          title:
+            decision === 'APPROVED'
+              ? 'Deliverable Candidate Approved'
+              : 'Deliverable Revision Requested',
+          message: `Deliverable "${doc.title}" (${doc.version}) was ${decision === 'APPROVED' ? 'approved' : 'returned for revision'} by Team Lead.`,
+          resourceType: 'DELIVERABLE',
+          resourceId: doc._id.toString(),
+          actionUrl: `/partners/projects/${doc.projectId.toString()}/workspace`,
+          eventKey: `deliverable-tl-review-${doc._id.toString()}-${decision}-${Date.now()}`,
+          metadata: { projectId: doc.projectId.toString(), version: doc.version, decision },
+        })
+        .catch(() => {});
+    }
     return this.map(doc);
   }
 
@@ -176,6 +201,29 @@ export class DeliverableService {
     doc.publishedByName = user.email || 'ALSM Admin';
 
     await doc.save();
+    if (this.notifications) {
+      await this.notifications
+        .createForOrganizationMembers({
+          organizationId: doc.organizationId.toString(),
+          roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.MEMBER],
+          excludeUserIds: [user.userId],
+          type: 'DELIVERABLE_PUBLISHED',
+          category: 'DOWNLOAD',
+          actorId: user.userId,
+          title: 'Package Ready for Download',
+          message: `"${doc.title}" (${doc.version}) for ${doc.projectName} has been published and is ready to download.`,
+          resourceType: 'DELIVERABLE',
+          resourceId: doc._id.toString(),
+          actionUrl: '/downloads',
+          eventKey: `deliverable-published-${doc._id.toString()}`,
+          metadata: {
+            projectId: doc.projectId.toString(),
+            projectName: doc.projectName,
+            version: doc.version,
+          },
+        })
+        .catch(() => {});
+    }
     return this.map(doc);
   }
 
@@ -218,6 +266,32 @@ export class DeliverableService {
     };
 
     await doc.save();
+    if (this.notifications) {
+      const staffRecipients = [doc.publishedBy, doc.uploadedByUserId].filter(
+        (uid): uid is string => Boolean(uid && uid !== user.userId),
+      );
+      if (staffRecipients.length) {
+        await this.notifications
+          .createForUsers({
+            recipientUserIds: staffRecipients,
+            type: 'DELIVERABLE_CUSTOMER_REVIEWED',
+            category: 'DOWNLOAD',
+            organizationId,
+            actorId: user.userId,
+            title:
+              decision === 'APPROVED'
+                ? 'Deliverable Approved by Customer'
+                : 'Deliverable Revision Requested by Customer',
+            message: `Customer ${decision === 'APPROVED' ? 'approved' : 'requested revisions for'} "${doc.title}" (${doc.version}).`,
+            resourceType: 'DELIVERABLE',
+            resourceId: doc._id.toString(),
+            actionUrl: `/partners/projects/${doc.projectId.toString()}/workspace`,
+            eventKey: `deliverable-cust-review-${doc._id.toString()}-${decision}-${Date.now()}`,
+            metadata: { projectId: doc.projectId.toString(), version: doc.version, decision },
+          })
+          .catch(() => {});
+      }
+    }
     return this.map(doc);
   }
 

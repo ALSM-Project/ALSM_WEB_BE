@@ -11,6 +11,7 @@ import * as path from 'path';
 import { ModuleRef } from '@nestjs/core';
 import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
 import { EnterpriseContractService } from '../../crm/application/enterprise-contract.service';
+import { NotificationsService } from '../../notifications/notifications.service';
 import { ConfigService } from '@nestjs/config';
 import { CassoTransaction, PaymentStatus, PlanTier } from '../domain/billing.types';
 import { BillingService } from './billing.service';
@@ -361,6 +362,31 @@ export class PaymentService implements OnModuleInit {
 
             if (payment.invoiceId) {
               await this.billingService.markInvoicePaid(payment.invoiceId, 'QR Bank Transfer');
+            }
+
+            try {
+              const notifications = this.moduleRef.get(NotificationsService, { strict: false });
+              if (notifications && payment.userId) {
+                await notifications.createForUsers({
+                  recipientUserIds: [String(payment.userId)],
+                  type: 'PAYMENT_SUCCEEDED',
+                  category: 'CONTRACT_BILLING',
+                  organizationId: payment.organizationId ? String(payment.organizationId) : undefined,
+                  title: 'Payment Confirmed',
+                  message: `Your payment (${payment.referenceCode}) of ${payment.amountVnd.toLocaleString()} VND has been confirmed and your plan is now active.`,
+                  resourceType: 'INVOICE',
+                  resourceId: payment.invoiceId ? String(payment.invoiceId) : payment.id,
+                  actionUrl: '/billing/invoices',
+                  eventKey: `payment-succeeded-${payment.id}-${String(tx.id)}`,
+                  metadata: {
+                    referenceCode: payment.referenceCode,
+                    amountVnd: payment.amountVnd,
+                    invoiceId: payment.invoiceId,
+                  },
+                });
+              }
+            } catch {
+              // Non-blocking notification failure
             }
 
             matchedCount++;

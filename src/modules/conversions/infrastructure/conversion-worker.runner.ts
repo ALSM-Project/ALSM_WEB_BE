@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { UnrecoverableError, Worker } from 'bullmq';
 import { randomUUID } from 'node:crypto';
@@ -18,6 +18,7 @@ import {
   ScreenStatus,
 } from '../../screens/domain/screen.types';
 import { CopybookDependencyBlockedError } from '../domain/copybook-dependency-blocked.error';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 @Injectable()
 export class ConversionWorkerRunner implements OnModuleDestroy {
@@ -34,6 +35,7 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
     @Inject(CONVERSION_ENGINE) private readonly engine: ConversionEnginePort,
     @Inject(SCREEN_REPOSITORY) private readonly screens: ScreenRepository,
     @Inject(CONVERSION_QUEUE) private readonly queue: ConversionQueuePort,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   /** Best-effort: a screen's status is a UI convenience derived from its latest job, never the source of truth (the job record is) — a failure here must never fail the job itself. */
@@ -163,6 +165,29 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
           const completed = await this.jobs.markCompleted(job.id, output, undefined, token);
           if (!completed) throw new Error('Conversion processing lease was lost');
           await this.syncScreenStatus(job, ScreenStatus.COMPLETED);
+          if (this.notifications && job.createdBy) {
+            await this.notifications
+              .createForUsers({
+                recipientUserIds: [job.createdBy],
+                type: 'CONVERSION_COMPLETED',
+                category: 'MODERNIZATION',
+                organizationId: job.organizationId,
+                title: 'Modernization Conversion Completed',
+                message: `${job.conversionType} conversion job completed and results are ready for inspection.`,
+                resourceType: 'CONVERSION_JOB',
+                resourceId: job.id,
+                actionUrl: job.screenId
+                  ? `/projects/${job.projectId}/screens/${job.screenId}/result`
+                  : `/conversion-results`,
+                eventKey: `conversion-completed-${job.id}-gen-${job.executionGeneration ?? 0}`,
+                metadata: {
+                  projectId: job.projectId,
+                  screenId: job.screenId,
+                  conversionType: job.conversionType,
+                },
+              })
+              .catch(() => {});
+          }
         } catch (error) {
           const message =
             error instanceof Error ? error.message : 'External conversion engine failed';
@@ -177,7 +202,33 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
             error instanceof UnrecoverableError || queueJob.attemptsMade + 1 >= attemptsAllowed;
           if (isFinalAttempt) {
             const failed = await this.jobs.markFailed(job.id, code, message, token);
-            if (failed) await this.syncScreenStatus(job, ScreenStatus.FAILED);
+            if (failed) {
+              await this.syncScreenStatus(job, ScreenStatus.FAILED);
+              if (this.notifications && job.createdBy) {
+                await this.notifications
+                  .createForUsers({
+                    recipientUserIds: [job.createdBy],
+                    type: 'CONVERSION_FAILED',
+                    category: 'MODERNIZATION',
+                    organizationId: job.organizationId,
+                    title: 'Modernization Job Failed',
+                    message: `${job.conversionType} conversion job failed: ${message}`,
+                    resourceType: 'CONVERSION_JOB',
+                    resourceId: job.id,
+                    actionUrl: job.screenId
+                      ? `/projects/${job.projectId}/screens/${job.screenId}/convert`
+                      : `/conversion-queue`,
+                    eventKey: `conversion-failed-${job.id}-gen-${job.executionGeneration ?? 0}`,
+                    metadata: {
+                      projectId: job.projectId,
+                      screenId: job.screenId,
+                      conversionType: job.conversionType,
+                      errorCode: code,
+                    },
+                  })
+                  .catch(() => {});
+              }
+            }
           } else {
             await this.jobs.releaseProcessingForRetry(job.id, token);
           }

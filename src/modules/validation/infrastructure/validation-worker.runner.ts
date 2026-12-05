@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Job, Worker } from 'bullmq';
 import { ExecuteAiValidationService } from '../application/execute-ai-validation.service';
@@ -10,6 +10,7 @@ import {
 } from '../domain/validation-run.repository';
 import { ValidationRunRecord, ValidationRunStatus } from '../domain/validation-run.types';
 import { VALIDATION_QUEUE_NAME } from './bullmq-validation.queue';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 @Injectable()
 export class ValidationWorkerRunner implements OnModuleDestroy {
@@ -21,6 +22,7 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
     @Inject(VALIDATION_RUN_REPOSITORY)
     private readonly validationRuns: ValidationRunRepository,
     private readonly executeAiValidation: ExecuteAiValidationService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   start(): void {
@@ -141,6 +143,27 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
       selectedFileCount: run.selectedFileCount,
       inputCharacterCount: run.inputCharacterCount,
     });
+    if (this.notifications && run.organizationId) {
+      await this.notifications
+        .createForOrganizationMembers({
+          organizationId: run.organizationId,
+          roles: ['OWNER', 'ADMIN', 'MEMBER'],
+          type: 'VALIDATION_FAILED',
+          category: 'MODERNIZATION',
+          title: 'AI Validation Failed',
+          message: `AI validation failed: ${message}`,
+          resourceType: 'VALIDATION_RUN',
+          resourceId: run.id,
+          actionUrl: `/projects/${run.projectId}/screens/${run.screenId || ''}/review`,
+          eventKey: `validation-failed-${run.id}`,
+          metadata: {
+            projectId: run.projectId,
+            screenId: run.screenId,
+            failureCode: code,
+          },
+        })
+        .catch(() => {});
+    }
   }
 
   private classify(error: unknown): ValidationExecutionError {

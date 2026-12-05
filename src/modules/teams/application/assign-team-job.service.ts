@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { TEAM_REPOSITORY, TeamKind, TeamRepository } from '../domain/team.types';
 import { TeamAccessService, teamId } from './team-access.service';
@@ -14,6 +15,7 @@ import {
 import { PROJECT_REPOSITORY, ProjectRepository } from '../../projects/domain/project.types';
 import { USER_REPOSITORY, UserRepository } from '../../users/domain/user.repository';
 import { TEAM_UNIT_OF_WORK, TeamUnitOfWork } from './team-unit-of-work.port';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 @Injectable()
 export class AssignTeamJobService {
@@ -24,6 +26,7 @@ export class AssignTeamJobService {
     @Inject(PROJECT_REPOSITORY) private readonly projects: ProjectRepository,
     @Inject(USER_REPOSITORY) private readonly users: UserRepository,
     @Inject(TEAM_UNIT_OF_WORK) private readonly atomic: TeamUnitOfWork,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
   async execute(
     userId: string,
@@ -65,7 +68,7 @@ export class AssignTeamJobService {
           'A current team member, explicit project assignment and existing job in this organization are required',
       });
     }
-    return this.atomic.run(async (repositories) => {
+    const assignment = await this.atomic.run(async (repositories) => {
       await repositories.audit.append({
         actorUserId: userId,
         organizationId: organization.id,
@@ -99,5 +102,26 @@ export class AssignTeamJobService {
       });
       return result;
     }, assignmentId);
+
+    if (this.notifications && !assignment.replayed) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [memberId],
+          type: 'TEAM_JOB_ASSIGNED',
+          category: 'TEAM_MANAGEMENT',
+          organizationId: organization.id,
+          actorId: userId,
+          title: 'Conversion Job Assigned',
+          message: `You were assigned a conversion job for project "${project.name}" in team "${team.name}".`,
+          resourceType: 'CONVERSION_JOB',
+          resourceId: jobId,
+          actionUrl: '/queue',
+          eventKey: `team-job-assigned-${assignment.id}`,
+          metadata: { teamId: team.id, teamName: team.name, projectId: project.id, projectName: project.name },
+        })
+        .catch(() => {});
+    }
+
+    return assignment;
   }
 }

@@ -7,6 +7,8 @@ import {
   ConversionJobRepository,
   ConversionJobStatus,
   ConversionPriority,
+  OperationalJobQuery,
+  OperationalStatusCounts,
 } from '../domain/conversion-job.types';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
 
@@ -341,6 +343,122 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
   async updateResultReference(id: string, resultReference: string): Promise<void> {
     const jobObjId = toValidObjectId(id);
     await this.model.updateOne({ _id: jobObjId }, { $set: { resultReference } }).exec();
+  }
+
+  async queryOperationalJobs(query: OperationalJobQuery): Promise<{
+    items: ConversionJobRecord[];
+    total: number;
+    counts: OperationalStatusCounts;
+  }> {
+    const baseFilter: Record<string, unknown> = {};
+
+    if (query.organizationIds !== undefined) {
+      if (query.organizationIds.length === 0) {
+        return {
+          items: [],
+          total: 0,
+          counts: { total: 0, queued: 0, processing: 0, completed: 0, failed: 0, dead: 0, cancelled: 0 },
+        };
+      }
+      baseFilter.organizationId = { $in: query.organizationIds.map((id) => toValidObjectId(id)) };
+    }
+
+    if (query.projectIds !== undefined) {
+      if (query.projectIds.length === 0) {
+        return {
+          items: [],
+          total: 0,
+          counts: { total: 0, queued: 0, processing: 0, completed: 0, failed: 0, dead: 0, cancelled: 0 },
+        };
+      }
+      baseFilter.projectId = { $in: query.projectIds.map((id) => toValidObjectId(id)) };
+    }
+
+    if (query.conversionType) {
+      baseFilter.conversionType = query.conversionType;
+    }
+
+    if (query.from || query.to) {
+      const createdAt: Record<string, Date> = {};
+      if (query.from) createdAt.$gte = query.from;
+      if (query.to) createdAt.$lte = query.to;
+      baseFilter.createdAt = createdAt;
+    }
+
+    if (query.search?.trim()) {
+      const term = query.search.trim();
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      const orConditions: Record<string, unknown>[] = [{ screenId: regex }, { errorCode: regex }];
+      if (/^[0-9a-fA-F]{24}$/.test(term)) {
+        orConditions.push({ _id: toValidObjectId(term) });
+      }
+      baseFilter.$or = orConditions;
+    }
+
+    const itemsFilter: Record<string, unknown> = { ...baseFilter };
+    if (query.status) {
+      itemsFilter.status = query.status;
+    }
+
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query.limit ?? 20));
+    const skip = (page - 1) * limit;
+
+    const [docs, total, grouped] = await Promise.all([
+      this.model.find(itemsFilter).sort({ createdAt: -1 }).skip(skip).limit(limit).exec(),
+      this.model.countDocuments(itemsFilter).exec(),
+      this.model
+        .aggregate<{ _id: ConversionJobStatus; count: number }>([
+          { $match: baseFilter },
+          { $group: { _id: '$status', count: { $sum: 1 } } },
+        ])
+        .exec(),
+    ]);
+
+    const counts: OperationalStatusCounts = {
+      total: 0,
+      queued: 0,
+      processing: 0,
+      completed: 0,
+      failed: 0,
+      dead: 0,
+      cancelled: 0,
+    };
+
+    for (const row of grouped) {
+      counts.total += row.count;
+      if (row._id === ConversionJobStatus.QUEUED) counts.queued = row.count;
+      else if (row._id === ConversionJobStatus.PROCESSING) counts.processing = row.count;
+      else if (row._id === ConversionJobStatus.COMPLETED) counts.completed = row.count;
+      else if (row._id === ConversionJobStatus.FAILED) counts.failed = row.count;
+      else if (row._id === ConversionJobStatus.DEAD) counts.dead = row.count;
+      else if (row._id === ConversionJobStatus.CANCELLED) counts.cancelled = row.count;
+    }
+
+    return {
+      items: docs.map((doc) => this.map(doc)),
+      total,
+      counts,
+    };
+  }
+
+  async findLatestCompletedAt(organizationIds?: string[], projectIds?: string[]): Promise<Date | null> {
+    const filter: Record<string, unknown> = { status: ConversionJobStatus.COMPLETED };
+    if (organizationIds !== undefined) {
+      if (organizationIds.length === 0) return null;
+      filter.organizationId = { $in: organizationIds.map((id) => toValidObjectId(id)) };
+    }
+    if (projectIds !== undefined) {
+      if (projectIds.length === 0) return null;
+      filter.projectId = { $in: projectIds.map((id) => toValidObjectId(id)) };
+    }
+    const latest = await this.model
+      .findOne(filter)
+      .sort({ completedAt: -1, updatedAt: -1 })
+      .select({ completedAt: 1, updatedAt: 1 })
+      .exec();
+    return latest?.completedAt ?? latest?.updatedAt ?? null;
   }
 
   private map(doc: ConversionJobDocument): ConversionJobRecord {

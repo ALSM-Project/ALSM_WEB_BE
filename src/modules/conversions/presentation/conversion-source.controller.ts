@@ -4,6 +4,7 @@ import {
   Headers,
   Param,
   Post,
+  Query,
   UploadedFiles,
   UseGuards,
   UseInterceptors,
@@ -63,7 +64,10 @@ export class ConversionSourceController {
     @Headers('x-organization-id') organizationId: string | undefined,
     @Param('projectId') projectId: string,
     @UploadedFiles() files: UploadedSourceFile[],
+    @Query('classifyDataFiles') classifyDataFiles?: string,
   ) {
-    return this.uploadSource.execute(user.userId, organizationId, projectId, files ?? []);
+    return this.uploadSource.execute(user.userId, organizationId, projectId, files ?? [], {
+      classifyDataFiles: classifyDataFiles === 'true',
+    });
   }
 }

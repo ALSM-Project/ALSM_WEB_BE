@@ -301,6 +301,7 @@ export class NavigationService {
                 status: 1,
                 lifecycleStatus: 1,
                 activationStatus: 1,
+                paymentStatus: 1,
                 serviceMode: 1,
                 contractType: 1,
                 contractNumber: 1,
@@ -326,9 +327,10 @@ export class NavigationService {
         const activeContracts = contracts.filter(
           (c) =>
             c.status === 'ACTIVE' ||
-            c.status === 'SIGNED' ||
-            c.lifecycleStatus === 'COMPLETED' ||
-            c.activationStatus === 'COMPLETED',
+            c.status === 'Active' ||
+            c.activationStatus === 'COMPLETED' ||
+            c.paymentStatus === 'PAID' ||
+            c.paymentStatus === 'Payment Verified',
         );
 
         // Prioritize contract specifically assigned to or signed by this user

@@ -74,6 +74,7 @@ export class DeliverableDocument extends Document {
     required: true,
     enum: [
       'FULL_MODERNIZATION_PACKAGE',
+      'DATA_MIGRATION_PACKAGE',
       'FRONTEND_COMPONENTS',
       'BACKEND_SERVICES',
       'VALIDATION_REPORT',

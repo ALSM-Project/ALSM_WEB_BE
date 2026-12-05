@@ -5,6 +5,8 @@ import { AiValidationCodeFile, AiValidationInput } from '../domain/ai-validator.
 import { ValidationCodeFile, ValidationContext } from '../domain/validation-context.types';
 import { ValidationSecretRedactorService } from './validation-secret-redactor.service';
 import { BmsSanitizerService } from './bms-sanitizer.service';
+import { ContextMinimizationService } from './context-minimization.service';
+import { UniversalAiSanitizerService } from './universal-ai-sanitizer.service';
 
 import { ConversionType } from '../../projects/domain/project.types';
 
@@ -29,11 +31,20 @@ interface ContextLimits {
 
 @Injectable()
 export class PrepareAiValidationContextService {
+  private readonly effectiveSanitizer: UniversalAiSanitizerService;
+  private readonly effectiveMinimizer: ContextMinimizationService;
+
   constructor(
     private readonly redactor: ValidationSecretRedactorService,
     private readonly config: ConfigService,
     @Optional() private readonly bmsSanitizer: BmsSanitizerService = new BmsSanitizerService(),
-  ) {}
+    @Optional() sanitizer?: UniversalAiSanitizerService,
+    @Optional() minimizer?: ContextMinimizationService,
+  ) {
+    this.effectiveSanitizer =
+      sanitizer ?? new UniversalAiSanitizerService(redactor, bmsSanitizer, config);
+    this.effectiveMinimizer = minimizer ?? new ContextMinimizationService();
+  }
 
   execute(context: ValidationContext): PreparedAiValidationContext {
     const limits = this.getLimits();
@@ -62,16 +73,27 @@ export class PrepareAiValidationContextService {
         });
       }
 
-      const redacted = this.redactor.redact(file.content);
-      redactionCount += redacted.redactionCount;
-      const content = isBmsOrDspf
-        ? this.bmsSanitizer.sanitize(file.path, redacted.content)
-        : redacted.content;
-      const lines = content.split(/\r\n|\n|\r/);
+      const sanitized = this.effectiveSanitizer.sanitizeCode(file.content, {
+        filePath: file.path,
+        stripStandaloneCommentLines: isBmsOrDspf,
+        allowBlocking: true,
+      });
+      redactionCount += sanitized.redactionCount;
+
+      const minimized = this.effectiveMinimizer.minimizeFile(
+        { path: file.path, content: sanitized.content },
+        {
+          maxSnippetCharsPerFile: limits.maxFileCharacters,
+          // Keep full file context whenever within character limits so BMS/DSPF and JSX layout
+          // elements are not truncated into false "missing JSX" findings.
+          fullFileThresholdLines: 2_000,
+        },
+      );
+
       return {
         path: file.path,
-        content: lines.map((line, index) => `${index + 1} | ${line}`).join('\n'),
-        lineCount: lines.length,
+        content: minimized.numberedSnippet,
+        lineCount: minimized.lineCount,
       };
     };
 

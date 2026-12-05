@@ -6,6 +6,8 @@ import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port'
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { ProjectService } from '../../projects/application/project.service';
 import { DeliverableService } from './deliverable.service';
+import { NotificationsService } from '../../notifications/notifications.service';
+import { OrganizationRole } from '../../organizations/domain/organization.types';
 import {
   EXPORT_BUNDLE_REPOSITORY,
   EXPORT_PUBLICATION_UNIT_OF_WORK,
@@ -48,6 +50,7 @@ export class PublishPartnerExportService {
     private readonly organizationContext: OrganizationContextService,
     private readonly projects: ProjectService,
     @Optional() private readonly deliverableService?: DeliverableService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   async publish(
@@ -119,7 +122,58 @@ export class PublishPartnerExportService {
       }
     }
 
-    return this.toView(await this.notify(record, built.summary.projectName, built.summary.targetFramework));
+    const notified = await this.notify(
+      record,
+      built.summary.projectName,
+      built.summary.targetFramework,
+    );
+
+    if (this.notifications) {
+      await Promise.all([
+        this.notifications.createForOrganizationMembers({
+          organizationId: built.organizationId,
+          roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+          excludeUserIds: [userId],
+          type: 'EXPORT_PACKAGE_READY',
+          category: 'DOWNLOAD',
+          actorId: userId,
+          title: 'Download Package Ready',
+          message: `Package "${built.packageName}" for ${built.summary.projectName} is ready for download.`,
+          resourceType: 'DELIVERABLE',
+          resourceId: record.id,
+          actionUrl: '/downloads',
+          eventKey: `export-package-ready-${record.id}`,
+          metadata: {
+            projectId: built.project.id,
+            projectName: built.summary.projectName,
+            packageName: built.packageName,
+            targetFramework: built.summary.targetFramework,
+          },
+        }),
+        partnerEmail
+          ? this.notifications.createForEmails({
+              recipientEmails: [partnerEmail],
+              type: 'EXPORT_PACKAGE_READY',
+              category: 'DOWNLOAD',
+              organizationId: built.organizationId,
+              actorId: userId,
+              title: 'Download Package Ready',
+              message: `Modernization package "${built.packageName}" for ${built.summary.projectName} is ready to download.`,
+              resourceType: 'DELIVERABLE',
+              resourceId: record.id,
+              actionUrl: '/downloads',
+              eventKey: `export-package-partner-${record.id}`,
+              metadata: {
+                projectId: built.project.id,
+                projectName: built.summary.projectName,
+                packageName: built.packageName,
+              },
+            })
+          : Promise.resolve(0),
+      ]).catch(() => {});
+    }
+
+    return this.toView(notified);
   }
 
   /** Re-sends the notification of an already published bundle. */

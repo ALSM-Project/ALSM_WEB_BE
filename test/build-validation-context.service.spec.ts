@@ -128,4 +128,37 @@ describe('BuildValidationContextService', () => {
     });
     expect(storage.readFiles).not.toHaveBeenCalled();
   });
+
+  it('prefers targetFilePath screen pair over conversion screenId in multi-screen BMS bundles', async () => {
+    const screens = { findById: jest.fn().mockResolvedValue({ id: 'scr-usr03', name: 'COUSR03.bms' }) };
+    const bmsService = new BuildValidationContextService(
+      conversionJobs as unknown as ConversionJobRepository,
+      storage as unknown as StoragePort,
+      screens as never,
+    );
+    conversionJobs.findById.mockResolvedValue({
+      ...completedConversion,
+      conversionType: ConversionType.BMS_DSPF_TO_FRONTEND,
+      screenId: 'scr-usr03',
+    });
+    storage.readFiles
+      .mockResolvedValueOnce([
+        { relativePath: 'COACTUP.bms', content: Buffer.from('COACTUP BMS') },
+        { relativePath: 'COUSR03.bms', content: Buffer.from('COUSR03 BMS') },
+      ])
+      .mockResolvedValueOnce([
+        { relativePath: 'COACTUP.tsx', content: Buffer.from('export function COACTUP() {}') },
+        { relativePath: 'COUSR03.tsx', content: Buffer.from('export function COUSR03() {}') },
+      ]);
+
+    const result = await bmsService.execute({
+      ...input,
+      targetFilePath: 'COACTUP.tsx',
+    });
+
+    expect(result.sourceFiles).toEqual([{ path: 'COACTUP.bms', content: 'COACTUP BMS' }]);
+    expect(result.targetFiles).toEqual([
+      { path: 'COACTUP.tsx', content: 'export function COACTUP() {}' },
+    ]);
+  });
 });

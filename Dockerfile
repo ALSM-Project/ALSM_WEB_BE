@@ -11,10 +11,12 @@ FROM node:22-bookworm-slim AS production
 WORKDIR /app
 ENV NODE_ENV=production
 
-# Install Python 3 and Java JRE for BMS/DSPF and COBOL-to-Java conversion engines
+# Install Python 3, Java JRE, and Unicode TrueType fonts for PDF generation
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     default-jre-headless \
+    fonts-liberation \
+    fonts-dejavu-core \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package*.json ./

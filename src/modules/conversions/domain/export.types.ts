@@ -28,6 +28,7 @@ export interface ExportConfiguration {
   includeUnitTests: boolean;
   includeStorybook: boolean;
   includeDocumentation: boolean;
+  includeMigratedData?: boolean;
   selectedScreenIds: string[];
 }
 
@@ -47,6 +48,7 @@ export interface PartnerExportConfiguration {
   includeTypeScript: boolean;
   includeUnitTests: boolean;
   includeDocumentation: boolean;
+  includeMigratedData?: boolean;
   customNotes?: string;
 }
 

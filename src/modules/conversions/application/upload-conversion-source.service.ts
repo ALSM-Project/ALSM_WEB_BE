@@ -1,8 +1,13 @@
-import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import type JSZipType from 'jszip';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const JSZip = require('jszip') as typeof JSZipType;
 import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
+import { DataMigrationService, SUPPORTED_DATA_EXTENSIONS } from '../../data-migration/application/data-migration.service';
+import type { DataMigrationDatasetRecord } from '../../data-migration/domain/data-migration.types';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
@@ -26,6 +31,10 @@ export interface UploadConversionSourceResult {
   screens: ScreenRecord[];
   /** ZIP entries skipped because they are not source files for this project's conversion type. */
   ignoredEntries: string[];
+  /** Optional legacy data files extracted/classified when classifyDataFiles=true for COBOL projects. */
+  dataDatasets?: DataMigrationDatasetRecord[];
+  /** Non-blocking notice of legacy data files seen in the uploaded bundle. */
+  detectedDataEntries?: string[];
 }
 
 const MAX_FILE_BYTES = Number(process.env.MAX_UPLOAD_FILE_SIZE_MB || 50) * 1024 * 1024;
@@ -63,6 +72,7 @@ export class UploadConversionSourceService {
     private readonly screenService: ScreenService,
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
     private readonly effectivePermissions: EffectivePermissionsService,
+    @Optional() private readonly dataMigration?: DataMigrationService,
   ) {}
 
   async execute(
@@ -70,6 +80,7 @@ export class UploadConversionSourceService {
     organizationHeader: string | undefined,
     projectId: string,
     uploads: UploadedSourceFile[],
+    options?: { classifyDataFiles?: boolean },
   ): Promise<UploadConversionSourceResult> {
     if (!uploads || uploads.length === 0) {
       throw new BadRequestException({
@@ -93,9 +104,72 @@ export class UploadConversionSourceService {
     const project = await this.projects.getForOrganization(projectId, organization.id);
     const allowedExtensions = ALLOWED_EXTENSIONS[project.conversionType];
 
+    // If caller opted into mixed-bundle classification on COBOL_TO_JAVA projects, separate
+    // optional legacy datasets (.txt/.dat/.csv) from source uploads without blocking source conversion.
+    let sourceUploads = uploads;
+    const dataCandidateUploads: UploadedSourceFile[] = [];
+    if (options?.classifyDataFiles && project.conversionType === ConversionType.COBOL_TO_JAVA) {
+      const filteredSources: UploadedSourceFile[] = [];
+      for (const upload of uploads) {
+        const ext = path.extname(upload.originalname).toLowerCase();
+        if (SUPPORTED_DATA_EXTENSIONS.includes(ext)) {
+          dataCandidateUploads.push(upload);
+          continue;
+        }
+        if (ext === '.zip') {
+          try {
+            const archive = await JSZip.loadAsync(upload.buffer);
+            const entries = Object.values(archive.files).filter((e) => !e.dir);
+            const hasSourceEntry = entries.some((e) =>
+              allowedExtensions.includes(path.extname(e.name).toLowerCase()),
+            );
+            const dataZipEntries = entries.filter((e) => {
+              const b = path.posix.basename(e.name.replace(/\\/g, '/'));
+              return !e.name.includes('__MACOSX/') && !b.startsWith('.') && SUPPORTED_DATA_EXTENSIONS.includes(path.extname(b).toLowerCase());
+            });
+            for (const dEntry of dataZipEntries) {
+              const buf = await dEntry.async('nodebuffer');
+              if (buf.length > 0) {
+                dataCandidateUploads.push({
+                  originalname: path.posix.basename(dEntry.name.replace(/\\/g, '/')),
+                  buffer: buf,
+                  size: buf.length,
+                });
+              }
+            }
+            if (hasSourceEntry || dataZipEntries.length === 0) {
+              filteredSources.push(upload);
+            }
+            continue;
+          } catch {
+            // Let expandZipArchives surface INVALID_ARCHIVE consistently
+          }
+        }
+        filteredSources.push(upload);
+      }
+      sourceUploads = filteredSources;
+    }
+
+    if (sourceUploads.length === 0 && dataCandidateUploads.length > 0 && this.dataMigration) {
+      const dataResult = await this.dataMigration.uploadDatasets(
+        userId,
+        organizationHeader,
+        projectId,
+        dataCandidateUploads,
+      );
+      return {
+        inputReference: `data-migration/${project.id}/raw`,
+        files: [],
+        screens: [],
+        ignoredEntries: dataResult.ignoredEntries,
+        dataDatasets: dataResult.datasets,
+        detectedDataEntries: dataResult.datasets.map((d) => d.fileName),
+      };
+    }
+
     // A .zip is replaced by the supported source files inside it before any other check, so
     // archives get exactly the same per-file validation as individually selected files.
-    const { files, ignored } = await expandZipArchives(uploads, allowedExtensions, {
+    const { files, ignored } = await expandZipArchives(sourceUploads, allowedExtensions, {
       maxEntries: MAX_FILES_PER_UPLOAD,
       maxFileBytes: MAX_FILE_BYTES,
       maxTotalBytes: MAX_TOTAL_BYTES,
@@ -233,11 +307,32 @@ export class UploadConversionSourceService {
 
     await this.recordUploadAudit(userId, organization.id, project.id, finalFiles.length, screens.length);
 
+    let dataDatasets: DataMigrationDatasetRecord[] | undefined;
+    if (dataCandidateUploads.length > 0 && this.dataMigration) {
+      const ingested = await this.dataMigration.uploadDatasets(
+        userId,
+        organizationHeader,
+        project.id,
+        dataCandidateUploads,
+      );
+      dataDatasets = ingested.datasets;
+    }
+
+    const detectedDataEntries =
+      project.conversionType === ConversionType.COBOL_TO_JAVA
+        ? [
+            ...(dataDatasets?.map((d) => d.fileName) ?? []),
+            ...ignored.filter((entry) => SUPPORTED_DATA_EXTENSIONS.includes(path.extname(entry).toLowerCase())),
+          ]
+        : [];
+
     return {
       inputReference,
       files: finalFiles.map((file) => ({ name: file.originalname, sizeBytes: file.size })),
       screens,
       ignoredEntries: ignored,
+      ...(dataDatasets ? { dataDatasets } : {}),
+      ...(detectedDataEntries.length > 0 ? { detectedDataEntries } : {}),
     };
   }
 

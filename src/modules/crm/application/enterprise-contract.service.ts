@@ -13,6 +13,7 @@ import {
   contractInvoiceFinancials,
 } from '../../billing/domain/invoice-financials';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
+import { NotificationsService } from '../../notifications/notifications.service';
 import {
   CreateEnterpriseContractDto,
   ReviewContractDto,
@@ -60,6 +61,14 @@ export class EnterpriseContractService {
     @Optional() private readonly paymentPermissions?: EffectivePermissionsService,
     @Optional() private readonly invoicePayments?: InvoicePaymentService,
   ) { }
+
+  private getNotificationsService(): NotificationsService | undefined {
+    try {
+      return this.moduleRef?.get(NotificationsService, { strict: false });
+    } catch {
+      return undefined;
+    }
+  }
 
   private get contractsCol() {
     return this.connection.db!.collection('contracts');
@@ -971,6 +980,8 @@ export class EnterpriseContractService {
       throw new BadRequestException('Contract is not in a submittable draft state.');
     }
 
+    this.assertContractLegalReadiness(contract);
+
     const now = new Date();
     const auditEntry = {
       id: randomUUID(),
@@ -1010,6 +1021,7 @@ export class EnterpriseContractService {
     let newReviewStatus = contract.reviewStatus;
 
     if (dto.action === 'APPROVE') {
+      this.assertContractLegalReadiness(contract);
       newLifecycle = 'READY_FOR_SIGNATURE';
       newReviewStatus = 'APPROVED';
     } else if (dto.action === 'REQUEST_CHANGES') {
@@ -1043,6 +1055,31 @@ export class EnterpriseContractService {
       },
     );
 
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const recipients = [contract.createdBy, contract.assignedSalesId].filter(
+        (id): id is string => Boolean(id && id !== actorUserId),
+      );
+      if (recipients.length) {
+        await notifications
+          .createForUsers({
+            recipientUserIds: recipients,
+            type: `CONTRACT_REVIEW_${dto.action}`,
+            category: 'CONTRACT_BILLING',
+            organizationId: contract.organizationId ? String(contract.organizationId) : undefined,
+            actorId: actorUserId,
+            title: `Enterprise Contract ${dto.action.replace('_', ' ')}`,
+            message: `Contract ${contract.contractNumber || contractId} moved to ${newLifecycle}.${dto.reason ? ` Notes: ${dto.reason}` : ''}`,
+            resourceType: 'CONTRACT',
+            resourceId: contractId,
+            actionUrl: `/billing/contracts/${contractId}`,
+            eventKey: `ctr-review-${contractId}-${dto.action}-${now.getTime()}`,
+            metadata: { contractNumber: contract.contractNumber, status: newLifecycle },
+          })
+          .catch(() => {});
+      }
+    }
+
     return this.getContractDetail(contractId);
   }
 
@@ -1058,6 +1095,8 @@ export class EnterpriseContractService {
     if (contract.lifecycleStatus !== 'READY_FOR_SIGNATURE' && contract.lifecycleStatus !== 'ALSM_SIGNED') {
       throw new BadRequestException('Contract must be Approved before sending to customer.');
     }
+
+    this.assertContractLegalReadiness(contract);
 
     const now = new Date();
     const token = randomUUID();
@@ -1082,6 +1121,46 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+      await Promise.all([
+        orgIdStr
+          ? notifications.createForOrganizationMembers({
+              organizationId: orgIdStr,
+              roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+              excludeUserIds: [actorUserId],
+              type: 'CONTRACT_SENT_TO_CUSTOMER',
+              category: 'CONTRACT_BILLING',
+              actorId: actorUserId,
+              title: 'Enterprise Contract Ready for Review & Signature',
+              message: `Contract ${contract.contractNumber || contractId} has been dispatched to your organization for review and e-signing.`,
+              resourceType: 'CONTRACT',
+              resourceId: contractId,
+              actionUrl: `/billing/contracts/${contractId}`,
+              eventKey: `ctr-sent-org-${contractId}-${now.getTime()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+        contract.customer?.contactEmail
+          ? notifications.createForEmails({
+              recipientEmails: [contract.customer.contactEmail],
+              type: 'CONTRACT_SENT_TO_CUSTOMER',
+              category: 'CONTRACT_BILLING',
+              organizationId: orgIdStr,
+              actorId: actorUserId,
+              title: 'Enterprise Contract Ready for Review & Signature',
+              message: `Contract ${contract.contractNumber || contractId} is ready for your review and signature.`,
+              resourceType: 'CONTRACT',
+              resourceId: contractId,
+              actionUrl: `/billing/contracts/${contractId}`,
+              eventKey: `ctr-sent-email-${contractId}-${now.getTime()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+      ]).catch(() => {});
+    }
 
     return {
       success: true,
@@ -1133,6 +1212,31 @@ export class EnterpriseContractService {
       },
     );
 
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const salesRecipients = [contract.createdBy, contract.assignedSalesId].filter(
+        (id): id is string => Boolean(id && id !== actorUserId),
+      );
+      if (salesRecipients.length) {
+        await notifications
+          .createForUsers({
+            recipientUserIds: salesRecipients,
+            type: `CONTRACT_CUSTOMER_${dto.action}`,
+            category: 'CONTRACT_BILLING',
+            organizationId: contract.organizationId ? String(contract.organizationId) : undefined,
+            actorId: actorUserId,
+            title: `Customer Contract Decision: ${dto.action.replace('_', ' ')}`,
+            message: `Customer responded "${dto.action}" on contract ${contract.contractNumber || contractId}.`,
+            resourceType: 'CONTRACT',
+            resourceId: contractId,
+            actionUrl: `/sales/contracts/${contractId}`,
+            eventKey: `ctr-cust-decision-${contractId}-${dto.action}-${now.getTime()}`,
+            metadata: { contractNumber: contract.contractNumber, decision: dto.action },
+          })
+          .catch(() => {});
+      }
+    }
+
     return this.getContractDetail(contractId);
   }
 
@@ -1177,33 +1281,58 @@ export class EnterpriseContractService {
       }
     }
 
-    // Synchronize latest authorized signatory credentials before validation
-    if (!isAlsm && dto.signerName) {
+    // Synchronize latest organization legal profile & authorized signatory credentials before validation
+    if (!isAlsm) {
       if (!contract.customer) contract.customer = {};
-      contract.customer.representativeName = dto.signerName.trim();
-      if (dto.signerTitle) contract.customer.representativeTitle = dto.signerTitle.trim();
-      if (dto.signerEmail) contract.customer.contactEmail = dto.signerEmail.trim();
-
       if (!contract.parties) contract.parties = {};
       if (!contract.parties.customer) contract.parties.customer = {};
-      contract.parties.customer.signatoryName = dto.signerName.trim();
-      contract.parties.customer.representativeName = dto.signerName.trim();
+
+      if (contract.organizationId && this.connection?.db) {
+        const orgFilterId = Types.ObjectId.isValid(contract.organizationId)
+          ? new Types.ObjectId(contract.organizationId)
+          : contract.organizationId;
+        const orgDoc = await this.connection.db.collection('organizations').findOne(
+          { _id: orgFilterId as any },
+          { projection: { name: 1, legalProfile: 1 } },
+        );
+        const orgLegal = orgDoc?.legalProfile;
+        if (orgLegal) {
+          if (!contract.customer.companyName && (orgLegal.legalCompanyName || orgDoc?.name)) {
+            contract.customer.companyName = orgLegal.legalCompanyName || orgDoc.name;
+          }
+          if (!contract.customer.taxId && orgLegal.taxId) {
+            contract.customer.taxId = orgLegal.taxId;
+          }
+          if (
+            (!contract.customer.businessAddress || contract.customer.businessAddress.trim().length < 5) &&
+            orgLegal.registeredAddress
+          ) {
+            contract.customer.businessAddress = orgLegal.registeredAddress;
+          }
+        }
+      }
+
+      if (dto.signerName) {
+        contract.customer.representativeName = dto.signerName.trim();
+        contract.parties.customer.signatoryName = dto.signerName.trim();
+        contract.parties.customer.representativeName = dto.signerName.trim();
+      }
       if (dto.signerTitle) {
+        contract.customer.representativeTitle = dto.signerTitle.trim();
         contract.parties.customer.signatoryTitle = dto.signerTitle.trim();
         contract.parties.customer.representativeTitle = dto.signerTitle.trim();
       }
-      if (dto.signerEmail) contract.parties.customer.contactEmail = dto.signerEmail.trim();
+      if (dto.signerEmail) {
+        contract.customer.contactEmail = dto.signerEmail.trim();
+        contract.parties.customer.contactEmail = dto.signerEmail.trim();
+      }
     }
 
     // Statutory Legal Data Validation before allowing electronic signature
-    const validation = EnterpriseContractValidator.validate(contract);
-    if (!validation.canIssueOfficialContract) {
-      throw new BadRequestException({
-        code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
-        message: 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
-        errors: validation.errors,
-      });
-    }
+    this.assertContractLegalReadiness(
+      contract,
+      'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
+    );
 
     const now = new Date();
     const signatureHash = createHash('sha256')
@@ -1370,6 +1499,43 @@ export class EnterpriseContractService {
 
           await this.invoicesCol.insertOne(newInvoice);
 
+          const notifications = this.getNotificationsService();
+          if (notifications) {
+            const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+            await Promise.all([
+              orgIdStr
+                ? notifications.createForOrganizationMembers({
+                    organizationId: orgIdStr,
+                    roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+                    type: 'INVOICE_ISSUED',
+                    category: 'CONTRACT_BILLING',
+                    title: 'New Invoice Issued',
+                    message: `Invoice ${invoiceNumber} for contract ${contract.contractNumber} (${total.toLocaleString()} ${contract.currency || 'VND'}) has been issued.`,
+                    resourceType: 'INVOICE',
+                    resourceId: String(newInvoice._id),
+                    actionUrl: '/billing/invoices',
+                    eventKey: `inv-issued-${String(newInvoice._id)}`,
+                    metadata: { invoiceNumber, contractNumber: contract.contractNumber, amountVnd: total },
+                  })
+                : Promise.resolve(0),
+              signerRecord.email
+                ? notifications.createForEmails({
+                    recipientEmails: [signerRecord.email],
+                    type: 'INVOICE_ISSUED',
+                    category: 'CONTRACT_BILLING',
+                    organizationId: orgIdStr,
+                    title: 'New Invoice Issued',
+                    message: `Invoice ${invoiceNumber} for contract ${contract.contractNumber} has been issued and is awaiting payment.`,
+                    resourceType: 'INVOICE',
+                    resourceId: String(newInvoice._id),
+                    actionUrl: '/billing/invoices',
+                    eventKey: `inv-issued-email-${String(newInvoice._id)}`,
+                    metadata: { invoiceNumber, contractNumber: contract.contractNumber, amountVnd: total },
+                  })
+                : Promise.resolve(0),
+            ]).catch(() => {});
+          }
+
           // Send Email Notification
           if (this.mailService && signerRecord.email) {
             const web1Url = process.env.WEB1_URL || 'http://localhost:5173';
@@ -1422,7 +1588,11 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 11. CONTRACT ACTIVATION & AUTOMATIC WEB 3 PROVISIONING (IDEMPOTENT)
   // ─────────────────────────────────────────────────────────────────────────────
-  async activateContract(contractId: string, actorUserId: string) {
+  async activateContract(
+    contractId: string,
+    actorUserId: string,
+    _actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
     await this.requirePaymentConfirmationPermission(actorUserId);
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, { force: true });
   }
@@ -2181,7 +2351,12 @@ export class EnterpriseContractService {
     dto: SubmitContractPaymentDto,
     actorUserId: string,
     userEmail?: string,
+    actorContext?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
   ) {
+    const resolvedActor = actorContext ?? (actorUserId || userEmail ? { userId: actorUserId, email: userEmail } : undefined);
+    if (!resolvedActor || (!resolvedActor.userId && !resolvedActor.email)) {
+      throw new ForbiddenException('Yêu cầu xác thực người gửi xác nhận thanh toán.');
+    }
     const query: any = {};
     if (Types.ObjectId.isValid(contractId)) {
       query.$or = [{ _id: new Types.ObjectId(contractId) }, { contractNumber: contractId }];
@@ -2248,6 +2423,10 @@ export class EnterpriseContractService {
       });
     }
 
+    if (!(await this.hasContractAccess(contract, resolvedActor))) {
+      throw new ForbiddenException('Bạn không có quyền gửi xác nhận thanh toán cho hợp đồng này.');
+    }
+
     const isCustomerSigned =
       contract.signingProcess?.customerSigningStatus === 'SIGNED' ||
       contract.status === 'SIGNED' ||
@@ -2310,7 +2489,11 @@ export class EnterpriseContractService {
     contractId: string,
     dto: ConfirmContractPaymentDto,
     adminUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
   ) {
+    if (!this.isInternalProviderActor(actor ?? { userId: adminUserId })) {
+      throw new ForbiddenException('Chỉ quản trị viên hoặc nhân sự nội bộ mới có quyền xác nhận thanh toán hợp đồng.');
+    }
     await this.requirePaymentConfirmationPermission(adminUserId);
     return this.confirmIssuedInvoicePayment(contractId, dto, adminUserId);
   }
@@ -2483,6 +2666,46 @@ export class EnterpriseContractService {
     );
 
     const updated = await this.getContractDetail(contract._id.toString());
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+      await Promise.all([
+        orgIdStr
+          ? notifications.createForOrganizationMembers({
+              organizationId: orgIdStr,
+              roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+              type: 'CONTRACT_PAYMENT_CONFIRMED',
+              category: 'CONTRACT_BILLING',
+              actorId: adminUserId,
+              title: 'Contract Payment Verified & Workspace Activated',
+              message: `Payment for contract ${contract.contractNumber} has been verified. Organization quotas are now active.`,
+              resourceType: 'CONTRACT',
+              resourceId: contract._id.toString(),
+              actionUrl: `/billing/contracts/${contract._id.toString()}`,
+              eventKey: `ctr-payment-confirmed-${contract._id.toString()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+        contract.customer?.contactEmail
+          ? notifications.createForEmails({
+              recipientEmails: [contract.customer.contactEmail],
+              type: 'CONTRACT_PAYMENT_CONFIRMED',
+              category: 'CONTRACT_BILLING',
+              organizationId: orgIdStr,
+              actorId: adminUserId,
+              title: 'Contract Payment Verified & Workspace Activated',
+              message: `Payment for contract ${contract.contractNumber} has been confirmed.`,
+              resourceType: 'CONTRACT',
+              resourceId: contract._id.toString(),
+              actionUrl: `/billing/contracts/${contract._id.toString()}`,
+              eventKey: `ctr-payment-confirmed-email-${contract._id.toString()}`,
+              metadata: { contractNumber: contract.contractNumber },
+            })
+          : Promise.resolve(0),
+      ]).catch(() => {});
+    }
+
     return {
       success: true,
       activation,
@@ -2759,7 +2982,11 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. RETRY PROVISIONING (ADMIN WEB 2)
   // ─────────────────────────────────────────────────────────────────────────────
-  async retryProvisioning(contractId: string, actorUserId: string) {
+  async retryProvisioning(
+    contractId: string,
+    actorUserId: string,
+    _actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
     await this.requirePaymentConfirmationPermission(actorUserId);
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, {
       force: true,
@@ -2900,6 +3127,30 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    const notifications = this.getNotificationsService();
+    if (notifications) {
+      const orgIdStr = contract.organizationId ? String(contract.organizationId) : undefined;
+      if (orgIdStr) {
+        await notifications
+          .createForOrganizationMembers({
+            organizationId: orgIdStr,
+            roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
+            excludeUserIds: [actorUserId],
+            type: 'CONTRACT_TERMINATED',
+            category: 'CONTRACT_BILLING',
+            actorId: actorUserId,
+            title: 'Enterprise Contract Terminated',
+            message: `Contract ${contract.contractNumber || contractId} was terminated effective ${dto.effectiveTerminationDate}.`,
+            resourceType: 'CONTRACT',
+            resourceId: contractId,
+            actionUrl: `/billing/contracts/${contractId}`,
+            eventKey: `ctr-terminated-${contractId}`,
+            metadata: { contractNumber: contract.contractNumber, reason: dto.reason },
+          })
+          .catch(() => {});
+      }
+    }
 
     return this.getContractDetail(contractId);
   }
@@ -3049,6 +3300,21 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 15. VALIDATE CONTRACT INTEGRITY & READINESS
   // ─────────────────────────────────────────────────────────────────────────────
+  private assertContractLegalReadiness(
+    contract: any,
+    customMessage = 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện.',
+  ): void {
+    const validation = EnterpriseContractValidator.validate(contract);
+    if (!validation.canIssueOfficialContract) {
+      const firstError = validation.errors[0]?.messageVi;
+      throw new BadRequestException({
+        code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
+        message: firstError ? `${customMessage} (${firstError})` : customMessage,
+        details: validation.errors,
+      });
+    }
+  }
+
   async validateContractIntegrity(contractIdOrNumber: string) {
     let contract: any = null;
     if (Types.ObjectId.isValid(contractIdOrNumber)) {

@@ -129,7 +129,13 @@ describe('TriggerAiValidationService', () => {
       promptVersion: 'semantic-bms-react-v1',
     });
     await service.execute('user-1', 'org-1', 'project-1', 'conversion-1');
-    expect(runtimeGuard.assertAvailable).toHaveBeenCalledWith(ConversionType.BMS_DSPF_TO_FRONTEND);
+    expect(runtimeGuard.assertAvailable).toHaveBeenCalledWith(
+      ConversionType.BMS_DSPF_TO_FRONTEND,
+      expect.objectContaining({
+        operation: 'BMS_VALIDATION',
+        requireOrganizationPolicy: true,
+      }),
+    );
     expect(validationRuns.createOrGetActiveAiRun).toHaveBeenCalledWith(
       expect.objectContaining({
         provider: 'openai',

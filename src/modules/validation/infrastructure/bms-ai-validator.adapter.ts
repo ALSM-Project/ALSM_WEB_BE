@@ -27,6 +27,7 @@ import { ValidationExecutionOutcome } from '../domain/validation-execution-metad
 import { withAiResponseMetadata } from '../domain/ai-response-metadata';
 import { GeminiJsonClient } from './gemini-json.client';
 import { createGeminiValidationSchema } from './gemini-validation-schema';
+import { OpenAiResponsesClient } from './openai-responses.client';
 
 export type BmsAiValidationInput = AiValidationInput;
 
@@ -59,6 +60,8 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
     private readonly config: ConfigService,
     @Optional() private readonly geminiClient: GeminiJsonClient = new GeminiJsonClient(config),
     @Optional() private readonly ruleEngine: BmsRuleValidationService = new BmsRuleValidationService(),
+    @Optional()
+    private readonly openAiClient: OpenAiResponsesClient = new OpenAiResponsesClient(config),
   ) {}
 
   getMetadata(): AiValidatorMetadata {
@@ -137,14 +140,20 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
         throw new AiValidatorError('AI_PROVIDER_REQUEST_REJECTED', 'AI provider is unsupported');
       }
 
+      const maxFindings = this.config.getOrThrow<number>('AI_MAX_FINDINGS');
       const rawFindings = validateBmsAiValidationOutput(
         response.output,
         input,
-        this.config.getOrThrow<number>('AI_MAX_FINDINGS'),
-      );
+        maxFindings,
+      ).filter((finding) => !this.isHiddenAskipBmsFinding(finding, input.sourceFiles));
 
-      // 4. Khử trùng lặp (Deduplication)
-      const deduplicated = this.deduplicateFindings(rawFindings);
+      const ruleFindings = this.runRuleEngineChecks(input);
+
+      // 4. Kết hợp kết quả AI + Rule Engine và khử trùng lặp (Deduplication)
+      const deduplicated = this.deduplicateFindings([...rawFindings, ...ruleFindings]).slice(
+        0,
+        maxFindings,
+      );
 
       return withAiResponseMetadata(
         {
@@ -218,63 +227,14 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
     signal: AbortSignal,
     model: string,
   ): Promise<BmsProviderResponse> {
-    const apiKey = this.config.get<string>('OPENAI_API_KEY');
-    if (!apiKey)
-      throw new AiValidatorError(
-        'AI_PROVIDER_AUTHENTICATION_FAILED',
-        'AI provider authentication failed',
-      );
-
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
+    const result = await this.openAiClient.generateJson({
+      model,
+      instructions: systemPrompt,
+      input: userPrompt,
       signal,
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        response_format: { type: 'json_object' },
-        temperature: 0.0,
-      }),
+      maxRetriesOverride: 0,
     });
-
-    if (!response.ok) {
-      throw new AiValidatorError(
-        response.status === 429 || response.status >= 500
-          ? 'AI_PROVIDER_UNAVAILABLE'
-          : response.status === 401 || response.status === 403
-            ? 'AI_PROVIDER_AUTHENTICATION_FAILED'
-            : 'AI_PROVIDER_REQUEST_REJECTED',
-        'AI provider request failed',
-      );
-    }
-
-    const data = await this.readResponse(response);
-    if (data?.choices?.[0]?.message?.refusal) {
-      throw new AiValidatorError(
-        'AI_PROVIDER_REFUSED',
-        'AI provider refused the validation request',
-      );
-    }
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') throw this.invalidResponse();
-    if (data?.choices?.[0]?.finish_reason && data.choices[0].finish_reason !== 'stop')
-      throw this.invalidResponse();
-
-    return { output: this.parseOutput(content), model };
-  }
-
-  private async readResponse(response: Response) {
-    try {
-      return await response.json();
-    } catch {
-      throw this.invalidResponse();
-    }
+    return { output: result.output, model };
   }
 
   private mapFindings(findings: BmsValidationFinding[]): BmsAiValidationResult['findings'] {
@@ -301,21 +261,51 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
   }
 
   /**
-   * Quy tắc Heuristic dự phòng khi AI offline hoặc tắt (hỗ trợ cả BMS và DSPF)
+   * Quy tắc Heuristic dự phòng khi AI offline hoặc kết hợp khi AI bật (hỗ trợ cả BMS và DSPF)
    */
-  private runHeuristicChecks(input: BmsAiValidationInput): BmsValidationFinding[] {
-    const sourceFile = input.sourceFiles[0];
-    const targetFile = input.targetFiles[0];
-    if (sourceFile && targetFile && this.ruleEngine) {
+  private runRuleEngineChecks(input: BmsAiValidationInput): BmsValidationFinding[] {
+    if (!this.ruleEngine) return [];
+    const findings: BmsValidationFinding[] = [];
+    for (const sourceFile of input.sourceFiles) {
+      const srcBase = sourceFile.path.replace(/^.*[/\\]/, '').replace(/\.[^/.]+$/, '').toLowerCase();
+      const targetFile =
+        input.targetFiles.find(
+          (t) =>
+            t.path.replace(/^.*[/\\]/, '').replace(/\.[^/.]+$/, '').toLowerCase() === srcBase,
+        ) ?? (input.sourceFiles.length === 1 ? input.targetFiles[0] : undefined);
+      if (!targetFile) continue;
       const res = this.ruleEngine.validate(
         { path: sourceFile.path, content: sourceFile.content },
         { path: targetFile.path, content: targetFile.content },
       );
-      if (res.findings.length > 0) {
-        return res.findings;
-      }
+      findings.push(...res.findings);
+    }
+    return findings;
+  }
+
+  private isHiddenAskipBmsFinding(
+    finding: BmsValidationFinding,
+    sourceFiles: BmsAiValidationInput['sourceFiles'],
+  ): boolean {
+    if (finding.category !== BmsValidationCategory.MISSING_FIELD) return false;
+    const srcFile =
+      sourceFiles.find((f) => f.path === finding.sourceLocation.file) ?? sourceFiles[0];
+    if (!srcFile) return false;
+    const lines = srcFile.content.split(/\r?\n/);
+    const startIdx = Math.max(0, finding.sourceLocation.startLine - 1);
+    const endIdx = Math.min(lines.length - 1, Math.max(startIdx, finding.sourceLocation.endLine + 2));
+    const windowText = lines.slice(startIdx, endIdx + 1).join(' ').toUpperCase();
+    return /\bASKIP\b/.test(windowText) && /\bDRK\b/.test(windowText) && !/\bUNPROT\b/.test(windowText);
+  }
+
+  private runHeuristicChecks(input: BmsAiValidationInput): BmsValidationFinding[] {
+    const ruleFindings = this.runRuleEngineChecks(input);
+    if (ruleFindings.length > 0) {
+      return ruleFindings;
     }
 
+    const sourceFile = input.sourceFiles[0];
+    const targetFile = input.targetFiles[0];
     const findings: BmsValidationFinding[] = [];
     const source = sourceFile?.content || '';
     const target = targetFile?.content || '';
@@ -350,15 +340,23 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
    */
   private deduplicateFindings(findings: BmsValidationFinding[]): BmsValidationFinding[] {
     const seen = new Set<string>();
+    const seenFieldSource = new Set<string>();
     return findings.filter((f) => {
-      const key = JSON.stringify([
+      const exactKey = JSON.stringify([
         f.category,
         f.fieldName.toUpperCase(),
         f.sourceLocation,
         f.targetLocation,
       ]);
-      if (seen.has(key)) return false;
-      seen.add(key);
+      const fieldSourceKey = JSON.stringify([
+        f.category,
+        f.fieldName.toUpperCase(),
+        f.sourceLocation.file,
+        f.sourceLocation.startLine,
+      ]);
+      if (seen.has(exactKey) || seenFieldSource.has(fieldSourceKey)) return false;
+      seen.add(exactKey);
+      seenFieldSource.add(fieldSourceKey);
       return true;
     });
   }

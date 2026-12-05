@@ -19,6 +19,7 @@ import {
   OrganizationInvitationDocument,
 } from '../infrastructure/organization-invitation.schema';
 import { MailService } from '../../../shared/mail/mail.service';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface OrgMemberDto {
   id: string;
@@ -70,6 +71,8 @@ export class OrganizationMembersService {
     private readonly connection: Connection,
     @Optional()
     private readonly mailService?: MailService,
+    @Optional()
+    private readonly notifications?: NotificationsService,
   ) {}
 
   /**
@@ -275,6 +278,26 @@ export class OrganizationMembersService {
       }
     }
 
+    // In-app notification when invited user already has a platform account
+    if (this.notifications && existingUser?._id) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [String(existingUser._id)],
+          type: 'ORG_INVITATION_RECEIVED',
+          category: 'ORGANIZATION',
+          organizationId: org.id,
+          actorId: userId,
+          title: 'Organization Invitation Received',
+          message: `You have been invited to join ${org.name} with the ${input.role} role.`,
+          resourceType: 'ORGANIZATION',
+          resourceId: org.id,
+          actionUrl: '/settings/team',
+          eventKey: `org-invite-${org.id}-${String(inviteDoc._id)}`,
+          metadata: { organizationName: org.name, role: input.role },
+        })
+        .catch(() => {});
+    }
+
     return {
       id: inviteDoc.id || (inviteDoc as any)._id?.toString(),
       name: inviteDoc.name || normalizedEmail.split('@')[0],
@@ -414,6 +437,29 @@ export class OrganizationMembersService {
       $or: [{ _id: targetObjId as any }, { _id: targetUserId as any }],
     });
 
+    if (this.notifications) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [targetUserId],
+          type: 'ORG_MEMBER_ROLE_UPDATED',
+          category: 'ORGANIZATION',
+          organizationId: org.id,
+          actorId: userId,
+          title: 'Organization Role Updated',
+          message: `Your role in ${org.name} was updated from ${targetMember.role} to ${newRole}.`,
+          resourceType: 'ORGANIZATION',
+          resourceId: org.id,
+          actionUrl: '/settings/team',
+          eventKey: `org-role-${org.id}-${targetUserId}-${newRole}-${Date.now()}`,
+          metadata: {
+            organizationName: org.name,
+            previousRole: targetMember.role,
+            newRole,
+          },
+        })
+        .catch(() => {});
+    }
+
     return {
       success: true,
       member: {
@@ -494,6 +540,29 @@ export class OrganizationMembersService {
       );
     }
 
+    if (this.notifications) {
+      const isRestored = newStatus === 'Active';
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [targetUserId],
+          includeLockedRecipients: true,
+          type: 'ORG_MEMBER_STATUS_CHANGED',
+          category: 'ORGANIZATION',
+          organizationId: org.id,
+          actorId: userId,
+          title: isRestored ? 'Organization Access Restored' : 'Organization Access Restricted',
+          message: isRestored
+            ? `Your member access in ${org.name} has been reactivated.`
+            : `Your account access in ${org.name} was set to ${newStatus}${reason ? `: ${reason}` : '.'}`,
+          resourceType: 'ORGANIZATION',
+          resourceId: org.id,
+          actionUrl: '/settings/team',
+          eventKey: `org-status-${org.id}-${targetUserId}-${newStatus}-${Date.now()}`,
+          metadata: { organizationName: org.name, status: newStatus },
+        })
+        .catch(() => {});
+    }
+
     return { success: true };
   }
 
@@ -535,6 +604,26 @@ export class OrganizationMembersService {
         },
       },
     );
+
+    if (this.notifications) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [targetUserId],
+          includeLockedRecipients: true,
+          type: 'ORG_ACCESS_REVOKED',
+          category: 'ORGANIZATION',
+          organizationId: org.id,
+          actorId: userId,
+          title: 'Organization Access Revoked',
+          message: `Your membership and access permissions for ${org.name} have been revoked.`,
+          resourceType: 'ORGANIZATION',
+          resourceId: org.id,
+          actionUrl: '/settings/organization',
+          eventKey: `org-remove-${org.id}-${targetUserId}-${Date.now()}`,
+          metadata: { organizationName: org.name },
+        })
+        .catch(() => {});
+    }
 
     return { success: true };
   }

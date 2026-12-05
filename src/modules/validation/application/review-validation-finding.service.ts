@@ -4,8 +4,10 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
+import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
@@ -50,18 +52,23 @@ export class ReviewValidationFindingService {
     private readonly authorization: OrganizationAuthorizationService,
     private readonly projects: ProjectService,
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
+    @Optional() private readonly projectAccess?: ConversionProjectAccessService,
   ) {}
 
   async execute(input: ReviewValidationFindingCommand): Promise<ValidationFindingRecord> {
     const organization = await this.organizationContext.resolve(
       input.userId,
       input.organizationHeader,
+      input.projectId,
     );
     this.authorization.require(organization, input.userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
+    if (this.projectAccess) {
+      await this.projectAccess.requireAssignment(input.userId, organization.id, input.projectId);
+    }
     await this.projects.getForOrganization(input.projectId, organization.id);
 
     const run = await this.validationRuns.findById(

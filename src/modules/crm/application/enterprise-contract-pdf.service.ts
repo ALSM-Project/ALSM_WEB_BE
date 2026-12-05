@@ -1,9 +1,8 @@
-import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as PDFDocModule from 'pdfkit';
-import { resolve } from 'node:path';
-import { access } from 'node:fs/promises';
-import { constants, existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolveUnicodePdfFonts } from '../../../shared/pdf/pdf-font-resolver';
 import {
   buildContractDocumentData,
   FormattedDocumentData,
@@ -27,70 +26,7 @@ export class EnterpriseContractPdfService {
   constructor(private readonly config: ConfigService) {}
 
   private async resolveFontPaths(): Promise<{ regular: string; bold: string; italic: string }> {
-    const configuredRegular = this.config.get<string>('CONTRACT_PDF_FONT_PATH')?.trim();
-    const configuredBold = this.config.get<string>('CONTRACT_PDF_FONT_BOLD_PATH')?.trim();
-    const configuredItalic = this.config.get<string>('CONTRACT_PDF_FONT_ITALIC_PATH')?.trim();
-
-    const candidateRegular = [
-      configuredRegular,
-      resolve('fonts/times.ttf'),
-      resolve('ALSM_WEB_BE/fonts/times.ttf'),
-      'C:\\Windows\\Fonts\\times.ttf',
-    ].filter(Boolean) as string[];
-
-    const candidateBold = [
-      configuredBold,
-      resolve('fonts/timesbd.ttf'),
-      resolve('ALSM_WEB_BE/fonts/timesbd.ttf'),
-      'C:\\Windows\\Fonts\\timesbd.ttf',
-    ].filter(Boolean) as string[];
-
-    const candidateItalic = [
-      configuredItalic,
-      resolve('fonts/timesi.ttf'),
-      resolve('ALSM_WEB_BE/fonts/timesi.ttf'),
-      'C:\\Windows\\Fonts\\timesi.ttf',
-    ].filter(Boolean) as string[];
-
-    let regular = '';
-    for (const p of candidateRegular) {
-      try {
-        await access(p, constants.R_OK);
-        regular = p;
-        break;
-      } catch {}
-    }
-
-    let bold = '';
-    for (const p of candidateBold) {
-      try {
-        await access(p, constants.R_OK);
-        bold = p;
-        break;
-      } catch {}
-    }
-
-    let italic = '';
-    for (const p of candidateItalic) {
-      try {
-        await access(p, constants.R_OK);
-        italic = p;
-        break;
-      } catch {}
-    }
-
-    if (!regular) {
-      throw new ServiceUnavailableException({
-        code: 'CONTRACT_PDF_FONT_UNAVAILABLE',
-        message: 'Vietnamese Unicode TrueType font (Times New Roman) is not available on the server.',
-      });
-    }
-
-    return {
-      regular,
-      bold: bold || regular,
-      italic: italic || regular,
-    };
+    return resolveUnicodePdfFonts(this.config);
   }
 
   /**

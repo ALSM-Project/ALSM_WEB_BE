@@ -4,6 +4,8 @@ import { CustomerMeetingsService } from './modules/meetings/application/customer
 import { MeetingRequestController } from './modules/meetings/presentation/meeting-request.controller';
 import { TaxLookupController } from './modules/organizations/presentation/tax-lookup.controller';
 import { OrganizationMembersController } from './modules/organizations/presentation/organization-members.controller';
+import { OrganizationAiPolicyController } from './modules/organizations/presentation/organization-ai-policy.controller';
+import { OrganizationAiPolicyService } from './modules/organizations/application/organization-ai-policy.service';
 import { OrganizationLegalProfileService } from './modules/organizations/application/organization-legal-profile.service';
 import { OrganizationMembersService } from './modules/organizations/application/organization-members.service';
 import {
@@ -230,6 +232,10 @@ import {
   ValidationFindingSchema,
 } from './modules/validation/infrastructure/validation-finding.schema';
 import {
+  AiFixSuggestion,
+  AiFixSuggestionSchema,
+} from './modules/validation/infrastructure/ai-fix-suggestion.schema';
+import {
   ScreenDocument,
   ScreenSchema as ConversionScreenSchema,
 } from './modules/conversions/infrastructure/screen.schema';
@@ -269,6 +275,13 @@ import { TriggerAiValidationService } from './modules/validation/application/tri
 import { ReconcileValidationRunService } from './modules/validation/application/reconcile-validation-run.service';
 import { ReviewValidationFindingService } from './modules/validation/application/review-validation-finding.service';
 import { ApplyAiFixService } from './modules/validation/application/apply-ai-fix.service';
+import { AiSuggestedFixService } from './modules/validation/application/ai-suggested-fix.service';
+import { AiSecurityGatewayService } from './modules/validation/application/ai-security-gateway.service';
+import { ContextMinimizationService } from './modules/validation/application/context-minimization.service';
+import { UniversalAiSanitizerService } from './modules/validation/application/universal-ai-sanitizer.service';
+import { OpenAiResponsesClient } from './modules/validation/infrastructure/openai-responses.client';
+import { AI_FIX_SUGGESTION_REPOSITORY } from './modules/validation/domain/ai-fix-suggestion.repository';
+import { MongoAiFixSuggestionRepository } from './modules/validation/infrastructure/mongo-ai-fix-suggestion.repository';
 import { VALIDATION_QUEUE } from './modules/validation/domain/validation-queue.port';
 import { BullMqValidationQueue } from './modules/validation/infrastructure/bullmq-validation.queue';
 import { ValidationWorkerRunner } from './modules/validation/infrastructure/validation-worker.runner';
@@ -457,6 +470,28 @@ import { PendingPaymentCheckJob } from './modules/billing/application/pending-pa
 import { SystemNotification, SystemNotificationSchema } from './modules/notifications/notification.schema';
 import { NotificationsController } from './modules/notifications/notifications.controller';
 import { NotificationsService } from './modules/notifications/notifications.service';
+import {
+  BullMqDataMigrationQueue,
+  CobolCopybookParserService,
+  DATA_MIGRATION_DATASET_REPOSITORY,
+  DATA_MIGRATION_JOB_REPOSITORY,
+  DATA_MIGRATION_QUEUE,
+  DataMigrationController,
+  DataMigrationDatasetDocument,
+  DataMigrationDatasetSchema,
+  DataMigrationJobDocument,
+  DataMigrationJobSchema,
+  DataMigrationProjectStateDocument,
+  DataMigrationProjectStateSchema,
+  DataMigrationService,
+  DataMigrationTransformerService,
+  DataMigrationWorkerRunner,
+  MongoDataMigrationDatasetRepository,
+  MongoDataMigrationJobRepository,
+  PostgresImportReconcileService,
+  RecordParserValidatorService,
+  TargetSchemaIntrospectorService,
+} from './modules/data-migration';
 
 @Module({
   imports: [
@@ -510,6 +545,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
       { name: Screen.name, schema: ScreenSchema },
       { name: ValidationRun.name, schema: ValidationRunSchema },
       { name: ValidationFinding.name, schema: ValidationFindingSchema },
+      { name: AiFixSuggestion.name, schema: AiFixSuggestionSchema },
       { name: LegacyValidationRun.name, schema: LegacyValidationRunSchema },
       { name: LegacyValidationFinding.name, schema: LegacyValidationFindingSchema },
       { name: QuoteRequest.name, schema: QuoteRequestSchema },
@@ -518,6 +554,9 @@ import { NotificationsService } from './modules/notifications/notifications.serv
       { name: SupportPatch.name, schema: SupportPatchSchema },
       { name: SystemNotification.name, schema: SystemNotificationSchema },
       { name: OffboardingRequest.name, schema: OffboardingRequestSchema },
+      { name: DataMigrationDatasetDocument.name, schema: DataMigrationDatasetSchema },
+      { name: DataMigrationJobDocument.name, schema: DataMigrationJobSchema },
+      { name: DataMigrationProjectStateDocument.name, schema: DataMigrationProjectStateSchema },
     ]),
     RbacModule,
     MenuModule,
@@ -557,6 +596,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     MeetingRequestController,
     TaxLookupController,
     OrganizationMembersController,
+    OrganizationAiPolicyController,
     OrganizationUsageController,
     LeadController,
     PartnerController,
@@ -572,6 +612,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     HealthController,
     BillingController,
     PaymentController,
+    DataMigrationController,
   ],
   providers: [
     { provide: LEAD_REPOSITORY, useClass: MongoLeadRepository },
@@ -780,6 +821,13 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     ReconcileValidationRunService,
     ReviewValidationFindingService,
     ApplyAiFixService,
+    UniversalAiSanitizerService,
+    ContextMinimizationService,
+    OpenAiResponsesClient,
+    AiSecurityGatewayService,
+    AiSuggestedFixService,
+    MongoAiFixSuggestionRepository,
+    { provide: AI_FIX_SUGGESTION_REPOSITORY, useExisting: MongoAiFixSuggestionRepository },
     ValidationWorkerRunner,
     FakeAiValidatorAdapter,
     OpenAiValidatorAdapter,
@@ -845,6 +893,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     { provide: TAX_LOOKUP_PROVIDER, useClass: TaxIdLookupAdapter },
     OrganizationLegalProfileService,
     OrganizationMembersService,
+    OrganizationAiPolicyService,
     { provide: UC58_LEAD_REPOSITORY, useClass: MongoUc58LeadRepository },
     {
       provide: SEND_QUOTE_UNIT_OF_WORK,
@@ -883,8 +932,20 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     PhoneVerificationService,
     MongoQuoteRequestRepository,
     { provide: QUOTE_REQUEST_REPOSITORY, useClass: MongoQuoteRequestRepository },
+    CobolCopybookParserService,
+    TargetSchemaIntrospectorService,
+    RecordParserValidatorService,
+    DataMigrationTransformerService,
+    PostgresImportReconcileService,
+    DataMigrationService,
+    DataMigrationWorkerRunner,
+    MongoDataMigrationDatasetRepository,
+    MongoDataMigrationJobRepository,
+    { provide: DATA_MIGRATION_DATASET_REPOSITORY, useExisting: MongoDataMigrationDatasetRepository },
+    { provide: DATA_MIGRATION_JOB_REPOSITORY, useExisting: MongoDataMigrationJobRepository },
+    { provide: DATA_MIGRATION_QUEUE, useClass: BullMqDataMigrationQueue },
   ],
-  exports: [ConversionWorkerRunner, ValidationWorkerRunner],
+  exports: [ConversionWorkerRunner, ValidationWorkerRunner, DataMigrationWorkerRunner],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {

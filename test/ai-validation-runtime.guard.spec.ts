@@ -69,6 +69,17 @@ describe('AiValidationRuntimeGuard', () => {
     );
   });
 
+  it('rejects unapproved provider privacy tier fail-closed', () => {
+    const guard = new AiValidationRuntimeGuard(
+      configuration(true, 'openai', false),
+      validator as unknown as AiValidatorPort,
+      bmsValidator as unknown as AiValidatorPort,
+    );
+    expect(() => guard.assertAvailable()).toThrow(
+      'External AI provider privacy tier is not approved',
+    );
+  });
+
   it.each(['openai', 'gemini'])('allows matching real provider metadata for %s', (provider) => {
     const metadata = { provider, model: 'test-model', promptVersion: 'semantic-cobol-java-v1' };
     validator.getMetadata.mockReturnValue(metadata);
@@ -81,10 +92,15 @@ describe('AiValidationRuntimeGuard', () => {
   });
 });
 
-function configuration(enabled: boolean, provider: string): ConfigService {
+function configuration(
+  enabled: boolean,
+  provider: string,
+  privacyApproved = true,
+): ConfigService {
   const values: Record<string, unknown> = {
     AI_VALIDATION_ENABLED: enabled,
     AI_PROVIDER: provider,
+    AI_PROVIDER_PRIVACY_APPROVED: privacyApproved,
   };
   return {
     get: jest.fn((key: string) => values[key]),

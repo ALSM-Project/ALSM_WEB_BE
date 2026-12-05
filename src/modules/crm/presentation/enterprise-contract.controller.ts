@@ -218,7 +218,12 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() dto: SubmitContractPaymentDto,
   ) {
-    return this.contractService.submitContractPayment(id, dto, user.userId, user.email);
+    return this.contractService.submitContractPayment(id, dto, user.userId, user.email, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/confirm-payment')
@@ -229,7 +234,12 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() dto: ConfirmContractPaymentDto,
   ) {
-    return this.contractService.confirmContractPayment(id, dto, user.userId);
+    return this.contractService.confirmContractPayment(id, dto, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/retry-provisioning')
@@ -237,7 +247,12 @@ export class EnterpriseContractController {
   @ApiOperation({ summary: 'Retry Web 3 provisioning safely and idempotently' })
   async retryProvisioning(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
     const actorId = user?.userId || 'ADMIN';
-    return this.contractService.retryProvisioning(id, actorId);
+    return this.contractService.retryProvisioning(id, actorId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/sign')
@@ -262,7 +277,12 @@ export class EnterpriseContractController {
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Activate fully-signed contract: auto-provisions quota and project' })
   async activateContract(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
-    return this.contractService.activateContract(id, user.userId);
+    return this.contractService.activateContract(id, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/amend')

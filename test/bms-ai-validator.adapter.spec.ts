@@ -53,7 +53,10 @@ describe('BmsAiValidatorAdapter (mock HTTP only)', () => {
   function openAi(content: unknown) {
     return {
       ok: true,
-      json: async () => ({ choices: [{ message: { content: JSON.stringify(content) } }] }),
+      json: async () => ({
+        status: 'completed',
+        output_text: JSON.stringify(content),
+      }),
     };
   }
 
@@ -89,14 +92,17 @@ describe('BmsAiValidatorAdapter (mock HTTP only)', () => {
   it('attributes malformed JSON and refusal separately from provider availability', async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ choices: [{ message: { content: '{' } }] }),
+      json: async () => ({ status: 'completed', output_text: '{' }),
     });
     expect(
       (await new BmsAiValidatorAdapter(config).validate(input)).execution?.providerFailureCode,
     ).toBe('AI_PROVIDER_RESPONSE_INVALID');
     fetchMock.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ choices: [{ message: { refusal: 'Refused' } }] }),
+      json: async () => ({
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'Refused' }] }],
+      }),
     });
     expect(
       (await new BmsAiValidatorAdapter(config).validate(input)).execution?.providerFailureCode,
@@ -229,11 +235,15 @@ describe('BmsAiValidatorAdapter (mock HTTP only)', () => {
     });
     await new BmsAiValidatorAdapter(config).validate(prepared.input);
     const request = JSON.parse(fetchMock.mock.calls[0][1].body as string);
-    const transmitted = JSON.parse(request.messages[1].content);
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.openai.com/v1/responses');
+    expect(request.store).toBe(false);
+    expect(request.tools).toEqual([]);
+    expect(request.tool_choice).toBe('none');
+    const transmitted = JSON.parse(request.input);
     expect(transmitted.sourceFiles[0].numberedContent).toBe(prepared.input.sourceFiles[0].content);
     expect(transmitted.targetFiles).toHaveLength(1);
     expect(JSON.stringify(request)).not.toMatch(/private-fixture|person@example.test|exclude-me/);
-    expect(request.messages[0].content).toContain('BMS / AS400 DSPF');
+    expect(request.instructions).toContain('BMS / AS400 DSPF');
   });
 
   it('keeps Gemini credentials out of URLs and sends the domain schema', async () => {

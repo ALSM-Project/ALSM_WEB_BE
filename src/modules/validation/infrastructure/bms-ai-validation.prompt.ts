@@ -88,6 +88,9 @@ Expected JSON finding:
 
 === STRICT CONSTRAINTS ===
 - Do NOT hallucinate. Only report errors that are directly provable from the provided code.
+- Check EVERY visible (non-DRK) DFHMDF label/field against the ENTIRE target React JSX body before reporting any MISSING_FIELD. Never claim the entire component JSX is missing when JSX layout tags are present; report ONLY the specific missing DFHMDF field/label (e.g. a deleted <span> or <input>).
+- Do NOT flag hidden BMS fields with ATTRB=(ASKIP,DRK) (such as FKEY05/FKEY12 dark placeholders), repeating fields intentionally grouped into a JSX <table>, or decorative divider lines (e.g. '---', '***').
+- For every finding, provide an actionable JSX snippet wrapped in backticks (e.g. \`<span style={{ gridRow: R, gridColumn: 'C / span L' }}>Label</span>\`) in "suggestion", and set targetLocation to the exact JSX line (or nearest JSX sibling container line inside return (...), never import lines unless imports themselves are broken).
 - If the conversion is clean, return an empty array {"findings": []}.
 - Line numbers MUST reference the exact numbered prefixes in the provided code.
 - Output MUST be valid JSON conforming strictly to the requested schema. No markdown formatting outside the JSON block.`;

@@ -1,6 +1,11 @@
 import { createHash } from 'crypto';
-import { HttpException, Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConversionType } from '../../projects/domain/project.types';
+import {
+  ORGANIZATION_REPOSITORY,
+  OrganizationRepository,
+} from '../../organizations/domain/organization.repository';
+import { AiSecurityGatewayService } from './ai-security-gateway.service';
 import { AiValidationRuntimeGuard } from './ai-validation-runtime.guard';
 import { BuildValidationContextService } from './build-validation-context.service';
 import { PrepareAiValidationContextService } from './prepare-ai-validation-context.service';
@@ -32,6 +37,7 @@ import {
   ValidationExecutionMetadata,
   ValidationExecutionOutcome,
 } from '../domain/validation-execution-metadata';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface ExecuteAiValidationInput {
   validationRunId: string;
@@ -58,6 +64,11 @@ export class ExecuteAiValidationService {
     private readonly validationRuns: ValidationRunRepository,
     @Inject(VALIDATION_FINDING_REPOSITORY)
     private readonly validationFindings: ValidationFindingRepository,
+    @Optional() private readonly gateway?: AiSecurityGatewayService,
+    @Optional()
+    @Inject(ORGANIZATION_REPOSITORY)
+    private readonly organizations?: OrganizationRepository,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   async execute(input: ExecuteAiValidationInput): Promise<ExecuteAiValidationResult> {
@@ -83,7 +94,9 @@ export class ExecuteAiValidationService {
         );
       }
 
-      const context = await this.buildContext.execute(input);
+      const context = await this.buildContext.execute(
+        run.targetFilePath ? { ...input, targetFilePath: run.targetFilePath } : input,
+      );
       if (
         context.conversionType !== ConversionType.COBOL_TO_JAVA &&
         context.conversionType !== ConversionType.BMS_DSPF_TO_FRONTEND &&
@@ -96,9 +109,34 @@ export class ExecuteAiValidationService {
         );
       }
 
-      const metadata = this.runtimeGuard.assertAvailable(context.conversionType);
+      const operation =
+        context.conversionType === ConversionType.BMS_DSPF_TO_FRONTEND ||
+        context.conversionType === ConversionType.BMS_DSPF_TO_REACT
+          ? 'BMS_VALIDATION'
+          : 'COBOL_VALIDATION';
+      const liveOrg = this.organizations
+        ? await this.organizations.findById(context.organizationId)
+        : undefined;
+
+      const metadata = this.gateway
+        ? await this.gateway.assertPolicyAndRateLimit({
+            organizationId: context.organizationId,
+            organization: liveOrg,
+            projectId: context.projectId,
+            conversionJobId: context.conversionJobId,
+            conversionType: context.conversionType,
+            operation,
+          })
+        : this.runtimeGuard.assertAvailable(
+            context.conversionType,
+            liveOrg !== undefined
+              ? { operation, organization: liveOrg, requireOrganizationPolicy: true }
+              : undefined,
+          );
       this.requireStableProvider(run, metadata);
-      const prepared = this.prepareContext.execute(context);
+      const prepared = this.gateway
+        ? await this.gateway.prepareValidationPayload(context)
+        : this.prepareContext.execute(context);
       const validator =
         context.conversionType === ConversionType.BMS_DSPF_TO_FRONTEND ||
         context.conversionType === ConversionType.BMS_DSPF_TO_REACT
@@ -116,7 +154,17 @@ export class ExecuteAiValidationService {
           false,
         );
       }
-      const result = await validator.validate(prepared.input);
+      const result = this.gateway
+        ? await this.gateway.executeValidation({
+            validator,
+            prepared,
+            organizationId: context.organizationId,
+            organization: liveOrg,
+            projectId: context.projectId,
+            conversionJobId: context.conversionJobId,
+            conversionType: context.conversionType,
+          })
+        : await validator.validate(prepared.input);
       const execution = result.execution ?? {
         outcome: ValidationExecutionOutcome.AI_COMPLETED,
         provider: metadata.provider,
@@ -169,9 +217,37 @@ export class ExecuteAiValidationService {
         selectedFileCount: prepared.selectedFileCount,
         inputCharacterCount: prepared.inputCharacterCount,
       };
+      const finalCount = await this.reconcileRun.execute(persistedRun);
+      if (this.notifications && run.organizationId) {
+        await this.notifications
+          .createForOrganizationMembers({
+            organizationId: run.organizationId,
+            roles: ['OWNER', 'ADMIN', 'MEMBER'],
+            type: finalCount > 0 ? 'VALIDATION_FINDINGS_READY' : 'VALIDATION_COMPLETED',
+            category: 'MODERNIZATION',
+            title:
+              finalCount > 0
+                ? 'AI Validation Findings Ready for Review'
+                : 'AI Validation Completed',
+            message:
+              finalCount > 0
+                ? `AI validation detected ${finalCount} finding${finalCount === 1 ? '' : 's'} awaiting your review.`
+                : 'AI validation completed with 0 issues detected.',
+            resourceType: 'VALIDATION_RUN',
+            resourceId: run.id,
+            actionUrl: `/projects/${run.projectId}/screens/${run.screenId || ''}/review`,
+            eventKey: `validation-completed-${run.id}`,
+            metadata: {
+              projectId: run.projectId,
+              screenId: run.screenId,
+              findingCount: finalCount,
+            },
+          })
+          .catch(() => {});
+      }
       return {
         validationRunId: run.id,
-        findingCount: await this.reconcileRun.execute(persistedRun),
+        findingCount: finalCount,
       };
     } catch (error) {
       throw this.toExecutionError(error);
