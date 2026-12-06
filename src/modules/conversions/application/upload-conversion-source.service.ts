@@ -92,7 +92,7 @@ export class UploadConversionSourceService {
     if (uploads.length > maxFilesAllowed) {
       throw new BadRequestException({
         code: 'MAX_FILES_EXCEEDED',
-        message: `Số lượng file tải lên (${uploads.length}) vượt quá giới hạn tối đa cho phép (${maxFilesAllowed} file). Vui lòng chọn chính xác thư mục chứa mã nguồn hoặc nén thành file .zip.`,
+        message: `Number of uploaded files (${uploads.length}) exceeds the maximum allowed limit (${maxFilesAllowed} files). Please select the exact source code directory or compress them into a .zip archive.`,
       });
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
@@ -203,7 +203,7 @@ export class UploadConversionSourceService {
       if (namesSeen.has(key)) {
         throw new BadRequestException({
           code: 'DUPLICATE_FILE_NAME',
-          message: `Phát hiện hai file trùng tên "${file.originalname}" trong danh sách tải lên (thường do nằm ở các thư mục con khác nhau). ALSM lưu trữ mã nguồn theo tên file để phân tích liên kết. Vui lòng chọn trực tiếp thư mục mã nguồn (ví dụ: app/cbl, app/cpy hoặc app/bms) hoặc loại bỏ file trùng lặp.`,
+          message: `Duplicate file name "${file.originalname}" detected in the upload list (typically from different subdirectories). ALSM stores source files by name for dependency analysis. Please select the source directory directly (e.g., app/cbl, app/cpy, or app/bms) or remove duplicate files.`,
         });
       }
       namesSeen.set(key, file.originalname);

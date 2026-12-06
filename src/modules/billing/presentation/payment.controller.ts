@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -24,9 +25,12 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
+import { PermissionsGuard } from '../../../shared/security/permissions.guard';
+import { RequireAnyPermissions } from '../../../shared/security/require-permissions.decorator';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { PaymentService } from '../application/payment.service';
+import { BillingCycle, PLAN_CATALOGUE, PlanTier } from '../domain/billing.types';
 import {
   CassoTransaction,
   CassoWebhookPayload,
@@ -55,7 +59,8 @@ export class PaymentController {
   }
 
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequireAnyPermissions('revenue.view', 'organizations.manage')
   @Put('bank-config')
   @ApiOperation({
     summary: 'Update active payment bank configuration',
@@ -92,7 +97,17 @@ export class PaymentController {
     description: 'Missing or invalid authentication token',
   })
   async createPayment(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreatePaymentDto) {
-    const amountVnd = dto.amountVnd || (dto.billingCycle === 'ANNUAL' ? 14990000 : 1499000);
+    const plan = PLAN_CATALOGUE.find((p) => p.tier === dto.planTier);
+    const amountVnd = plan
+      ? dto.billingCycle === BillingCycle.ANNUAL
+        ? plan.annualPriceVnd * 12
+        : plan.monthlyPriceVnd
+      : 0;
+    if (!plan || amountVnd <= 0) {
+      throw new BadRequestException(
+        `Plan tier '${dto.planTier}' requires an Enterprise contract instead of direct self-service checkout`,
+      );
+    }
     return this.paymentService.createQRPayment(
       user.userId,
       (user as AuthenticatedUser & { organizationId?: string }).organizationId || user.userId,
@@ -126,8 +141,11 @@ export class PaymentController {
     description: 'Missing or invalid authentication token',
   })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Payment order not found' })
-  async getPaymentStatus(@Param('paymentId') paymentId: string) {
-    return this.paymentService.getPaymentStatus(paymentId);
+  async getPaymentStatus(
+    @Param('paymentId') paymentId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.paymentService.getPaymentStatus(paymentId, user.userId, user.isPlatformAdmin);
   }
 
   // ─── Casso Webhook (Public) ──────────────────────────────
@@ -203,6 +221,9 @@ export class PaymentController {
     return { success: true, ...result };
   }
 
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequireAnyPermissions('revenue.view', 'organizations.manage')
   @Get('/webhook/casso/logs')
   @ApiOperation({ summary: 'Get recent Casso webhook audit logs' })
   async getCassoWebhookLogs() {

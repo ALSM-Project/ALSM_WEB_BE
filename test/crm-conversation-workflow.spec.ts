@@ -14,6 +14,7 @@ describe('CrmConversationService - Convert to Lead and CRM Workflow', () => {
       findById: jest.fn(),
       find: jest.fn(),
       updateOne: jest.fn(),
+      updateMany: jest.fn(),
       create: jest.fn(),
     };
 
@@ -165,5 +166,104 @@ describe('CrmConversationService - Convert to Lead and CRM Workflow', () => {
     expect(mockConv.leadId).toEqual(mockExistingLead._id);
     expect(mockExistingLead.interactions.length).toBe(1);
     expect(mockExistingLead.save).toHaveBeenCalled();
+  });
+
+  it('should prune dangling leadId references in listConversations when Lead was deleted', async () => {
+    const staleConvId = new Types.ObjectId();
+    const validConvId = new Types.ObjectId();
+    const deletedLeadId = new Types.ObjectId();
+    const validLeadId = new Types.ObjectId();
+
+    mockConversationModel.find.mockReturnValue({
+      sort: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue([
+          { _id: staleConvId, title: 'Deleted Lead Conv', status: 'OPEN', channel: 'PORTAL', customerEmail: 'a@example.com', leadId: deletedLeadId },
+          { _id: validConvId, title: 'Active Lead Conv', status: 'IN_PROGRESS', channel: 'PORTAL', customerEmail: 'b@example.com', leadId: validLeadId },
+        ]),
+      }),
+    });
+
+    mockLeadModel.find.mockReturnValue({
+      select: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue([{ _id: validLeadId }]),
+      }),
+    });
+
+    const items = await service.listConversations({});
+    expect(items[0].leadId).toBeUndefined();
+    expect(items[1].leadId).toBe(validLeadId.toString());
+    expect(mockConversationModel.updateMany).toHaveBeenCalledWith(
+      { _id: { $in: [staleConvId] } },
+      { $unset: { leadId: '' } },
+    );
+  });
+
+  it('should allow re-converting a conversation when its previous Lead was deleted', async () => {
+    const convId = new Types.ObjectId().toString();
+    const deletedLeadId = new Types.ObjectId();
+    const newLeadId = new Types.ObjectId();
+    const mockConv: any = {
+      _id: new Types.ObjectId(convId),
+      title: 'Reopened Conversation',
+      customerName: 'Huong Vi',
+      customerEmail: 'huongvi114@gmail.com',
+      companyName: 'Client Workspace',
+      status: ConversationStatus.OPEN,
+      leadId: deletedLeadId,
+      set: jest.fn((key: string, val: any) => {
+        mockConv[key] = val;
+      }),
+      save: jest.fn().mockResolvedValue(true),
+    };
+
+    mockConversationModel.findById.mockResolvedValue(mockConv);
+    mockLeadModel.findById.mockResolvedValue(null);
+    mockLeadModel.create.mockResolvedValue({
+      _id: newLeadId,
+      title: 'Client Workspace - Modernization Deal',
+      stage: 'NEW',
+      dealValue: 0,
+      contactEmail: 'huongvi114@gmail.com',
+      contactName: 'Huong Vi',
+      company: 'Client Workspace',
+    });
+
+    const result = await service.convertToLead('user-123', 'sales@alsm.io', 'Alex', convId, {});
+    expect(result.success).toBe(true);
+    expect(result.leadId).toBe(newLeadId.toString());
+    expect(mockConv.set).toHaveBeenCalledWith('leadId', undefined);
+    expect(mockConv.leadId).toEqual(newLeadId);
+  });
+
+  it('should report isLinked=false in checkLeadStatus when linked Lead no longer exists', async () => {
+    const convId = new Types.ObjectId();
+    const deletedLeadId = new Types.ObjectId();
+
+    mockConversationModel.findById.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({
+        _id: convId,
+        customerEmail: 'huongvi114@gmail.com',
+        companyName: 'Client Workspace',
+        leadId: deletedLeadId,
+      }),
+    });
+    mockLeadModel.findById.mockReturnValue({
+      lean: jest.fn().mockResolvedValue(null),
+    });
+    mockLeadModel.find.mockReturnValue({
+      sort: jest.fn().mockReturnValue({
+        limit: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue([]),
+        }),
+      }),
+    });
+
+    const status = await service.checkLeadStatus(convId.toString());
+    expect(status.isLinked).toBe(false);
+    expect(status.leadId).toBeUndefined();
+    expect(mockConversationModel.updateOne).toHaveBeenCalledWith(
+      { _id: convId },
+      { $unset: { leadId: '' } },
+    );
   });
 });

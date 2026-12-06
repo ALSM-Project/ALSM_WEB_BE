@@ -43,7 +43,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
     const values =
       typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
     const messages = isPayloadTooLarge
-      ? 'Dung lượng dữ liệu hoặc hình ảnh vượt quá giới hạn cho phép (tối đa 10MB).'
+      ? 'Payload or image size exceeds the maximum allowed limit (10MB).'
       : values.message;
 
     response.status(statusCode).json({
@@ -55,7 +55,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
           : statusCode === 400
             ? 'Request validation failed'
             : isPayloadTooLarge
-              ? 'Dung lượng dữ liệu hoặc hình ảnh vượt quá giới hạn cho phép (tối đa 10MB).'
+              ? 'Payload or image size exceeds the maximum allowed limit (10MB).'
               : 'An unexpected error occurred',
       details: Array.isArray(messages) ? messages : (values.details ?? []),
       requestId: request.requestId,

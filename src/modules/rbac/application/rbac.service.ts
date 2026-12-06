@@ -157,6 +157,13 @@ export class RbacService {
       throw new NotFoundException({ code: 'ROLE_NOT_FOUND', message: `Role '${id}' not found` });
     }
     const resolvedRoleId = role.id;
+    const protectedCoreAdminRoles = new Set(['ADMIN', 'SYSTEM_ADMIN', 'PLATFORM_ADMIN']);
+    if (protectedCoreAdminRoles.has(resolvedRoleId.toUpperCase())) {
+      throw new ForbiddenException({
+        code: 'CANNOT_DELETE_SYSTEM_ROLE',
+        message: `Core system administrator role '${resolvedRoleId}' cannot be deleted`,
+      });
+    }
     if (!force) {
       if (role.isSystem) {
         throw new ForbiddenException({
@@ -307,6 +314,16 @@ export class RbacService {
     const resolvedRoleId = role.id;
 
     const uniqueKeys = Array.from(new Set(permissionKeys));
+    if (['ADMIN', 'SYSTEM_ADMIN', 'PLATFORM_ADMIN'].includes(resolvedRoleId.toUpperCase())) {
+      const requiredAdminRecoveryPerms = ['roles.view', 'roles.manage', 'permissions.view', 'users.view', 'users.manage'];
+      const missingCorePerms = requiredAdminRecoveryPerms.filter((key) => !uniqueKeys.includes(key));
+      if (missingCorePerms.length > 0) {
+        throw new ForbiddenException({
+          code: 'CANNOT_STRIP_CORE_ADMIN_PERMISSIONS',
+          message: `Cannot remove core administrative permissions from '${resolvedRoleId}': ${missingCorePerms.join(', ')}`,
+        });
+      }
+    }
 
     if (uniqueKeys.length > 0) {
       const validPerms = await this.rbacRepo.findValidPermissions(uniqueKeys);

@@ -38,6 +38,10 @@ import { CreateEnterpriseOrganizationDto } from '../presentation/dto/create-ente
 import { PasswordReset, PasswordResetDocument } from '../../auth/infrastructure/password-reset.schema';
 import { Role, RoleDocument } from '../../rbac/infrastructure/schemas/role.schema';
 import { UserRole, UserRoleDocument } from '../../rbac/infrastructure/schemas/user-role.schema';
+import {
+  TemporaryRole,
+  TemporaryRoleDocument,
+} from '../../rbac/infrastructure/schemas/temporary-role.schema';
 import { EMAIL_PORT, EmailPort } from '../../auth/domain/email.port';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { CreateEngagementTypeDto } from '../presentation/dto/create-engagement-type.dto';
@@ -68,6 +72,7 @@ export class PlatformAdminService {
     @Optional() @InjectModel(UserRole.name) private readonly userRoleModel?: Model<UserRoleDocument>,
     @Optional() @Inject(EMAIL_PORT) private readonly email?: EmailPort,
     @Optional() @InjectConnection() private readonly connection?: Connection,
+    @Optional() @InjectModel(TemporaryRole.name) private readonly tempRoleModel?: Model<TemporaryRoleDocument>,
   ) {}
 
   // ─── 3.13.1 View All Organisations ──────────────────────────────
@@ -1165,23 +1170,51 @@ export class PlatformAdminService {
   }
 
   async offboardUser(actorUserId: string, targetUserId: string, transferToUserId?: string) {
+    if (actorUserId === targetUserId) {
+      throw new BadRequestException('You cannot offboard your own account');
+    }
     const user = await this.userModel.findById(toValidObjectId(targetUserId)).exec();
     if (!user) throw new NotFoundException('Target user not found');
+    if (!user.isActive) {
+      throw new BadRequestException('Target user is already offboarded or inactive');
+    }
 
+    const now = new Date();
     if (transferToUserId) {
+      if (transferToUserId === targetUserId) {
+        throw new BadRequestException('Transfer target cannot be the departing user');
+      }
       const recipient = await this.userModel.findById(toValidObjectId(transferToUserId)).exec();
-      if (!recipient || !recipient.isActive) {
-        throw new BadRequestException('Transfer target user is invalid or inactive');
+      if (!recipient || !recipient.isActive || recipient.isLocked) {
+        throw new BadRequestException('Transfer target user is invalid, inactive, or locked');
       }
 
-      // Reassign all projects
-      await this.projectModel.updateMany(
-        {
-          $or: [{ assignedTeamLeadId: user._id }, { createdBy: user._id }],
-          deletedAt: { $exists: false },
-        },
-        { $set: { assignedTeamLeadId: recipient._id, createdBy: recipient._id } },
-      );
+      const recipientName = recipient.fullName || recipient.email;
+      await Promise.all([
+        this.projectModel.updateMany(
+          {
+            $or: [{ assignedTeamLeadId: user._id }, { createdBy: user._id }],
+            deletedAt: { $exists: false },
+          },
+          { $set: { assignedTeamLeadId: recipient._id, createdBy: recipient._id } },
+        ),
+        this.projectModel.updateMany(
+          {
+            assignedStaffId: user._id,
+            deletedAt: { $exists: false },
+          },
+          {
+            $set: {
+              assignedStaffId: recipient._id,
+              assignedStaffName: recipientName,
+              staffAssignedBy: Types.ObjectId.isValid(actorUserId)
+                ? new Types.ObjectId(actorUserId)
+                : undefined,
+              staffAssignedAt: now,
+            },
+          },
+        ),
+      ]);
 
       await this.audit.append({
         actorUserId,
@@ -1191,14 +1224,50 @@ export class PlatformAdminService {
       });
     }
 
-    // Invalidate active sessions
-    await this.sessionModel.updateMany(
-      { userId: user._id, revokedAt: { $exists: false } },
-      { $set: { revokedAt: new Date() } },
-    );
+    // Invalidate active sessions, RBAC roles, temporary roles, and MFA credentials
+    await Promise.all([
+      this.sessionModel.updateMany(
+        { userId: user._id, revokedAt: { $exists: false } },
+        { $set: { revokedAt: now } },
+      ),
+      typeof this.userRoleModel?.deleteMany === 'function'
+        ? this.userRoleModel.deleteMany({ userId: user.id }).exec()
+        : Promise.resolve(),
+      typeof this.tempRoleModel?.updateMany === 'function'
+        ? this.tempRoleModel
+            .updateMany(
+              { userId: user._id, $or: [{ status: 'ACTIVE' }, { requestStatus: 'PENDING' }] },
+              {
+                $set: {
+                  status: 'REVOKED',
+                  requestStatus: 'REJECTED',
+                  revokedAt: now,
+                  revokedBy: Types.ObjectId.isValid(actorUserId)
+                    ? new Types.ObjectId(actorUserId)
+                    : undefined,
+                  revocationReason: 'User offboarded',
+                },
+              },
+            )
+            .exec()
+        : Promise.resolve(),
+    ]);
 
-    // Deactivate user
+    if (user.mfa?.enabled) {
+      user.mfa.enabled = false;
+      user.mfa.secret = null;
+      user.mfa.backupCodeHashes = [];
+    }
+
+    // Deactivate and permanently lock user
     user.isActive = false;
+    user.isLocked = true;
+    user.lockReason = 'Staff member offboarded';
+    user.lockedAt = now;
+    user.lockedBy = actorUserId;
+    user.lockDuration = 'PERMANENT';
+    (user as unknown as { roles?: string[]; role?: string }).roles = [];
+    (user as unknown as { roles?: string[]; role?: string }).role = undefined;
     await user.save();
 
     await this.audit.append({
@@ -1215,18 +1284,55 @@ export class PlatformAdminService {
   // ─── 3.14.3 Resource Ownership Transfer ───────────────────────────
   async transferResource(
     actorUserId: string,
-    dto: { projectId: string; newAssigneeId: string; reason?: string },
+    dto: {
+      projectId?: string;
+      newAssigneeId?: string;
+      resourceId?: string;
+      toUserId?: string;
+      fromUserId?: string;
+      resourceType?: string;
+      reason?: string;
+    },
   ) {
-    const project = await this.projectModel.findById(toValidObjectId(dto.projectId)).exec();
-    if (!project) throw new NotFoundException('Project not found');
-
-    const newOwner = await this.userModel.findById(toValidObjectId(dto.newAssigneeId)).exec();
-    if (!newOwner || !newOwner.isActive) {
-      throw new BadRequestException('Target staff member is invalid or inactive');
+    const resolvedProjectId = dto.projectId || dto.resourceId;
+    const resolvedAssigneeId = dto.newAssigneeId || dto.toUserId;
+    if (!resolvedProjectId || !resolvedAssigneeId) {
+      throw new BadRequestException('projectId (or resourceId) and newAssigneeId (or toUserId) are required');
     }
 
-    const previousAssignee = project.assignedTeamLeadId?.toString() || project.createdBy.toString();
-    project.assignedTeamLeadId = newOwner._id;
+    const project = await this.projectModel.findById(toValidObjectId(resolvedProjectId)).exec();
+    if (!project) throw new NotFoundException('Project not found');
+
+    const newOwner = await this.userModel.findById(toValidObjectId(resolvedAssigneeId)).exec();
+    if (!newOwner || !newOwner.isActive || newOwner.isLocked) {
+      throw new BadRequestException('Target staff member is invalid, inactive, or locked');
+    }
+
+    const userRoles =
+      typeof this.userRoleModel?.find === 'function'
+        ? (await this.userRoleModel.find({ userId: newOwner.id }).select('roleId').exec()).map((r) =>
+            r.roleId.toUpperCase(),
+          )
+        : ((newOwner as unknown as { roles?: string[] }).roles || []).map((r) => r.toUpperCase());
+
+    const isStaffOnly =
+      userRoles.includes('CONVERSION_STAFF') &&
+      !userRoles.includes('TEAM_LEAD') &&
+      !userRoles.includes('ADMIN') &&
+      !newOwner.isPlatformAdmin;
+
+    let previousAssignee = project.assignedTeamLeadId?.toString() || project.createdBy.toString();
+    if (isStaffOnly) {
+      previousAssignee = project.assignedStaffId?.toString() || previousAssignee;
+      project.assignedStaffId = newOwner._id;
+      project.assignedStaffName = newOwner.fullName || newOwner.email;
+      project.staffAssignedBy = Types.ObjectId.isValid(actorUserId)
+        ? new Types.ObjectId(actorUserId)
+        : undefined;
+      project.staffAssignedAt = new Date();
+    } else {
+      project.assignedTeamLeadId = newOwner._id;
+    }
     await project.save();
 
     await this.audit.append({
@@ -1237,7 +1343,7 @@ export class PlatformAdminService {
       resourceId: project.id,
       metadata: {
         previousAssignee,
-        newAssignee: dto.newAssigneeId,
+        newAssignee: resolvedAssigneeId,
         reason: dto.reason || '',
       },
     });

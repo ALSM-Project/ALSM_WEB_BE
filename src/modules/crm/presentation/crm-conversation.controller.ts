@@ -46,7 +46,7 @@ export class CrmConversationController {
     if (!this.effectivePermissionsService || !user?.userId) return false;
     const perms = await this.effectivePermissionsService.getEffectivePermissions(user.userId);
     return perms.some((p) =>
-      ['conversations.view', 'sales.leads.view', 'sales.leads.manage', 'organizations.impersonate', 'users.manage'].includes(p),
+      ['sales.leads.view', 'sales.leads.manage', 'organizations.impersonate', 'users.manage', 'feedback.view', 'feedback.manage'].includes(p),
     );
   }
 
@@ -164,7 +164,7 @@ export class CrmConversationController {
 
   @Patch(':id/status')
   @UseGuards(PermissionsGuard)
-  @RequireAnyPermissions('conversations.create', 'sales.leads.manage', 'organizations.impersonate')
+  @RequireAnyPermissions('sales.leads.manage', 'organizations.impersonate', 'users.manage', 'feedback.manage')
   @ApiOperation({ summary: 'Update conversation status' })
   async updateStatus(
     @Param('id') id: string,

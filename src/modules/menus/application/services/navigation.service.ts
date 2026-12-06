@@ -462,7 +462,7 @@ export class NavigationService {
         userEmail,
       ));
 
-    // Apply simulation options only for preview/admin simulation
+    // Apply simulation options when provided (HTTP controller gates preview options by permission)
     let effectiveServiceMode: string = contractContext.serviceMode;
     if (options?.contractType) {
       const ct = options.contractType.toUpperCase();

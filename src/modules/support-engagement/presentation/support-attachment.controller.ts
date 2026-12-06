@@ -1,8 +1,10 @@
 import {
   BadRequestException,
   Controller,
+  ForbiddenException,
   Get,
   NotFoundException,
+  Optional,
   Param,
   Post,
   Res,
@@ -24,6 +26,7 @@ import { CurrentSessionGuard } from '../../../shared/security/current-session.gu
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { SupportAttachment, SupportAttachmentDocument } from '../infrastructure/support-attachment.schema';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 
 const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads', 'support-attachments');
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -58,6 +61,7 @@ export class SupportAttachmentController {
   constructor(
     @InjectModel(SupportAttachment.name)
     private readonly attachmentModel: Model<SupportAttachmentDocument>,
+    @Optional() private readonly effectivePermissions?: EffectivePermissionsService,
   ) {}
 
   @Post()
@@ -117,6 +121,7 @@ export class SupportAttachmentController {
   @ApiOperation({ summary: 'Download or preview a support attachment' })
   async getAttachment(
     @Param('fileId') fileId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Res() res: Response,
   ) {
     const record = await this.attachmentModel.findOne({ fileId }).lean();
@@ -124,7 +129,25 @@ export class SupportAttachmentController {
       throw new NotFoundException('Attachment not found');
     }
 
-    const fullPath = path.join(UPLOAD_DIR, record.storedName);
+    const isOwner =
+      String(record.uploadedByUserId) === user.userId ||
+      (record.uploadedByEmail &&
+        user.email &&
+        record.uploadedByEmail.toLowerCase() === user.email.toLowerCase());
+
+    let isStaff = Boolean(user.isPlatformAdmin);
+    if (!isStaff && !isOwner && this.effectivePermissions && user.userId) {
+      const perms = await this.effectivePermissions.getEffectivePermissions(user.userId);
+      isStaff = perms.some((p) =>
+        ['feedback.view', 'feedback.manage', 'sales.leads.view', 'organizations.impersonate', 'users.manage'].includes(p),
+      );
+    }
+    if (!isOwner && !isStaff) {
+      throw new ForbiddenException('You are not authorized to access this support attachment');
+    }
+
+    const safeStoredName = path.basename(record.storedName);
+    const fullPath = path.join(UPLOAD_DIR, safeStoredName);
     if (!fs.existsSync(fullPath)) {
       throw new NotFoundException('Attachment file missing on storage');
     }

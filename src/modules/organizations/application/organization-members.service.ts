@@ -321,8 +321,10 @@ export class OrganizationMembersService {
     const org = await this.contextService.resolve(userId, organizationIdHeader);
     this.authService.require(org, userId, [OrganizationRole.OWNER, OrganizationRole.ADMIN]);
 
+    const orgObjId = Types.ObjectId.isValid(org.id) ? new Types.ObjectId(org.id) : (org.id as any);
     const invite = await this.invitationModel.findOne({
       _id: Types.ObjectId.isValid(invitationId) ? new Types.ObjectId(invitationId) : invitationId,
+      organizationId: orgObjId,
     });
     if (!invite || invite.status !== 'PENDING') {
       throw new NotFoundException('Pending invitation not found');
@@ -355,12 +357,17 @@ export class OrganizationMembersService {
     const org = await this.contextService.resolve(userId, organizationIdHeader);
     this.authService.require(org, userId, [OrganizationRole.OWNER, OrganizationRole.ADMIN]);
 
-    await this.invitationModel.updateOne(
+    const orgObjId = Types.ObjectId.isValid(org.id) ? new Types.ObjectId(org.id) : (org.id as any);
+    const result = await this.invitationModel.updateOne(
       {
         _id: Types.ObjectId.isValid(invitationId) ? new Types.ObjectId(invitationId) : invitationId,
+        organizationId: orgObjId,
       },
       { status: 'CANCELLED' },
     );
+    if (!result.matchedCount) {
+      throw new NotFoundException('Invitation not found in this organization');
+    }
 
     return { success: true };
   }
@@ -503,6 +510,12 @@ export class OrganizationMembersService {
 
     const usersCol = this.connection.db!.collection('users');
     const targetObjId = Types.ObjectId.isValid(targetUserId) ? new Types.ObjectId(targetUserId) : targetUserId;
+    const targetUserDoc = await usersCol.findOne({
+      $or: [{ _id: targetObjId as any }, { _id: targetUserId as any }],
+    });
+    if (targetUserDoc?.isPlatformAdmin) {
+      throw new ForbiddenException('Cannot modify status of a Platform Administrator account');
+    }
 
     if (newStatus === 'Locked') {
       await usersCol.updateOne(

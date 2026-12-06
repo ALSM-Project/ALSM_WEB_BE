@@ -25,7 +25,7 @@ import {
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { PermissionsGuard } from '../../../shared/security/permissions.guard';
-import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
+import { RequireAnyPermissions, RequirePermissions } from '../../../shared/security/require-permissions.decorator';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { BillingService } from '../application/billing.service';
@@ -64,6 +64,9 @@ export class BillingController {
     @Optional() private readonly pendingPaymentCheckJob?: PendingPaymentCheckJob,
   ) {}
 
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequireAnyPermissions('revenue.view', 'organizations.manage')
   @Post('cron/check-pending-payments')
   @ApiOperation({
     summary: 'Trigger pending payment grace period check (BR-120, BR-121, Non-Screen #42)',

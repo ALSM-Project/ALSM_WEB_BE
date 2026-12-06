@@ -275,8 +275,8 @@ export class ContractAggregateService {
       await notifications.create({
         recipientUserIds: reviewerIds,
         type: 'CONTRACT_REVIEW_REQUESTED',
-        title: 'Hợp đồng cần được duyệt',
-        message: `${lead.company || 'Khách hàng'} có hợp đồng ${updated.contract.contractNumber} đang chờ bạn duyệt.`,
+        title: 'Contract pending approval',
+        message: `${lead.company || 'Customer'} has contract ${updated.contract.contractNumber} awaiting your approval.`,
         eventKey: `contract-review-requested:${updated.contract.id}:${updated.contract.revision}`,
         resourceType: 'CONTRACT',
         resourceId: updated.contract.id,
@@ -288,8 +288,8 @@ export class ContractAggregateService {
         contractId: updated.contract.id,
         organizationId,
         actorUserId: input.actor.userId,
-        title: 'Hợp đồng cần được duyệt',
-        message: `Có hợp đồng ${updated.contract.contractNumber} đang chờ bạn duyệt trong ALSM.`,
+        title: 'Contract pending approval',
+        message: `Contract ${updated.contract.contractNumber} is awaiting your approval in ALSM.`,
         linkPath: `/crm/leads/${lead.id}`,
       });
       return updated;
@@ -325,18 +325,18 @@ export class ContractAggregateService {
         resourceId: updated.contract.id,
         metadata: { leadId: lead.id, versionId: updated.version.id, status: updated.contract.lifecycleStatus, reason: input.reason?.trim() ?? '' },
       });
-      const outcome = input.action === 'APPROVE' ? 'đã được duyệt nội bộ' : input.action === 'RETURN' ? 'được yêu cầu chỉnh sửa' : 'bị từ chối';
-      const signingNote = input.action === 'APPROVE' ? ' Hiện hệ thống chưa cấu hình nhà cung cấp ký nên chưa thể gửi ký online.' : '';
+      const outcome = input.action === 'APPROVE' ? 'has been internally approved' : input.action === 'RETURN' ? 'requires revisions' : 'has been rejected';
+      const signingNote = input.action === 'APPROVE' ? ' Online signing is not yet available because no signing provider is configured.' : '';
       const approvedForCustomer = input.action === 'APPROVE' && updated.contract.customerUserId;
       await notifications.create({
         recipientUserIds: approvedForCustomer
           ? [updated.contract.createdByUserId, updated.contract.customerUserId!]
           : [updated.contract.createdByUserId],
         type: `CONTRACT_REVIEW_${input.action}`,
-        title: input.action === 'APPROVE' ? 'Hợp đồng sẵn sàng để xem' : input.action === 'RETURN' ? 'Hợp đồng cần chỉnh sửa' : 'Hợp đồng bị từ chối',
+        title: input.action === 'APPROVE' ? 'Contract ready to review' : input.action === 'RETURN' ? 'Contract revision requested' : 'Contract rejected',
         message: approvedForCustomer
-          ? `Hợp đồng ${updated.contract.contractNumber} đã được ALSM duyệt nội bộ. Bạn có thể đăng nhập ALSM để xem nội dung. Ký online hiện chưa được cấu hình.`
-          : `Hợp đồng ${updated.contract.contractNumber} ${outcome}.${input.reason?.trim() ? ` Lý do: ${input.reason.trim()}` : ''}${signingNote}`,
+          ? `Contract ${updated.contract.contractNumber} has been internally approved by ALSM. You may sign in to ALSM to review the contents. Online signing is not yet configured.`
+          : `Contract ${updated.contract.contractNumber} ${outcome}.${input.reason?.trim() ? ` Reason: ${input.reason.trim()}` : ''}${signingNote}`,
         eventKey: `contract-review-result:${updated.contract.id}:${updated.contract.revision}`,
         resourceType: 'CONTRACT',
         resourceId: updated.contract.id,
@@ -347,13 +347,13 @@ export class ContractAggregateService {
         ? await this.getContractEmailRecipients([updated.contract.customerUserId])
         : [];
       const reviewTitle = input.action === 'APPROVE'
-        ? 'Hợp đồng đã được duyệt'
+        ? 'Contract approved'
         : input.action === 'RETURN'
-          ? 'Hợp đồng cần chỉnh sửa'
-          : 'Hợp đồng bị từ chối';
+          ? 'Contract revision requested'
+          : 'Contract rejected';
       const reviewMessage = input.action === 'APPROVE'
-        ? `Hợp đồng ${updated.contract.contractNumber} đã được ALSM duyệt nội bộ. Bạn có thể đăng nhập ALSM để xem bản hợp đồng.`
-        : `Hợp đồng ${updated.contract.contractNumber} ${input.action === 'RETURN' ? 'được yêu cầu chỉnh sửa' : 'bị từ chối'} trong quy trình duyệt nội bộ. Đăng nhập ALSM để xem thông tin.`;
+        ? `Contract ${updated.contract.contractNumber} has been internally approved by ALSM. You may sign in to ALSM to view the contract.`
+        : `Contract ${updated.contract.contractNumber} ${input.action === 'RETURN' ? 'requires revisions' : 'was rejected'} during internal review. Sign in to ALSM for details.`;
       queuedRecipients = await this.queueContractNoticeEmails(emailOutbox, {
         recipients: staffRecipients,
         eventKey: `contract-review-result:${updated.contract.id}:${updated.contract.revision}`,
@@ -423,8 +423,8 @@ export class ContractAggregateService {
         await notifications.create({
           recipientUserIds: [contract.createdByUserId],
           type: 'CONTRACT_CUSTOMER_VIEWED',
-          title: 'Khách hàng đã xem hợp đồng',
-          message: `Khách hàng đã mở hợp đồng ${contract.contractNumber}. Đăng nhập ALSM để theo dõi phản hồi.`,
+          title: 'Customer viewed contract',
+          message: `The customer has opened contract ${contract.contractNumber}. Sign in to ALSM to track feedback.`,
           eventKey,
           resourceType: 'CONTRACT',
           resourceId: contract.id,
@@ -480,10 +480,10 @@ export class ContractAggregateService {
       await notifications.create({
         recipientUserIds: [updated.contract.createdByUserId],
         type: `CONTRACT_CUSTOMER_${action}`,
-        title: action === 'REQUEST_CHANGES' ? 'Khách hàng yêu cầu chỉnh sửa hợp đồng' : 'Khách hàng từ chối hợp đồng',
+        title: action === 'REQUEST_CHANGES' ? 'Customer requested contract changes' : 'Customer declined contract',
         message: action === 'REQUEST_CHANGES'
-          ? `Khách hàng đã yêu cầu chỉnh sửa hợp đồng ${updated.contract.contractNumber}. Mở hồ sơ Lead để xem lý do và tạo phiên bản mới.`
-          : `Khách hàng đã từ chối hợp đồng ${updated.contract.contractNumber}. Mở hồ sơ Lead để xem lý do.`,
+          ? `The customer requested changes to contract ${updated.contract.contractNumber}. Open the Lead record to view the reason and create a new version.`
+          : `The customer declined contract ${updated.contract.contractNumber}. Open the Lead record to view the reason.`,
         eventKey,
         resourceType: 'CONTRACT',
         resourceId: updated.contract.id,
@@ -495,10 +495,10 @@ export class ContractAggregateService {
         contractId: updated.contract.id,
         organizationId: updated.contract.organizationId,
         actorUserId: actor.userId,
-        title: action === 'REQUEST_CHANGES' ? 'Khách hàng yêu cầu chỉnh sửa hợp đồng' : 'Khách hàng từ chối hợp đồng',
+        title: action === 'REQUEST_CHANGES' ? 'Customer requested contract changes' : 'Customer declined contract',
         message: action === 'REQUEST_CHANGES'
-          ? `Khách hàng đã yêu cầu chỉnh sửa hợp đồng ${updated.contract.contractNumber}. Đăng nhập ALSM để xem lý do.`
-          : `Khách hàng đã từ chối hợp đồng ${updated.contract.contractNumber}. Đăng nhập ALSM để xem lý do.`,
+          ? `The customer requested changes to contract ${updated.contract.contractNumber}. Sign in to ALSM to view the reason.`
+          : `The customer declined contract ${updated.contract.contractNumber}. Sign in to ALSM to view the reason.`,
         linkPath: `/crm/leads/${updated.contract.leadId}`,
       });
       return updated;
@@ -928,8 +928,8 @@ export class ContractAggregateService {
       await notifications.create({
         recipientUserIds: [completed.contract.customerUserId!],
         type: 'CONTRACT_SIGNED_AND_ARCHIVED',
-        title: 'Hợp đồng đã ký hoàn tất',
-        message: `Hợp đồng ${completed.contract.contractNumber} đã được nhà cung cấp xác nhận và lưu hồ sơ. Đăng nhập ALSM để tải bản PDF đã ký.`,
+        title: 'Contract signing completed',
+        message: `Contract ${completed.contract.contractNumber} has been confirmed by the provider and archived. Sign in to ALSM to download the signed PDF.`,
         eventKey: `${eventKey}:customer`,
         ...(demoCompletion ? { title: 'Demo signing flow completed', message: 'This is a simulated workflow. The demo PDF is not a legally valid electronic signature.' } : {}),
         resourceType: 'CONTRACT',
@@ -939,8 +939,8 @@ export class ContractAggregateService {
       await notifications.create({
         recipientUserIds: [completed.contract.createdByUserId],
         type: 'CONTRACT_SIGNED_AND_ARCHIVED',
-        title: 'Hợp đồng đã ký hoàn tất',
-        message: `Hợp đồng ${completed.contract.contractNumber} đã được nhà cung cấp xác nhận và lưu hồ sơ.`,
+        title: 'Contract signing completed',
+        message: `Contract ${completed.contract.contractNumber} has been confirmed by the provider and archived.`,
         eventKey: `${eventKey}:sales`,
         ...(demoCompletion ? { title: 'Demo signing flow completed', message: 'The simulation and demo evidence archive completed. This is not a legally valid electronic signature.' } : {}),
         resourceType: 'CONTRACT',
@@ -959,8 +959,8 @@ export class ContractAggregateService {
         contractId: completed.contract.id,
         organizationId: completed.contract.organizationId,
         actorUserId: completed.contract.createdByUserId,
-        title: 'Hợp đồng đã ký hoàn tất',
-        message: `Hợp đồng ${completed.contract.contractNumber} đã được nhà cung cấp ký xác nhận và lưu PDF cùng hồ sơ bằng chứng trong ALSM.`,
+        title: 'Contract signing completed',
+        message: `Contract ${completed.contract.contractNumber} has been signed and confirmed by the provider, with the PDF and evidence dossier stored in ALSM.`,
         linkPath: '/contracts',
         audience: 'CUSTOMER',
         ...(demoCompletion ? { title: 'Demo signing flow completed', message: 'The simulation and demo evidence archive completed. This is not a legally valid electronic signature.' } : {}),
@@ -971,8 +971,8 @@ export class ContractAggregateService {
         contractId: completed.contract.id,
         organizationId: completed.contract.organizationId,
         actorUserId: completed.contract.createdByUserId,
-        title: 'Hợp đồng đã ký hoàn tất',
-        message: `Hợp đồng ${completed.contract.contractNumber} đã được nhà cung cấp ký xác nhận và lưu PDF cùng hồ sơ bằng chứng trong ALSM.`,
+        title: 'Contract signing completed',
+        message: `Contract ${completed.contract.contractNumber} has been signed and confirmed by the provider, with the PDF and evidence dossier stored in ALSM.`,
         linkPath: `/crm/leads/${completed.contract.leadId}`,
         audience: 'STAFF',
         ...(demoCompletion ? { title: 'Demo signing flow completed', message: 'The simulation and demo evidence archive completed. This is not a legally valid electronic signature.' } : {}),
@@ -1311,8 +1311,8 @@ export class ContractAggregateService {
         recipientUserId: recipient.userId,
         recipientEmail: recipient.email,
         subject: `ALSM — ${input.title}`,
-        text: `${input.message}${url ? `\n\nMở ALSM: ${url}` : '\n\nĐăng nhập vào ALSM để tiếp tục.'}`,
-        html: `<div style="font-family:Arial,sans-serif;line-height:1.6;color:#172b4d"><h2>${this.escapeEmailHtml(input.title)}</h2><p>${this.escapeEmailHtml(input.message)}</p>${url ? `<p><a href="${this.escapeEmailHtml(url)}" style="display:inline-block;padding:10px 16px;background:#0b57d0;color:#fff;text-decoration:none;border-radius:6px">Mở ALSM</a></p>` : '<p>Đăng nhập vào ALSM để tiếp tục.</p>'}<p style="font-size:12px;color:#6b778c">Email này chỉ thông báo có cập nhật; hãy đăng nhập ALSM để xem nội dung hợp đồng.</p></div>`,
+        text: `${input.message}${url ? `\n\nOpen ALSM: ${url}` : '\n\nSign in to ALSM to continue.'}`,
+        html: `<div style="font-family:Arial,sans-serif;line-height:1.6;color:#172b4d"><h2>${this.escapeEmailHtml(input.title)}</h2><p>${this.escapeEmailHtml(input.message)}</p>${url ? `<p><a href="${this.escapeEmailHtml(url)}" style="display:inline-block;padding:10px 16px;background:#0b57d0;color:#fff;text-decoration:none;border-radius:6px">Open ALSM</a></p>` : '<p>Sign in to ALSM to continue.</p>'}<p style="font-size:12px;color:#6b778c">This email is a status update notification; please sign in to ALSM to view the contract contents.</p></div>`,
         now,
       });
     }

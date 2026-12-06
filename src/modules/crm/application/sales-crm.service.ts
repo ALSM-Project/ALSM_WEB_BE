@@ -387,7 +387,7 @@ export class SalesCrmService {
         deliveryStatus = 'FAILED';
         throw new BadRequestException({
           code: 'EMAIL_SEND_FAILED',
-          message: `Lỗi gửi email SMTP: ${err.message}`,
+          message: `SMTP email delivery error: ${err.message}`,
         });
       }
     }
@@ -399,7 +399,7 @@ export class SalesCrmService {
       summary: dto.subject,
       durationMinutes: 5,
       outcome: deliveryStatus,
-      actionItems: 'Chờ khách hàng phản hồi thông tin pháp nhân doanh nghiệp',
+      actionItems: 'Awaiting customer legal entity details',
       notes: dto.content,
       performedBy: userId,
       createdAt: new Date(),

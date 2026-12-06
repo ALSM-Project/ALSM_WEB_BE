@@ -57,6 +57,66 @@ export class CrmConversationService {
     return Boolean(org);
   }
 
+  /**
+   * Filters out stale `leadId` references whose Lead documents were deleted,
+   * and unsets those dangling references in MongoDB so Sales can convert again.
+   */
+  private async pruneDanglingLeadIds(items: any[]): Promise<any[]> {
+    const rawLeadIds = Array.from(
+      new Set(
+        items
+          .map((item) => item?.leadId?.toString?.() ?? (typeof item?.leadId === 'string' ? item.leadId : undefined))
+          .filter((id): id is string => Boolean(id) && Types.ObjectId.isValid(id)),
+      ),
+    );
+    if (rawLeadIds.length === 0 || !this.leadModel || typeof this.leadModel.find !== 'function') {
+      return items;
+    }
+
+    const query = this.leadModel.find({
+      _id: { $in: rawLeadIds.map((id) => new Types.ObjectId(id)) },
+    });
+    if (!query || typeof (query as any).select !== 'function') {
+      return items;
+    }
+    const existingLeads = await (query as any).select('_id').lean();
+    if (!Array.isArray(existingLeads)) {
+      return items;
+    }
+
+    const validIds = new Set(existingLeads.map((lead: any) => String(lead._id)));
+    const staleConvIds: Types.ObjectId[] = [];
+    const normalized = items.map((item) => {
+      const leadIdStr = item?.leadId?.toString?.() ?? (typeof item?.leadId === 'string' ? item.leadId : undefined);
+      if (leadIdStr && !validIds.has(leadIdStr)) {
+        if (item._id && Types.ObjectId.isValid(item._id)) {
+          staleConvIds.push(new Types.ObjectId(item._id.toString()));
+        }
+        return { ...item, leadId: undefined };
+      }
+      return item;
+    });
+
+    if (staleConvIds.length > 0 && typeof this.conversationModel?.updateMany === 'function') {
+      await this.conversationModel.updateMany(
+        { _id: { $in: staleConvIds } },
+        { $unset: { leadId: '' } },
+      );
+    }
+
+    return normalized;
+  }
+
+  private async clearIfLeadMissing(conv: CrmConversationDocument): Promise<void> {
+    if (!conv.leadId || typeof this.leadModel?.findById !== 'function') {
+      return;
+    }
+    const linkedLead = await this.leadModel.findById(conv.leadId);
+    if (linkedLead === null) {
+      conv.set('leadId', undefined);
+    }
+  }
+
   private mapConversationDoc(item: any): CrmConversationItem {
     return {
       id: item._id ? item._id.toString() : item.id,
@@ -235,7 +295,8 @@ export class CrmConversationService {
       .sort({ lastMessageAt: -1, createdAt: -1 })
       .lean();
 
-    return items.map((item) => this.mapConversationDoc(item));
+    const cleaned = await this.pruneDanglingLeadIds(items);
+    return cleaned.map((item) => this.mapConversationDoc(item));
   }
 
   async getConversationById(id: string, requesterEmail?: string, hasStaffAccess = false): Promise<CrmConversationItem> {
@@ -250,13 +311,15 @@ export class CrmConversationService {
 
     this.assertCanAccessConversation(conversation, requesterEmail, hasStaffAccess);
 
+    const [cleaned] = await this.pruneDanglingLeadIds([conversation]);
+
     // Reset unread count when opened by staff
     if (hasStaffAccess) {
       await this.conversationModel.updateOne({ _id: id }, { $set: { unreadCount: 0 } });
-      return this.mapConversationDoc({ ...conversation, unreadCount: 0 });
+      return this.mapConversationDoc({ ...cleaned, unreadCount: 0 });
     }
 
-    return this.mapConversationDoc(conversation);
+    return this.mapConversationDoc(cleaned);
   }
 
   async markCustomerRead(id: string, requesterEmail?: string, hasStaffAccess = false): Promise<{ ok: boolean }> {
@@ -287,7 +350,9 @@ export class CrmConversationService {
 
     let convDoc: any = existing;
 
-    if (!convDoc) {
+    if (convDoc) {
+      [convDoc] = await this.pruneDanglingLeadIds([convDoc]);
+    } else {
       const created = await this.conversationModel.create({
         title: `Modernization Support & Inquiries - ${companyName || customerName}`,
         status: ConversationStatus.OPEN,
@@ -488,6 +553,8 @@ export class CrmConversationService {
       createdAt: new Date(),
     });
 
+    await this.clearIfLeadMissing(conv);
+
     conv.lastMessage = effectiveInternal ? `[Internal Note] ${dto.content.substring(0, 60)}` : dto.content.substring(0, 80);
     conv.lastMessageAt = new Date();
     if (isCustomer) {
@@ -533,6 +600,9 @@ export class CrmConversationService {
     let linkedLead: any = null;
     if (conv.leadId) {
       linkedLead = await this.leadModel.findById(conv.leadId).lean();
+      if (!linkedLead && typeof this.conversationModel?.updateOne === 'function') {
+        await this.conversationModel.updateOne({ _id: conv._id }, { $unset: { leadId: '' } });
+      }
     }
 
     const email = (conv.customerEmail || '').toLowerCase().trim();
@@ -558,8 +628,8 @@ export class CrmConversationService {
         : [];
 
     return {
-      isLinked: Boolean(conv.leadId),
-      leadId: conv.leadId?.toString(),
+      isLinked: Boolean(linkedLead),
+      leadId: linkedLead?._id?.toString(),
       lead: linkedLead
         ? {
             id: linkedLead._id.toString(),
@@ -602,11 +672,18 @@ export class CrmConversationService {
     }
 
     if (conv.leadId) {
-      throw new ConflictException({
-        code: 'CONVERSATION_ALREADY_CONVERTED',
-        message: `This conversation is already linked to Lead ID: ${conv.leadId.toString()}`,
-        leadId: conv.leadId.toString(),
-      });
+      const existingLead = typeof this.leadModel?.findById === 'function'
+        ? await this.leadModel.findById(conv.leadId)
+        : undefined;
+      if (existingLead === null) {
+        conv.set('leadId', undefined);
+      } else {
+        throw new ConflictException({
+          code: 'CONVERSATION_ALREADY_CONVERTED',
+          message: `This conversation is already linked to Lead ID: ${conv.leadId.toString()}`,
+          leadId: conv.leadId.toString(),
+        });
+      }
     }
 
     let targetLead: LeadDocument | null = null;
