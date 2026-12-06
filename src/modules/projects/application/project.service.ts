@@ -3,7 +3,7 @@ import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repo
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { ORGANIZATION_REPOSITORY, OrganizationRepository } from '../../organizations/domain/organization.repository';
-import { OrganizationRole } from '../../organizations/domain/organization.types';
+import { OrganizationRole, OrganizationType } from '../../organizations/domain/organization.types';
 import { RbacService } from '../../rbac/application/rbac.service';
 import { WorkforceService } from '../../workforce/application/workforce.service';
 import { NotificationsService } from '../../notifications/notifications.service';
@@ -50,14 +50,20 @@ export class ProjectService {
       OrganizationRole.MEMBER,
     ]);
 
-    const isManaged = input.serviceType === 'MANAGED';
+    const isPartnerOrManagedOrg =
+      organization.type === OrganizationType.PARTNER ||
+      organization.type === OrganizationType.ENTERPRISE ||
+      organization.serviceMode === 'ALSM_MANAGED' ||
+      (organization.serviceMode as string) === 'WE_CONVERT_FOR_YOU';
+    const effectiveServiceType = input.serviceType || (isPartnerOrManagedOrg ? 'MANAGED' : 'SELF_SERVICE');
+    const isManaged = effectiveServiceType === 'MANAGED';
     const project = await this.projects.create({
       organizationId: organization.id,
       createdBy: userId,
       name: input.name,
       description: input.description,
       conversionType: input.conversionType,
-      serviceType: input.serviceType || 'SELF_SERVICE',
+      serviceType: effectiveServiceType,
       status: isManaged ? ProjectStatus.SUBMITTED : ProjectStatus.DRAFT,
       contractNumber: input.contractNumber,
       contractId: input.contractId,
