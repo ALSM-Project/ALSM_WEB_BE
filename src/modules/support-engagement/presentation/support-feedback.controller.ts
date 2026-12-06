@@ -49,7 +49,7 @@ export class SupportFeedbackController {
 
   @Get('summary')
   @UseGuards(PermissionsGuard)
-  @RequireAnyPermissions('feedback.summary.view', 'users.manage', 'organizations.view')
+  @RequireAnyPermissions('feedback.summary.view', 'feedback.view', 'users.manage')
   @ApiOperation({ summary: 'View aggregated feedback ratings and summary (Admin)' })
   async getSummary(): Promise<FeedbackSummaryResult> {
     return this.feedbackService.getSummary();
@@ -57,7 +57,7 @@ export class SupportFeedbackController {
 
   @Get()
   @UseGuards(PermissionsGuard)
-  @RequireAnyPermissions('feedback.view', 'conversations.view', 'organizations.impersonate', 'users.manage')
+  @RequireAnyPermissions('feedback.view', 'organizations.impersonate', 'users.manage')
   @ApiOperation({ summary: 'List all submitted customer feedback (Support Staff & Admin)' })
   async listAllFeedback(
     @Query('category') category?: string,
@@ -70,7 +70,7 @@ export class SupportFeedbackController {
 
   @Patch(':id/status')
   @UseGuards(PermissionsGuard)
-  @RequireAnyPermissions('feedback.manage', 'conversations.create', 'organizations.impersonate', 'users.manage')
+  @RequireAnyPermissions('feedback.manage', 'organizations.impersonate', 'users.manage')
   @ApiOperation({ summary: 'Update feedback review status and staff notes' })
   async updateStatus(
     @Param('id') id: string,

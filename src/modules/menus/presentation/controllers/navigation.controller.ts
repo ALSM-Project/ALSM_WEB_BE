@@ -1,9 +1,10 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Optional, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { NavigationService } from '../../application/services/navigation.service';
 import { JwtAuthGuard } from '../../../../shared/security/jwt-auth.guard';
 import { CurrentUser } from '../../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../../shared/logging/request-id.middleware';
+import { EffectivePermissionsService } from '../../../rbac/application/effective-permissions.service';
 import { ApplicationContext } from '../../domain/enums/menu.enums';
 
 @ApiTags('Navigation')
@@ -11,7 +12,10 @@ import { ApplicationContext } from '../../domain/enums/menu.enums';
 @UseGuards(JwtAuthGuard)
 @Controller(['navigation', 'internal/navigation'])
 export class NavigationController {
-  constructor(private readonly navigationService: NavigationService) {}
+  constructor(
+    private readonly navigationService: NavigationService,
+    @Optional() private readonly effectivePermissions?: EffectivePermissionsService,
+  ) {}
 
   @Get()
   @ApiOperation({ summary: 'Get role and contract-governed dynamic navigation tree' })
@@ -25,7 +29,17 @@ export class NavigationController {
     @Query('role') role?: string,
   ) {
     const app = application || ApplicationContext.WEB_2;
-    return this.navigationService.getUserNavigation(user.userId, app, { contractType, role }, user?.email);
+    let allowSimulation = Boolean(user?.isPlatformAdmin);
+    if (!allowSimulation && (contractType || role) && this.effectivePermissions && user?.userId) {
+      const perms = await this.effectivePermissions.getEffectivePermissions(user.userId);
+      allowSimulation = perms.includes('menu.manage') || perms.includes('menu.view');
+    }
+    return this.navigationService.getUserNavigation(
+      user.userId,
+      app,
+      allowSimulation ? { contractType, role } : {},
+      user?.email,
+    );
   }
 
   @Get('contract-context')

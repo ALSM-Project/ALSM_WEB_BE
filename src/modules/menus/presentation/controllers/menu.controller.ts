@@ -1,6 +1,8 @@
 import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../../shared/security/jwt-auth.guard';
+import { PermissionsGuard } from '../../../../shared/security/permissions.guard';
+import { RequirePermissions } from '../../../../shared/security/require-permissions.decorator';
 import { CurrentUser } from '../../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../../shared/logging/request-id.middleware';
 import { GetPersonalizedMenuService } from '../../application/services/get-personalized-menu.service';
@@ -12,7 +14,7 @@ import { MenuPresenter } from '../response/menu.presenter';
 
 @ApiTags('Menus')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('menus')
 export class MenuController {
   constructor(
@@ -23,6 +25,7 @@ export class MenuController {
   ) {}
 
   @Post('save')
+  @RequirePermissions('menu.manage')
   @ApiOperation({ summary: 'Save entire menu tree for an application' })
   async saveMenuTree(
     @CurrentUser() user: AuthenticatedUser,
@@ -82,6 +85,7 @@ export class MenuController {
   }
 
   @Get('analytics/suggestions')
+  @RequirePermissions('menu.view')
   @ApiOperation({ summary: 'Get menu optimization suggestions' })
   async getSuggestions() {
     const suggestions = await this.analyticsService.suggestImprovements();

@@ -132,31 +132,31 @@ export class MailService {
         .replace(/'/g, '&#39;');
     const contactName = escapeHtml(params.contactName);
     const companyName = escapeHtml(params.companyName);
-    const subject = '[ALSM] Đội ngũ tư vấn muốn liên hệ với bạn';
+    const subject = '[ALSM] Our consulting team would like to connect with you';
     const text = [
-      `Chào ${params.contactName},`,
+      `Hello ${params.contactName},`,
       '',
-      `Đội ngũ tư vấn ALSM đã nhận được thông tin liên hệ về ${params.companyName}.`,
-      'Nhân viên tư vấn sẽ liên hệ để trao đổi về nhu cầu hiện đại hóa hệ thống của công ty.',
+      `The ALSM consulting team has received your inquiry regarding ${params.companyName}.`,
+      'A consultant will reach out shortly to discuss your organization’s system modernization needs.',
       '',
-      'Nếu bạn không mong muốn nhận liên hệ này, vui lòng bỏ qua email.',
+      'If you did not request this contact, please disregard this email.',
       '',
-      'Trân trọng,',
-      'Đội ngũ ALSM',
+      'Best regards,',
+      'The ALSM Team',
     ].join('\n');
     const html = `
       <!DOCTYPE html>
-      <html lang="vi">
+      <html lang="en">
         <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head>
         <body style="margin:0;padding:32px;background:#f5f7fa;font-family:Arial,sans-serif;color:#091E42;">
           <table role="presentation" style="max-width:600px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;width:100%;">
             <tr><td>
               <h1 style="font-size:22px;margin:0 0 24px;">ALSM</h1>
-              <p>Chào ${contactName},</p>
-              <p>Đội ngũ tư vấn ALSM đã nhận được thông tin liên hệ về <strong>${companyName}</strong>.</p>
-              <p>Nhân viên tư vấn sẽ liên hệ để trao đổi về nhu cầu hiện đại hóa hệ thống của công ty.</p>
-              <p>Nếu bạn không mong muốn nhận liên hệ này, vui lòng bỏ qua email.</p>
-              <p style="margin-top:28px;">Trân trọng,<br /><strong>Đội ngũ ALSM</strong></p>
+              <p>Hello ${contactName},</p>
+              <p>The ALSM consulting team has received your inquiry regarding <strong>${companyName}</strong>.</p>
+              <p>A consultant will reach out shortly to discuss your organization’s system modernization needs.</p>
+              <p>If you did not request this contact, please disregard this email.</p>
+              <p style="margin-top:28px;">Best regards,<br /><strong>The ALSM Team</strong></p>
             </td></tr>
           </table>
         </body>
@@ -383,30 +383,30 @@ export class MailService {
       timeZone: 'Asia/Ho_Chi_Minh',
     }).format(params.scheduledAt);
     const agenda = params.agenda?.trim();
-    const subject = `[ALSM] Demo đã được lên lịch: ${params.demoTitle}`;
+    const subject = `[ALSM] Demo Scheduled: ${params.demoTitle}`;
     const text = [
-      'Xin chào,',
-      `Bạn được mời tham dự buổi demo sản phẩm với ${params.companyName}.`,
-      `Chủ đề: ${params.demoTitle}`,
-      `Thời gian: ${formattedDate} (giờ Việt Nam)`,
-      `Thời lượng: ${params.durationMinutes} phút`,
-      ...(agenda ? [`Nội dung: ${agenda}`] : []),
-      `Người lên lịch: ${params.scheduledByEmail}`,
-      `Liên hệ: ${params.contactName}`,
-      'Email này thông báo lịch demo đã được ghi nhận; không bao gồm link họp hoặc lời mời calendar.',
+      'Hello,',
+      `You are invited to attend a product demo with ${params.companyName}.`,
+      `Topic: ${params.demoTitle}`,
+      `Time: ${formattedDate} (Vietnam Time)`,
+      `Duration: ${params.durationMinutes} minutes`,
+      ...(agenda ? [`Agenda: ${agenda}`] : []),
+      `Scheduled by: ${params.scheduledByEmail}`,
+      `Contact: ${params.contactName}`,
+      'This email confirms that the demo schedule has been recorded; it does not include a meeting link or calendar invite.',
     ].join('\n\n');
     const html = `<!DOCTYPE html>
-<html lang="vi"><head><meta charset="UTF-8" /></head>
+<html lang="en"><head><meta charset="UTF-8" /></head>
 <body style="font-family:Arial,sans-serif;color:#091E42;line-height:1.6">
-  <h2>Demo sản phẩm đã được lên lịch</h2>
-  <p>Xin chào, bạn được mời tham dự buổi demo sản phẩm với <strong>${escapeHtml(params.companyName)}</strong>.</p>
-  <p><strong>Chủ đề:</strong> ${escapeHtml(params.demoTitle)}<br />
-     <strong>Thời gian:</strong> ${escapeHtml(formattedDate)} (giờ Việt Nam)<br />
-     <strong>Thời lượng:</strong> ${params.durationMinutes} phút<br />
-     <strong>Người lên lịch:</strong> ${escapeHtml(params.scheduledByEmail)}<br />
-     <strong>Liên hệ:</strong> ${escapeHtml(params.contactName)}</p>
-  ${agenda ? `<p><strong>Nội dung:</strong><br />${escapeHtml(agenda).replace(/\n/g, '<br />')}</p>` : ''}
-  <p>Email này thông báo lịch demo đã được ghi nhận; không bao gồm link họp hoặc lời mời calendar.</p>
+  <h2>Product Demo Scheduled</h2>
+  <p>Hello, you are invited to attend a product demo with <strong>${escapeHtml(params.companyName)}</strong>.</p>
+  <p><strong>Topic:</strong> ${escapeHtml(params.demoTitle)}<br />
+     <strong>Time:</strong> ${escapeHtml(formattedDate)} (Vietnam Time)<br />
+     <strong>Duration:</strong> ${params.durationMinutes} minutes<br />
+     <strong>Scheduled by:</strong> ${escapeHtml(params.scheduledByEmail)}<br />
+     <strong>Contact:</strong> ${escapeHtml(params.contactName)}</p>
+  ${agenda ? `<p><strong>Agenda:</strong><br />${escapeHtml(agenda).replace(/\n/g, '<br />')}</p>` : ''}
+  <p>This email confirms that the demo schedule has been recorded; it does not include a meeting link or calendar invite.</p>
 </body></html>`;
 
     try {
@@ -555,53 +555,53 @@ export class MailService {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
 
-    const subject = `[ALSM Enterprise] Hợp đồng điện tử ${params.contractNumber} đã được ký thành công`;
-    const formattedAmount = (params.totalValueVnd || 0).toLocaleString('vi-VN');
+    const subject = `[ALSM Enterprise] Electronic Contract ${params.contractNumber} Signed Successfully`;
+    const formattedAmount = (params.totalValueVnd || 0).toLocaleString('en-US');
 
     const html = `<!DOCTYPE html>
 <html>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;background:#F0F4F8;color:#091E42;">
   <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #D9E2EC;overflow:hidden;box-shadow:0 4px 12px rgba(9,30,66,0.06);">
-    <div style="background:#0652CC;padding:28px 32px;color:#fff;">
-      <h2 style="margin:0;font-size:20px;font-weight:700;">Hợp Đồng Điện Tử Đã Ký Thành Công</h2>
-      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Mã hợp đồng: ${esc(params.contractNumber)}</p>
+    <div style="background:#244A70;padding:28px 32px;color:#fff;">
+      <h2 style="margin:0;font-size:20px;font-weight:700;">Electronic Contract Signed Successfully</h2>
+      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Contract Number: ${esc(params.contractNumber)}</p>
     </div>
     <div style="padding:32px;">
-      <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">Kính gửi <strong>${esc(params.customerName)}</strong>,</p>
+      <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">Dear <strong>${esc(params.customerName)}</strong>,</p>
       <p style="margin:0 0 20px;font-size:14px;line-height:1.6;">
-        Hợp đồng điện tử hiện đại hóa hệ thống của Quý khách đã được xác thực ký điện tử thành công theo đúng quy định pháp luật và tiêu chuẩn mật mã an toàn.
+        Your electronic modernization contract has been verified and signed successfully in compliance with applicable legal and cryptographic security standards.
       </p>
       <div style="background:#F7F9FC;border:1px solid #E2E8F0;border-radius:8px;padding:20px;margin-bottom:24px;">
         <table width="100%" style="font-size:13px;line-height:1.8;">
           <tr>
-            <td style="color:#6B778C;width:40%;">Mã hợp đồng:</td>
+            <td style="color:#6B778C;width:40%;">Contract Number:</td>
             <td style="font-weight:700;color:#091E42;">${esc(params.contractNumber)}</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Mã hóa đơn phát hành:</td>
-            <td style="font-weight:700;color:#0652CC;">${esc(params.invoiceNumber)}</td>
+            <td style="color:#6B778C;">Issued Invoice Number:</td>
+            <td style="font-weight:700;color:#244A70;">${esc(params.invoiceNumber)}</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Tổng giá trị thanh toán:</td>
+            <td style="color:#6B778C;">Total Payment Amount:</td>
             <td style="font-weight:700;color:#00875A;font-size:15px;">${formattedAmount} VND</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Phương thức xác thực:</td>
-            <td style="color:#091E42;">Chữ ký số điện tử &amp; Chứng chỉ mật mã SHA-256</td>
+            <td style="color:#6B778C;">Verification Method:</td>
+            <td style="color:#091E42;">Digital Electronic Signature &amp; SHA-256 Cryptographic Certificate</td>
           </tr>
         </table>
       </div>
       <div style="text-align:center;margin:32px 0;">
-        <a href="${esc(params.paymentUrl)}" style="display:inline-block;background:#00875A;color:#fff;font-size:15px;font-weight:700;text-decoration:none;padding:12px 32px;border-radius:8px;box-shadow:0 2px 4px rgba(0,135,90,0.2);">
-          Xem Hóa Đơn &amp; Thanh Toán Chuyển Khoản
+        <a href="${esc(params.paymentUrl)}" style="display:inline-block;background:#244A70;color:#fff;font-size:15px;font-weight:700;text-decoration:none;padding:12px 32px;border-radius:8px;box-shadow:0 2px 4px rgba(36,74,112,0.2);">
+          View Invoice &amp; Pay by Bank Transfer
         </a>
       </div>
       <p style="margin:0;font-size:12px;color:#6B778C;line-height:1.5;">
-        * Ngay khi hệ thống ghi nhận thanh toán hóa đơn thành công, tài khoản tổ chức của Quý khách trên <strong>ALSM Partner Portal (Web 3)</strong> sẽ được tự động kích hoạt kèm hạn ngạch hợp đồng.
+        * As soon as the system confirms your invoice payment, your organization account on <strong>ALSM Partner Portal (Web 3)</strong> will be automatically activated with your contract quota.
       </p>
     </div>
     <div style="background:#F7F9FC;border-top:1px solid #D9E2EC;padding:16px;text-align:center;font-size:11px;color:#6B778C;">
-      ALSM Enterprise Platform — Nền tảng Hiện đại hóa Phần mềm Kế thừa Toàn diện.
+      ALSM Enterprise Platform — Comprehensive Legacy Software Modernization Platform.
     </div>
   </div>
 </body>
@@ -633,7 +633,7 @@ export class MailService {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
 
-    const subject = `[ALSM Partner Portal] Chúc mừng! Tài khoản ${params.companyName} đã được kích hoạt thành công`;
+    const subject = `[ALSM Partner Portal] Congratulations! ${params.companyName} Account Activated`;
     const modeLabel =
       params.serviceMode === 'ALSM_MANAGED' || params.serviceMode === 'WE_CONVERT_FOR_YOU'
         ? 'Managed Modernization Services'
@@ -645,50 +645,50 @@ export class MailService {
 <html>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;background:#F0F4F8;color:#091E42;">
   <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #D9E2EC;overflow:hidden;box-shadow:0 4px 12px rgba(9,30,66,0.06);">
-    <div style="background:#00875A;padding:28px 32px;color:#fff;">
-      <h2 style="margin:0;font-size:20px;font-weight:700;">Tài Khoản Web 3 Partner Portal Đã Kích Hoạt</h2>
-      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Tổ chức: ${esc(params.companyName)}</p>
+    <div style="background:#244A70;padding:28px 32px;color:#fff;">
+      <h2 style="margin:0;font-size:20px;font-weight:700;">Web 3 Partner Portal Account Activated</h2>
+      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Organization: ${esc(params.companyName)}</p>
     </div>
     <div style="padding:32px;">
-      <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">Kính gửi Quý đối tác <strong>${esc(params.companyName)}</strong>,</p>
+      <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">Dear <strong>${esc(params.companyName)}</strong>,</p>
       <p style="margin:0 0 20px;font-size:14px;line-height:1.6;">
-        Hệ thống ALSM xác nhận hợp đồng và thanh toán của Quý khách đã hoàn tất. Không gian làm việc trên <strong>ALSM Web 3 Partner Portal</strong> đã được tự động cấp phát và kích hoạt đầy đủ quyền hạn.
+        ALSM confirms that your contract and payment have been completed. Your workspace on <strong>ALSM Web 3 Partner Portal</strong> has been automatically provisioned and activated with full permissions.
       </p>
       <div style="background:#F7F9FC;border:1px solid #E2E8F0;border-radius:8px;padding:20px;margin-bottom:24px;">
         <table width="100%" style="font-size:13px;line-height:1.8;">
           <tr>
-            <td style="color:#6B778C;width:40%;">Mã hợp đồng:</td>
+            <td style="color:#6B778C;width:40%;">Contract Number:</td>
             <td style="font-weight:700;color:#091E42;">${esc(params.contractNumber)}</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Chế độ dịch vụ (Service Mode):</td>
-            <td style="font-weight:700;color:#0652CC;">${modeLabel}</td>
+            <td style="color:#6B778C;">Service Mode:</td>
+            <td style="font-weight:700;color:#244A70;">${modeLabel}</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Hạn ngạch màn hình (Quota):</td>
-            <td style="font-weight:700;color:#00875A;font-size:14px;">${params.screensQuota} màn hình hiện đại hóa</td>
+            <td style="color:#6B778C;">Screen Quota:</td>
+            <td style="font-weight:700;color:#00875A;font-size:14px;">${params.screensQuota} modernized screens</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Vai trò quản trị viên:</td>
+            <td style="color:#6B778C;">Administrator Role:</td>
             <td style="font-weight:700;color:#091E42;">ORGANIZATION_OWNER</td>
           </tr>
           <tr>
-            <td style="color:#6B778C;">Trạng thái hệ thống:</td>
-            <td style="font-weight:700;color:#00875A;">ACTIVE • Sẵn sàng chuyển đổi</td>
+            <td style="color:#6B778C;">System Status:</td>
+            <td style="font-weight:700;color:#00875A;">ACTIVE • Ready for Conversion</td>
           </tr>
         </table>
       </div>
       <div style="text-align:center;margin:32px 0;">
-        <a href="${esc(params.portalUrl)}" style="display:inline-block;background:#0652CC;color:#fff;font-size:15px;font-weight:700;text-decoration:none;padding:12px 32px;border-radius:8px;box-shadow:0 2px 4px rgba(6,82,204,0.2);">
-          Đăng Nhập ALSM Partner Portal (Web 3)
+        <a href="${esc(params.portalUrl)}" style="display:inline-block;background:#244A70;color:#fff;font-size:15px;font-weight:700;text-decoration:none;padding:12px 32px;border-radius:8px;box-shadow:0 2px 4px rgba(36,74,112,0.2);">
+          Sign In to ALSM Partner Portal (Web 3)
         </a>
       </div>
       <p style="margin:0;font-size:12px;color:#6B778C;line-height:1.5;">
-        * Quý khách không cần phải ký lại hợp đồng trên Web 3. Toàn bộ thông tin hợp đồng và quota đã được đồng bộ tự động.
+        * You do not need to re-sign your contract on Web 3. All contract details and quotas have been synchronized automatically.
       </p>
     </div>
     <div style="background:#F7F9FC;border-top:1px solid #D9E2EC;padding:16px;text-align:center;font-size:11px;color:#6B778C;">
-      ALSM Enterprise Platform — Nền tảng Hiện đại hóa Phần mềm Kế thừa Toàn diện.
+      ALSM Enterprise Platform — Comprehensive Legacy Software Modernization Platform.
     </div>
   </div>
 </body>

@@ -369,6 +369,7 @@ export class MenuBuilderService {
     }
 
     await this.menuBuilderRepo.deleteMenuItem(id);
+    this.bootstrapCache?.invalidate();
 
     if (this.audit) {
       await this.audit.append({
@@ -395,6 +396,7 @@ export class MenuBuilderService {
     }
 
     await this.menuBuilderRepo.reorderMenuItems(items);
+    this.bootstrapCache?.invalidate();
 
     if (this.audit) {
       await this.audit.append({
@@ -489,6 +491,7 @@ export class MenuBuilderService {
     if (item.parentId !== newParentId) {
       await this.menuBuilderRepo.updateMenuItem(id, { parentId: newParentId });
     }
+    this.bootstrapCache?.invalidate();
 
     const currentPerms = await this.menuBuilderRepo.findMenuItemPermissions(id);
 

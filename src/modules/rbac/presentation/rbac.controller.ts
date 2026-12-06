@@ -101,7 +101,7 @@ export class RbacController {
     @Query('force') force: string | undefined,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    const forceDelete = force !== 'false';
+    const forceDelete = force === 'true';
     await this.rbacService.deleteRole(id, user.userId, forceDelete);
     return { success: true };
   }

@@ -1,10 +1,12 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Headers,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Post,
   Query,
@@ -20,9 +22,12 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
+import { PermissionsGuard } from '../../../shared/security/permissions.guard';
+import { RequireAnyPermissions } from '../../../shared/security/require-permissions.decorator';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import { DeliverableService } from '../application/deliverable.service';
 import {
   CreateDeliverableCandidateDto,
@@ -47,18 +52,30 @@ const INTERNAL_ROLES = [
   required: false,
   description: 'Optional organization context',
 })
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('deliverables')
 export class DeliverablesController {
   constructor(
     private readonly deliverables: DeliverableService,
     private readonly orgContext: OrganizationContextService,
+    @Optional() private readonly effectivePermissions?: EffectivePermissionsService,
   ) {}
 
-  private isInternal(user: AuthenticatedUser): boolean {
+  private async isInternal(user: AuthenticatedUser): Promise<boolean> {
     if (user.isPlatformAdmin) return true;
-    return (
-      user.roles?.some((r: string) => INTERNAL_ROLES.includes(r.toUpperCase())) ?? false
+    const roles = this.effectivePermissions
+      ? await this.effectivePermissions.getUserRoles(user.userId)
+      : (user.roles ?? []);
+    return roles.some((r: string) => INTERNAL_ROLES.includes(r.toUpperCase()));
+  }
+
+  private async isTeamLeadOrAdmin(user: AuthenticatedUser): Promise<boolean> {
+    if (user.isPlatformAdmin) return true;
+    const roles = this.effectivePermissions
+      ? await this.effectivePermissions.getUserRoles(user.userId)
+      : (user.roles ?? []);
+    return roles.some((r: string) =>
+      ['ADMIN', 'PLATFORM_ADMIN', 'SYSTEM_ADMIN', 'TEAM_LEAD'].includes(r.toUpperCase()),
     );
   }
 
@@ -78,13 +95,16 @@ export class DeliverablesController {
     @Headers('x-organization-id') organizationHeader?: string,
     @Query('projectId') projectId?: string,
   ) {
-    const internal = this.isInternal(user);
+    const internal = await this.isInternal(user);
     let orgId = '';
     try {
       const org = await this.orgContext.resolve(user.userId, organizationHeader);
       orgId = org.id;
-    } catch {
-      // If resolving org fails for internal staff, allow listing by projectId
+    } catch (err) {
+      if (!internal) {
+        throw err;
+      }
+      // Internal staff without customer org membership may inspect by projectId.
       orgId = '';
     }
     return this.deliverables.listForOrganization(orgId, projectId, internal);
@@ -99,18 +119,29 @@ export class DeliverablesController {
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationHeader?: string,
   ) {
-    const internal = this.isInternal(user);
+    const internal = await this.isInternal(user);
     let orgId = '';
     try {
       const org = await this.orgContext.resolve(user.userId, organizationHeader);
       orgId = org.id;
-    } catch {
+    } catch (err) {
+      if (!internal) {
+        throw err;
+      }
       orgId = '';
     }
     return this.deliverables.getById(id, orgId, internal);
   }
 
   @Post()
+  @RequireAnyPermissions(
+    'partner_project.update',
+    'partner_project.manage_files',
+    'conversions.execute',
+    'conversion_result.export',
+    'teams.manage',
+    'organizations.manage',
+  )
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Upload/Create a deliverable candidate (Staff or Lead)' })
   @ApiResponse({ status: 201, description: 'Deliverable candidate registered' })
@@ -119,17 +150,21 @@ export class DeliverablesController {
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationHeader?: string,
   ) {
+    if (!(await this.isInternal(user))) {
+      throw new ForbiddenException('Only internal ALSM staff can create deliverable candidates');
+    }
     let orgId = '';
     try {
       const org = await this.orgContext.resolve(user.userId, organizationHeader);
       orgId = org.id;
     } catch {
-      orgId = '66d99ec12871af85557f89b1'; // Fallback default
+      orgId = organizationHeader || '';
     }
     return this.deliverables.createCandidate(dto, user, orgId);
   }
 
   @Post(':id/team-lead-review')
+  @RequireAnyPermissions('teams.manage', 'organizations.manage')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Team Lead review candidate (Approve or Request Revision)' })
   @ApiParam({ name: 'id', description: 'Deliverable ID' })
@@ -139,6 +174,9 @@ export class DeliverablesController {
     @Body() dto: TeamLeadReviewDeliverableDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    if (!(await this.isTeamLeadOrAdmin(user))) {
+      throw new ForbiddenException('Only a Team Lead or Administrator can review deliverable candidates');
+    }
     return this.deliverables.teamLeadReview(
       id,
       user,
@@ -148,6 +186,7 @@ export class DeliverablesController {
   }
 
   @Post(':id/publish')
+  @RequireAnyPermissions('teams.manage', 'organizations.manage')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Admin/Team Lead publishes approved deliverable to Web3 Customer' })
   @ApiParam({ name: 'id', description: 'Deliverable ID' })
@@ -156,6 +195,9 @@ export class DeliverablesController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    if (!(await this.isTeamLeadOrAdmin(user))) {
+      throw new ForbiddenException('Only a Team Lead or Administrator can publish deliverables');
+    }
     return this.deliverables.publish(id, user);
   }
 

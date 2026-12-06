@@ -390,10 +390,32 @@ export class EnterpriseContractService {
       'STAFF',
       'INTERNAL_SALES',
       'SALES',
+      'SALES_MANAGER',
+      'TEAM_LEAD',
+      'INTERNAL_SUPPORT',
       'CONTRACT_MANAGER',
       'LEGAL_REVIEWER',
     ]);
     return (user.roles || []).some((r) => staffRoles.has(String(r).toUpperCase().trim()));
+  }
+
+  private async isAuthorizedInternalActor(actor?: {
+    userId?: string;
+    email?: string;
+    isPlatformAdmin?: boolean;
+    roles?: string[];
+  }): Promise<boolean> {
+    if (!actor) return false;
+    if (this.isInternalProviderActor(actor)) return true;
+    if (actor.userId && this.paymentPermissions) {
+      try {
+        const liveRoles = await this.paymentPermissions.getUserRoles(actor.userId);
+        if (this.isInternalProviderActor({ ...actor, roles: liveRoles })) return true;
+      } catch {
+        // ignore if userId is not an ObjectId in mocked unit tests
+      }
+    }
+    return false;
   }
 
   private async resolveUserOrganizationId(user?: {
@@ -603,7 +625,14 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 4. MULTI-STEP CONTRACT CREATION (STEPS 1-6)
   // ─────────────────────────────────────────────────────────────────────────────
-  async createContract(dto: CreateEnterpriseContractDto, actorUserId: string) {
+  async createContract(
+    dto: CreateEnterpriseContractDto,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Sales or Admin staff can create enterprise contracts.');
+    }
     const now = new Date();
     const year = now.getUTCFullYear();
     const randomSuffix = randomUUID().replace(/-/g, '').slice(0, 4).toUpperCase();
@@ -908,7 +937,15 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 5. UPDATE CONTRACT DRAFT
   // ─────────────────────────────────────────────────────────────────────────────
-  async updateContract(contractId: string, updates: Partial<CreateEnterpriseContractDto>, actorUserId: string) {
+  async updateContract(
+    contractId: string,
+    updates: Partial<CreateEnterpriseContractDto>,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Sales or Admin staff can update enterprise contracts.');
+    }
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
@@ -970,11 +1007,22 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 6. SUBMIT DRAFT FOR INTERNAL REVIEW (STEP 7)
   // ─────────────────────────────────────────────────────────────────────────────
-  async submitForReview(contractId: string, actorUserId: string) {
+  async submitForReview(
+    contractId: string,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+  ) {
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
     if (!contract) throw new NotFoundException('Contract not found.');
+    if (
+      actor &&
+      !(await this.isAuthorizedInternalActor(actor)) &&
+      !(await this.hasCustomerContractOwnership(contract, actor))
+    ) {
+      throw new ForbiddenException('You are not authorized to submit this contract for review.');
+    }
 
     if (contract.lifecycleStatus !== 'DRAFT' && contract.lifecycleStatus !== 'CHANGES_REQUESTED') {
       throw new BadRequestException('Contract is not in a submittable draft state.');
@@ -1010,7 +1058,15 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 7. INTERNAL & LEGAL REVIEW DECISION (STEP 7)
   // ─────────────────────────────────────────────────────────────────────────────
-  async reviewContract(contractId: string, dto: ReviewContractDto, actorUserId: string) {
+  async reviewContract(
+    contractId: string,
+    dto: ReviewContractDto,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Legal or Admin reviewers can review contracts.');
+    }
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
@@ -1086,7 +1142,14 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 8. SEND CONTRACT TO CUSTOMER (STEP 8)
   // ─────────────────────────────────────────────────────────────────────────────
-  async sendToCustomer(contractId: string, actorUserId: string) {
+  async sendToCustomer(
+    contractId: string,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Sales or Admin staff can dispatch contracts to customers.');
+    }
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
@@ -1172,11 +1235,23 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 9. CUSTOMER DECISION (STEP 8)
   // ─────────────────────────────────────────────────────────────────────────────
-  async customerDecision(contractId: string, dto: CustomerDecisionDto, actorUserId: string) {
+  async customerDecision(
+    contractId: string,
+    dto: CustomerDecisionDto,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+  ) {
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
     if (!contract) throw new NotFoundException('Contract not found.');
+    if (
+      actor &&
+      !(await this.isAuthorizedInternalActor(actor)) &&
+      !(await this.hasCustomerContractOwnership(contract, actor))
+    ) {
+      throw new ForbiddenException('You are not authorized to record a decision on this contract.');
+    }
 
     const now = new Date();
     let newLifecycle = contract.lifecycleStatus;
@@ -2387,9 +2462,6 @@ export class EnterpriseContractService {
             return (
               cleanInv === cleanInput ||
               cleanCtr === cleanInput ||
-              cleanInv.includes(cleanInput) ||
-              cleanInput.includes(cleanInv) ||
-              (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
               (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
             );
           }) || null;
@@ -2545,9 +2617,6 @@ export class EnterpriseContractService {
             return (
               cleanInv === cleanInput ||
               cleanCtr === cleanInput ||
-              cleanInv.includes(cleanInput) ||
-              cleanInput.includes(cleanInv) ||
-              (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
               (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
             );
           }) || null;
@@ -2564,6 +2633,17 @@ export class EnterpriseContractService {
       }
     }
     if (!contract) throw new NotFoundException('Contract not found.');
+    const contractStatusUpper = String(contract.status || '').toUpperCase();
+    const contractLifecycleUpper = String(contract.lifecycleStatus || '').toUpperCase();
+    if (
+      ['TERMINATED', 'CANCELLED', 'EXPIRED'].includes(contractStatusUpper) ||
+      ['TERMINATED', 'CANCELLED', 'EXPIRED'].includes(contractLifecycleUpper)
+    ) {
+      throw new BadRequestException({
+        code: 'CONTRACT_NOT_PAYABLE',
+        message: 'Cannot confirm payment for a terminated, cancelled, or expired contract.',
+      });
+    }
 
     const invoice = await this.invoicesCol.findOne({
       $or: [{ contractId: contract._id.toString() }, { contractNumber: contract.contractNumber }],
@@ -2997,7 +3077,15 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 12. AMENDMENTS & RENEWALS
   // ─────────────────────────────────────────────────────────────────────────────
-  async amendContract(contractId: string, dto: AmendContractDto, actorUserId: string) {
+  async amendContract(
+    contractId: string,
+    dto: AmendContractDto,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Sales or Admin staff can amend contracts.');
+    }
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
@@ -3051,7 +3139,15 @@ export class EnterpriseContractService {
     return this.getContractDetail(contractId);
   }
 
-  async renewContract(contractId: string, renewalMonths: number = 12, actorUserId: string) {
+  async renewContract(
+    contractId: string,
+    renewalMonths: number = 12,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Sales or Admin staff can renew contracts.');
+    }
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
@@ -3098,7 +3194,15 @@ export class EnterpriseContractService {
     return this.getContractDetail(contractId);
   }
 
-  async terminateContract(contractId: string, dto: TerminateContractDto, actorUserId: string) {
+  async terminateContract(
+    contractId: string,
+    dto: TerminateContractDto,
+    actorUserId: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+  ) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal Sales, Legal, or Admin staff can terminate contracts.');
+    }
     const contract = await this.contractsCol.findOne({
       _id: new Types.ObjectId(contractId),
     });
@@ -3127,6 +3231,29 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    if (contract.organizationId && Types.ObjectId.isValid(contract.organizationId)) {
+      await this.orgsCol.updateOne(
+        {
+          _id: new Types.ObjectId(contract.organizationId),
+          $or: [
+            { activeContractId: contract._id.toString() },
+            { activeContractNumber: contract.contractNumber },
+          ],
+        },
+        {
+          $set: {
+            contractStatus: 'TERMINATED',
+            modernizationStatus: 'TERMINATED',
+            updatedAt: now,
+          },
+          $unset: {
+            activeContractId: 1,
+            activeContractNumber: 1,
+          },
+        },
+      );
+    }
 
     const notifications = this.getNotificationsService();
     if (notifications) {
@@ -3261,7 +3388,15 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. SELECTABLE CUSTOMERS (ORGS & CONVERTED LEADS)
   // ─────────────────────────────────────────────────────────────────────────────
-  async getSelectableCustomers() {
+  async getSelectableCustomers(actor?: {
+    userId?: string;
+    email?: string;
+    isPlatformAdmin?: boolean;
+    roles?: string[];
+  }) {
+    if (actor && !(await this.isAuthorizedInternalActor(actor))) {
+      throw new ForbiddenException('Only internal staff can list selectable customers.');
+    }
     const orgs = await this.orgsCol
       .find({
         type: { $nin: ['SELF_SERVICE'] },
@@ -3315,7 +3450,10 @@ export class EnterpriseContractService {
     }
   }
 
-  async validateContractIntegrity(contractIdOrNumber: string) {
+  async validateContractIntegrity(
+    contractIdOrNumber: string,
+    actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
+  ) {
     let contract: any = null;
     if (Types.ObjectId.isValid(contractIdOrNumber)) {
       contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(contractIdOrNumber) });
@@ -3324,6 +3462,13 @@ export class EnterpriseContractService {
       contract = await this.contractsCol.findOne({ contractNumber: contractIdOrNumber });
     }
     if (!contract) throw new NotFoundException('Contract not found.');
+    if (
+      actor &&
+      !(await this.isAuthorizedInternalActor(actor)) &&
+      !(await this.hasCustomerContractOwnership(contract, actor))
+    ) {
+      throw new ForbiddenException('You are not authorized to validate this contract.');
+    }
 
     return EnterpriseContractValidator.validate(contract);
   }

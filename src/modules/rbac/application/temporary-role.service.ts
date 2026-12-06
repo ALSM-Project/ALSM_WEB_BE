@@ -8,6 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { FilterQuery, Model } from 'mongoose';
 import { TemporaryRole, TemporaryRoleDocument } from '../infrastructure/schemas/temporary-role.schema';
 import { User, UserDocument } from '../../users/infrastructure/user.schema';
@@ -113,6 +114,9 @@ export class TemporaryRoleService {
     }
     if ((targetUser as { isLocked?: boolean }).isLocked) {
       throw new BadRequestException('A locked account cannot receive a temporary role');
+    }
+    if ((targetUser as { isActive?: boolean }).isActive === false) {
+      throw new BadRequestException('A deactivated account cannot receive a temporary role');
     }
 
     // A user can only have one active temporary role at a time
@@ -565,6 +569,7 @@ export class TemporaryRoleService {
     return headers + rows.join('\n');
   }
 
+  @Cron(CronExpression.EVERY_5_MINUTES)
   async expireTemporaryRolesCron() {
     const now = new Date();
     const result = await this.tempRoleModel.updateMany(

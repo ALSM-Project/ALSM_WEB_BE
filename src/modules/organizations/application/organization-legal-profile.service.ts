@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -38,35 +39,63 @@ export class OrganizationLegalProfileService {
     return this.taxLookupProvider.lookup(taxId);
   }
 
-  private async resolveOrganization(orgId: string, userId?: string): Promise<OrganizationDocument> {
-    if (orgId && orgId !== 'current' && orgId !== 'me' && Types.ObjectId.isValid(orgId)) {
-      const org = await this.orgModel.findById(orgId);
-      if (org) return org;
-    }
+  private async resolveOrganization(
+    orgId: string,
+    userId?: string,
+    isPlatformAdmin = false,
+    requireAdminRole = false,
+  ): Promise<OrganizationDocument> {
+    let resolvedOrg: OrganizationDocument | null = null;
 
-    if (userId) {
+    if (orgId && orgId !== 'current' && orgId !== 'me' && Types.ObjectId.isValid(orgId)) {
+      resolvedOrg = await this.orgModel.findById(orgId);
+      if (!resolvedOrg) {
+        throw new NotFoundException(`Organization not found: ${orgId}`);
+      }
+    } else if (userId) {
       const userObjId = Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : null;
-      const org = await this.orgModel.findOne({
+      resolvedOrg = await this.orgModel.findOne({
         $or: [
           ...(userObjId ? [{ 'members.userId': userObjId }] : []),
           { 'members.userId': userId },
         ],
       });
-      if (org) return org;
-
-      const newOrg = await this.orgModel.create({
-        name: 'My Organization',
-        type: 'SELF_SERVICE',
-        members: [{ userId: userObjId || userId, role: 'OWNER' }],
-      });
-      return newOrg;
+      if (!resolvedOrg) {
+        resolvedOrg = await this.orgModel.create({
+          name: 'My Organization',
+          type: 'SELF_SERVICE',
+          members: [{ userId: userObjId || userId, role: 'OWNER' }],
+        });
+      }
     }
 
-    throw new NotFoundException(`Organization not found: ${orgId}`);
+    if (!resolvedOrg) {
+      throw new NotFoundException(`Organization not found: ${orgId}`);
+    }
+
+    if (
+      userId &&
+      !isPlatformAdmin &&
+      Array.isArray(resolvedOrg.members) &&
+      resolvedOrg.members.length > 0
+    ) {
+      const membership = resolvedOrg.members.find((m) => m.userId?.toString() === userId);
+      if (!membership) {
+        throw new ForbiddenException('You do not belong to this organization');
+      }
+      if (
+        requireAdminRole &&
+        !['OWNER', 'ADMIN'].includes(String(membership.role || '').toUpperCase())
+      ) {
+        throw new ForbiddenException('Only Organization Owner or Admin can update company legal profile');
+      }
+    }
+
+    return resolvedOrg;
   }
 
-  async getLegalProfile(organizationId: string, userId?: string) {
-    const org = await this.resolveOrganization(organizationId, userId);
+  async getLegalProfile(organizationId: string, userId?: string, isPlatformAdmin = false) {
+    const org = await this.resolveOrganization(organizationId, userId, isPlatformAdmin, false);
 
     return {
       organizationId: org._id.toString(),
@@ -90,14 +119,18 @@ export class OrganizationLegalProfileService {
     dto: UpdateOrganizationLegalProfileDto,
     actorUserId?: string,
     ipAddress?: string,
+    isPlatformAdmin = false,
   ) {
     this.validateLegalProfileInput(dto);
 
-    const org = await this.resolveOrganization(organizationId, actorUserId);
+    const org = await this.resolveOrganization(organizationId, actorUserId, isPlatformAdmin, true);
 
     const verificationStatus =
-      dto.verificationStatus ||
-      (dto.dataSource === 'VERIFIED_BUSINESS_REGISTRY_API' ? 'TAX_VERIFIED' : 'UNVERIFIED');
+      dto.dataSource === 'VERIFIED_BUSINESS_REGISTRY_API'
+        ? 'TAX_VERIFIED'
+        : isPlatformAdmin && dto.verificationStatus
+          ? dto.verificationStatus
+          : 'UNVERIFIED';
 
     const updatedLegalProfile = {
       taxId: dto.taxId.trim(),

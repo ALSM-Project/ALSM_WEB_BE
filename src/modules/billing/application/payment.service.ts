@@ -304,9 +304,12 @@ export class PaymentService implements OnModuleInit {
 
   // ─── Check Payment Status (Polling Endpoint) ──────────────
 
-  async getPaymentStatus(paymentId: string) {
+  async getPaymentStatus(paymentId: string, actorUserId?: string, isPlatformAdmin = false) {
     const payment = await this.paymentRepo.findById(paymentId);
     if (!payment) throw new NotFoundException('Payment not found');
+    if (actorUserId && !isPlatformAdmin && String(payment.userId) !== actorUserId) {
+      throw new ForbiddenException('You are not authorized to inspect this payment');
+    }
 
     if (payment.status === PaymentStatus.PENDING && new Date() > payment.expiresAt) {
       await this.paymentRepo.updateStatus(paymentId, PaymentStatus.EXPIRED);

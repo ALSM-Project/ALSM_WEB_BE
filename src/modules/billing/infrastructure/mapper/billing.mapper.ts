@@ -50,7 +50,7 @@ export class InvoiceMapper {
       planTier: raw.planTier || ('ENTERPRISE' as any),
       planName:
         raw.planName ||
-        (raw.contractNumber ? `Hợp đồng ${raw.contractNumber}` : 'Enterprise Modernization Plan'),
+        (raw.contractNumber ? `Contract ${raw.contractNumber}` : 'Enterprise Modernization Plan'),
       subtotalVnd: raw.subtotalVnd ?? raw.subtotal,
       vatRate: raw.vatRate ?? 10,
       taxAmountVnd: raw.taxAmountVnd ?? raw.taxAmount,

@@ -62,9 +62,15 @@ export class EnterpriseContractController {
   }
 
   @Get('customers')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Get selectable organizations and converted leads for contract creation' })
-  async getCustomers() {
-    return this.contractService.getSelectableCustomers();
+  async getCustomers(@CurrentUser() user: AuthenticatedUser) {
+    return this.contractService.getSelectableCustomers({
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Get()
@@ -113,7 +119,12 @@ export class EnterpriseContractController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateEnterpriseContractDto,
   ) {
-    return this.contractService.createContract(dto, user.userId);
+    return this.contractService.createContract(dto, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Put(':id')
@@ -124,14 +135,24 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() updates: Partial<CreateEnterpriseContractDto>,
   ) {
-    return this.contractService.updateContract(id, updates, user.userId);
+    return this.contractService.updateContract(id, updates, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/submit-review')
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Submit contract draft for internal and legal review' })
   async submitForReview(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
-    return this.contractService.submitForReview(id, user.userId);
+    return this.contractService.submitForReview(id, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/review')
@@ -142,14 +163,24 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() dto: ReviewContractDto,
   ) {
-    return this.contractService.reviewContract(id, dto, user.userId);
+    return this.contractService.reviewContract(id, dto, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/send')
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Send contract to customer for online preview and signature' })
   async sendToCustomer(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
-    return this.contractService.sendToCustomer(id, user.userId);
+    return this.contractService.sendToCustomer(id, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/decision')
@@ -160,7 +191,12 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() dto: CustomerDecisionDto,
   ) {
-    return this.contractService.customerDecision(id, dto, user.userId);
+    return this.contractService.customerDecision(id, dto, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Get(':id/invoice')
@@ -293,7 +329,12 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() dto: AmendContractDto,
   ) {
-    return this.contractService.amendContract(id, dto, user.userId);
+    return this.contractService.amendContract(id, dto, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/renew')
@@ -304,7 +345,12 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body('renewalMonths') months: number = 12,
   ) {
-    return this.contractService.renewContract(id, months, user.userId);
+    return this.contractService.renewContract(id, months, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Post(':id/terminate')
@@ -315,13 +361,24 @@ export class EnterpriseContractController {
     @Param('id') id: string,
     @Body() dto: TerminateContractDto,
   ) {
-    return this.contractService.terminateContract(id, dto, user.userId);
+    return this.contractService.terminateContract(id, dto, user.userId, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Get(':id/validation')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Validate legal completeness and statutory fields of contract' })
-  async validateContract(@Param('id') id: string) {
-    return this.contractService.validateContractIntegrity(id);
+  async validateContract(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.contractService.validateContractIntegrity(id, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
   }
 
   @Get(':id/pdf')

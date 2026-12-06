@@ -12,6 +12,7 @@ import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware
 import { CreateDeliverableCandidateDto } from '../presentation/deliverable.dto';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
+import { Project, ProjectDocument } from '../../projects/infrastructure/project.schema';
 
 @Injectable()
 export class DeliverableService {
@@ -19,6 +20,9 @@ export class DeliverableService {
     @InjectModel(DeliverableDocument.name)
     private readonly deliverableModel: Model<DeliverableDocument>,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional()
+    @InjectModel(Project.name)
+    private readonly projectModel?: Model<ProjectDocument>,
   ) {}
 
   private map(doc: DeliverableDocument): DeliverableRecord {
@@ -55,6 +59,9 @@ export class DeliverableService {
     projectId?: string,
     isInternalStaff = false,
   ): Promise<DeliverableRecord[]> {
+    if (!isInternalStaff && (!organizationId || !Types.ObjectId.isValid(organizationId))) {
+      return [];
+    }
     const filter: any = {};
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
       filter.organizationId = new Types.ObjectId(organizationId);
@@ -87,6 +94,9 @@ export class DeliverableService {
     if (!Types.ObjectId.isValid(id)) {
       throw new NotFoundException('Deliverable not found');
     }
+    if (!isInternalStaff && (!organizationId || !Types.ObjectId.isValid(organizationId))) {
+      throw new NotFoundException('Deliverable not found');
+    }
     const filter: any = { _id: new Types.ObjectId(id) };
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
       filter.organizationId = new Types.ObjectId(organizationId);
@@ -110,10 +120,31 @@ export class DeliverableService {
     organizationId: string,
     projectName = 'Enterprise Modernization Project',
   ): Promise<DeliverableRecord> {
+    if (!Types.ObjectId.isValid(dto.projectId)) {
+      throw new BadRequestException('Invalid projectId');
+    }
+    let resolvedOrgId = Types.ObjectId.isValid(organizationId) ? organizationId : '';
+    let resolvedProjectName = projectName;
+    if (this.projectModel) {
+      const project = await this.projectModel.findById(dto.projectId).exec();
+      if (!project) {
+        throw new NotFoundException('Project not found');
+      }
+      if (!resolvedOrgId && project.organizationId) {
+        resolvedOrgId = project.organizationId.toString();
+      }
+      if (project.name) {
+        resolvedProjectName = project.name;
+      }
+    }
+    if (!Types.ObjectId.isValid(resolvedOrgId)) {
+      throw new BadRequestException('Cannot determine a valid organizationId for deliverable');
+    }
+
     const doc = new this.deliverableModel({
       projectId: new Types.ObjectId(dto.projectId),
-      projectName,
-      organizationId: new Types.ObjectId(organizationId),
+      projectName: resolvedProjectName,
+      organizationId: new Types.ObjectId(resolvedOrgId),
       version: dto.version,
       title: dto.title,
       description: dto.description,
@@ -146,6 +177,12 @@ export class DeliverableService {
     const doc = await this.deliverableModel.findById(id).exec();
     if (!doc) {
       throw new NotFoundException('Deliverable not found');
+    }
+    if (doc.status === 'PUBLISHED') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_ALREADY_PUBLISHED',
+        message: 'A published deliverable cannot be returned for internal review',
+      });
     }
 
     doc.status = decision === 'APPROVED' ? 'APPROVED' : 'REVISION_REQUESTED';
@@ -193,6 +230,18 @@ export class DeliverableService {
     const doc = await this.deliverableModel.findById(id).exec();
     if (!doc) {
       throw new NotFoundException('Deliverable not found');
+    }
+    if (doc.status === 'PUBLISHED') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_ALREADY_PUBLISHED',
+        message: 'Deliverable has already been published',
+      });
+    }
+    if (doc.status !== 'APPROVED') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_NOT_APPROVED',
+        message: 'Deliverable must be approved by a Team Lead before publishing',
+      });
     }
 
     doc.status = 'PUBLISHED';
@@ -254,6 +303,12 @@ export class DeliverableService {
       .exec();
     if (!doc) {
       throw new NotFoundException('Deliverable not found');
+    }
+    if (doc.status === 'DRAFT' || doc.status === 'IN_REVIEW') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_NOT_READY_FOR_CUSTOMER_REVIEW',
+        message: 'Deliverable is not yet published or ready for customer review',
+      });
     }
 
     doc.status = decision === 'APPROVED' ? 'APPROVED' : 'REVISION_REQUESTED';

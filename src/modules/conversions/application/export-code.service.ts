@@ -619,7 +619,7 @@ function Sidebar({ currentId }: { currentId: string }) {
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Tìm màn hình"
+          placeholder="Search screens"
           style={{
             width: '100%',
             boxSizing: 'border-box',
@@ -653,7 +653,7 @@ function Sidebar({ currentId }: { currentId: string }) {
           </div>
         ))}
         {filtered.length === 0 && (
-          <div style={{ padding: '8px 12px', fontSize: 12, color: '#64748b' }}>Không tìm thấy màn hình phù hợp.</div>
+          <div style={{ padding: '8px 12px', fontSize: 12, color: '#64748b' }}>No matching screens found.</div>
         )}
       </nav>
     </aside>

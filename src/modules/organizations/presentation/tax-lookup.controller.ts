@@ -27,6 +27,8 @@ export class TaxLookupController {
   }
 
   @Get('tax-lookup/:taxId')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Lookup company information by Tax ID' })
   async lookupTaxId(@Param('taxId') taxId: string) {
     return this.legalProfileService.lookupTaxId(taxId);
@@ -40,7 +42,7 @@ export class TaxLookupController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.legalProfileService.getLegalProfile(id, user?.userId);
+    return this.legalProfileService.getLegalProfile(id, user?.userId, user?.isPlatformAdmin);
   }
 
   @Put('organizations/:id/legal-profile')
@@ -54,6 +56,6 @@ export class TaxLookupController {
     @Req() req: Request,
   ) {
     const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
-    return this.legalProfileService.updateLegalProfile(id, dto, user.userId, ipAddress);
+    return this.legalProfileService.updateLegalProfile(id, dto, user.userId, ipAddress, user?.isPlatformAdmin);
   }
 }
