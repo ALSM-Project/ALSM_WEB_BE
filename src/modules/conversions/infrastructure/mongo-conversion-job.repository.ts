@@ -3,6 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { ConversionJob, ConversionJobDocument } from './conversion-job.schema';
 import {
+  ConversionExecutionRecord,
   ConversionJobRecord,
   ConversionJobRepository,
   ConversionJobStatus,
@@ -17,7 +18,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
   constructor(@InjectModel(ConversionJob.name) private readonly model: Model<ConversionJob>) {}
 
   async create(
-    input: Omit<ConversionJobRecord, 'id' | 'createdAt' | 'updatedAt'>,
+    input: Omit<ConversionExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<ConversionJobRecord> {
     return this.map(
       await this.model.create({
@@ -83,6 +84,40 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
     return docs.map((doc) => this.map(doc));
   }
 
+  async findActiveScreens(
+    projectId: string,
+    organizationId: string,
+    screenIds: string[],
+    updatedAfter: Date,
+  ): Promise<Set<string>> {
+    if (!screenIds.length) return new Set();
+    const clean = (value: string) => value.replace(/\.(bms|dspf|cob|cbl|cpy)$/i, '');
+    const keys = [...new Set(screenIds.flatMap((id) => [id, clean(id)]))];
+    // Legacy screen aliases may use either casing or a legacy extension.
+    const aliases = screenIds.map((id) => clean(id).replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&'));
+    const alias = new RegExp('^(?:' + aliases.join('|') + ')(\\.(bms|dspf|cob|cbl|cpy))?$', 'i');
+    const rows = await this.model
+      .find({
+        organizationId: toValidObjectId(organizationId),
+        projectId: toValidObjectId(projectId),
+        status: { $in: [ConversionJobStatus.QUEUED, ConversionJobStatus.PROCESSING] },
+        updatedAt: { $gt: updatedAfter },
+        $or: [{ screenId: alias }, { inputReference: { $in: keys } }],
+      })
+      .select({ screenId: 1, inputReference: 1, _id: 0 })
+      .lean()
+      .exec();
+    const byScreen = new Set(
+      rows.flatMap((row) => (row.screenId ? [clean(row.screenId).toLowerCase()] : [])),
+    );
+    const byInput = new Set(rows.map((row) => row.inputReference));
+    return new Set(
+      screenIds.filter(
+        (id) => byScreen.has(clean(id).toLowerCase()) || byInput.has(id) || byInput.has(clean(id)),
+      ),
+    );
+  }
+
   async retry(
     id: string,
     organizationId: string,
@@ -110,6 +145,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
             startedAt: 1,
             processingToken: 1,
             processingLeaseExpiresAt: 1,
+            deliveryBatchId: 1,
           },
           $inc: { executionGeneration: 1 },
         },
@@ -124,12 +160,14 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
     token: string,
     leaseExpiresAt: Date,
     executionGeneration: number,
-  ): Promise<ConversionJobRecord | null> {
+    deliveryBatchId?: string,
+  ): Promise<ConversionExecutionRecord | null> {
     const jobObjId = toValidObjectId(id);
     const doc = await this.model
       .findOneAndUpdate(
         {
           _id: jobObjId,
+          deliveryBatchId: deliveryBatchId ?? { $exists: false },
           $expr: { $lt: [{ $ifNull: ['$attemptCount', 0] }, { $ifNull: ['$maxAttempts', 3] }] },
           $and: [
             executionGeneration === 0
@@ -159,7 +197,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
         { new: true },
       )
       .exec();
-    return doc ? this.map(doc) : null;
+    return doc ? this.mapExecution(doc) : null;
   }
 
   async renewProcessingLease(id: string, token: string, leaseExpiresAt: Date): Promise<boolean> {
@@ -218,7 +256,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
   async listDeliveryRecoveryCandidates(
     queuedBefore: Date,
     afterId?: string,
-  ): Promise<ConversionJobRecord[]> {
+  ): Promise<ConversionExecutionRecord[]> {
     const docs = await this.model
       .find({
         ...(afterId ? { _id: { $gt: toValidObjectId(afterId) } } : {}),
@@ -233,7 +271,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
       .sort({ _id: 1 })
       .limit(100)
       .exec();
-    return docs.map((doc) => this.map(doc));
+    return docs.map((doc) => this.mapExecution(doc));
   }
 
   async markUndeliveredFailed(
@@ -459,6 +497,16 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
       .select({ completedAt: 1, updatedAt: 1 })
       .exec();
     return latest?.completedAt ?? latest?.updatedAt ?? null;
+  }
+
+  private mapExecution(doc: ConversionJobDocument): ConversionExecutionRecord {
+    return {
+      ...this.map(doc),
+      ...(doc.deliveryBatchId ? { deliveryBatchId: doc.deliveryBatchId } : {}),
+      ...(doc.sourceSnapshotReference
+        ? { sourceSnapshotReference: doc.sourceSnapshotReference }
+        : {}),
+    };
   }
 
   private map(doc: ConversionJobDocument): ConversionJobRecord {

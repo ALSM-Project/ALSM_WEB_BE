@@ -1,10 +1,16 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
-import { ConversionPriority, ConversionQueueHealth, ConversionQueuePort } from '../domain/conversion-job.types';
+import {
+  ConversionDelivery,
+  ConversionPriority,
+  ConversionQueueHealth,
+  ConversionQueuePort,
+} from '../domain/conversion-job.types';
 
 export const CONVERSION_QUEUE_NAME = 'conversion';
 export const CONVERSION_QUEUE_READY_TIMEOUT_MS = 3000;
+export type ConversionQueuePayload = ConversionDelivery | { deliveries: ConversionDelivery[] };
 export const BULLMQ_PRIORITY: Record<ConversionPriority, number> = {
   [ConversionPriority.HIGH]: 1,
   [ConversionPriority.NORMAL]: 5,
@@ -14,7 +20,7 @@ export const BULLMQ_PRIORITY: Record<ConversionPriority, number> = {
 @Injectable()
 export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestroy {
   private readonly logger = new Logger(BullMqConversionQueue.name);
-  private queue?: Queue<{ conversionJobId: string; executionGeneration: number }>;
+  private queue?: Queue<ConversionQueuePayload>;
 
   constructor(private readonly config: ConfigService) {
     // CONVERSION_WORKER_ENABLED is declared as Joi.boolean() in environment.validation.ts,
@@ -54,6 +60,25 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
     priority: ConversionPriority,
     executionGeneration = 0,
   ): Promise<void> {
+    return this.add(`${conversionJobId}-${executionGeneration}`, priority, {
+      conversionJobId,
+      executionGeneration,
+    });
+  }
+
+  async enqueueBatch(
+    id: string,
+    priority: ConversionPriority,
+    deliveries: ConversionDelivery[],
+  ): Promise<void> {
+    return this.add(id, priority, { deliveries });
+  }
+
+  private async add(
+    id: string,
+    priority: ConversionPriority,
+    payload: ConversionQueuePayload,
+  ): Promise<void> {
     if (!this.queue || !this.config.get<boolean>('CONVERSION_WORKER_ENABLED')) {
       throw new Error(
         'Conversion queue is not configured (CONVERSION_WORKER_ENABLED is not enabled)',
@@ -62,18 +87,14 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
     // Bound readiness separately: BullMQ awaits its first connection before it
     // issues a command, so commandTimeout alone cannot bound a cold start.
     await this.waitForReady(this.queue);
-    await this.queue.add(
-      'execute-conversion',
-      { conversionJobId, executionGeneration },
-      {
-        jobId: `${conversionJobId}-${executionGeneration}`,
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 1000 },
-        priority: BULLMQ_PRIORITY[priority],
-        removeOnComplete: 1000,
-        removeOnFail: 5000,
-      },
-    );
+    await this.queue.add('execute-conversion', payload, {
+      jobId: id,
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 1000 },
+      priority: BULLMQ_PRIORITY[priority],
+      removeOnComplete: 1000,
+      removeOnFail: 5000,
+    });
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -89,10 +110,13 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
   async deliveryState(
     conversionJobId: string,
     executionGeneration: number,
+    deliveryBatchId?: string,
   ): Promise<'pending' | 'terminal' | 'missing'> {
     if (!this.queue) throw new Error('Conversion queue is not configured');
     await this.waitForReady(this.queue);
-    const job = await this.queue.getJob(`${conversionJobId}-${executionGeneration}`);
+    const job = await this.queue.getJob(
+      deliveryBatchId ?? `${conversionJobId}-${executionGeneration}`,
+    );
     if (!job) return 'missing';
     const state = await job.getState();
     if (state === 'unknown') return 'missing';

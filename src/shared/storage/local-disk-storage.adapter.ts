@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { StoragePort, StoredFile, StoredFileInput } from './storage.port';
+import { mapFilesConcurrently } from '../utils/map-files-concurrently';
 
 /** Local filesystem implementation of StoragePort, rooted at STORAGE_ROOT. Swap for an S3/GridFS adapter later without touching callers. */
 @Injectable()
@@ -17,13 +18,31 @@ export class LocalDiskStorageAdapter implements StoragePort {
   async writeFiles(scopeKey: string, files: StoredFileInput[]): Promise<string> {
     const storageReference = [this.sanitizeSegment(scopeKey), randomUUID()].join('/');
     const targetDir = this.resolvePath(storageReference);
-    await fs.promises.mkdir(targetDir, { recursive: true });
-    for (const file of files) {
-      const filePath = this.resolveWithinDir(targetDir, file.relativePath);
-      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-      await fs.promises.writeFile(filePath, file.content);
+    const stagingRoot = this.resolvePath('.alsm-staging');
+    await fs.promises.mkdir(stagingRoot, { recursive: true });
+    const stagingDir = await fs.promises.mkdtemp(path.join(stagingRoot, 'write-'));
+    try {
+      await this.writeStaged(stagingDir, files);
+      await fs.promises.mkdir(path.dirname(targetDir), { recursive: true });
+      await fs.promises.rename(stagingDir, targetDir);
+    } finally {
+      await fs.promises.rm(stagingDir, { recursive: true, force: true });
     }
     return storageReference;
+  }
+
+  private async writeStaged(targetDir: string, files: StoredFileInput[]): Promise<void> {
+    const writes = new Map<string, { filePath: string; content: Buffer }>();
+    for (const file of files) {
+      const filePath = this.resolveWithinDir(targetDir, file.relativePath);
+      const key = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+      writes.set(key, { filePath, content: file.content });
+    }
+    const directories = [...new Set([...writes.values()].map((file) => path.dirname(file.filePath)))];
+    await mapFilesConcurrently(directories, (dir) => fs.promises.mkdir(dir, { recursive: true }));
+    await mapFilesConcurrently([...writes.values()], ({ filePath, content }) =>
+      fs.promises.writeFile(filePath, content),
+    );
   }
 
   resolvePath(storageReference: string): string {

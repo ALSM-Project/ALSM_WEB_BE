@@ -297,6 +297,7 @@ import { PROJECT_REPOSITORY } from './modules/projects/domain/project.types';
 import { MongoProjectRepository } from './modules/projects/infrastructure/mongo-project.repository';
 import {
   CONVERSION_ENGINE,
+  COBOL_BATCH_SOURCE,
   CONVERSION_JOB_REPOSITORY,
   CONVERSION_QUEUE,
 } from './modules/conversions/domain/conversion-job.types';
@@ -306,6 +307,7 @@ import { STORAGE_PORT } from './shared/storage/storage.port';
 import { LocalDiskStorageAdapter } from './shared/storage/local-disk-storage.adapter';
 import { BmsDspfConversionAdapter } from './modules/conversions/infrastructure/bms-dspf-conversion.adapter';
 import { CobolJavaConversionAdapter } from './modules/conversions/infrastructure/cobol-java-conversion.adapter';
+import { CobolSourceSnapshot } from './modules/conversions/infrastructure/cobol-source-snapshot';
 import { ConversionEngineRouter } from './modules/conversions/infrastructure/conversion-engine.router';
 import { UploadConversionSourceService } from './modules/conversions/application/upload-conversion-source.service';
 import { ConversionSourceController } from './modules/conversions/presentation/conversion-source.controller';
@@ -855,6 +857,8 @@ import {
     LocalDiskStorageAdapter,
     BmsDspfConversionAdapter,
     CobolJavaConversionAdapter,
+    CobolSourceSnapshot,
+    { provide: COBOL_BATCH_SOURCE, useExisting: CobolSourceSnapshot },
     { provide: MFA_SECURITY, useExisting: MfaSecurityService },
     { provide: USER_REPOSITORY, useClass: MongoUserRepository },
     { provide: ORGANIZATION_REPOSITORY, useClass: MongoOrganizationRepository },

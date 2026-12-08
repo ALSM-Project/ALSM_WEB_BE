@@ -35,6 +35,21 @@ export interface ConversionJobRecord {
   startedAt?: Date;
   completedAt?: Date;
 }
+export interface ConversionExecutionRecord extends ConversionJobRecord {
+  deliveryBatchId?: string;
+  sourceSnapshotReference?: string;
+}
+
+export interface ConversionDelivery {
+  conversionJobId: string;
+  executionGeneration?: number;
+}
+
+export const COBOL_BATCH_SOURCE = Symbol('COBOL_BATCH_SOURCE');
+export interface CobolBatchSourcePort {
+  batchSize(): number | undefined;
+  capture(organizationId: string, projectId: string): Promise<string | undefined>;
+}
 export interface OperationalJobQuery {
   organizationIds?: string[];
   projectIds?: string[];
@@ -72,7 +87,7 @@ export interface ConversionQueueHealth {
 
 export interface ConversionJobRepository {
   create(
-    input: Omit<ConversionJobRecord, 'id' | 'createdAt' | 'updatedAt'>,
+    input: Omit<ConversionExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<ConversionJobRecord>;
   findById(id: string, organizationId: string): Promise<ConversionJobRecord | null>;
   findByIdAnyOrganization(id: string): Promise<ConversionJobRecord | null>;
@@ -82,6 +97,12 @@ export interface ConversionJobRepository {
     screenId: string,
     organizationId: string,
   ): Promise<ConversionJobRecord[]>;
+  findActiveScreens?(
+    projectId: string,
+    organizationId: string,
+    screenIds: string[],
+    updatedAfter: Date,
+  ): Promise<Set<string>>;
   queryOperationalJobs?(query: OperationalJobQuery): Promise<{
     items: ConversionJobRecord[];
     total: number;
@@ -99,14 +120,15 @@ export interface ConversionJobRepository {
     token: string,
     leaseExpiresAt: Date,
     executionGeneration: number,
-  ): Promise<ConversionJobRecord | null>;
+    deliveryBatchId?: string,
+  ): Promise<ConversionExecutionRecord | null>;
   renewProcessingLease(id: string, token: string, leaseExpiresAt: Date): Promise<boolean>;
   releaseProcessingForRetry(id: string, token: string): Promise<boolean>;
   markAbandonedFailed(id: string, executionGeneration: number): Promise<boolean>;
   listDeliveryRecoveryCandidates(
     queuedBefore: Date,
     afterId?: string,
-  ): Promise<ConversionJobRecord[]>;
+  ): Promise<ConversionExecutionRecord[]>;
   markUndeliveredFailed(
     id: string,
     executionGeneration: number,
@@ -135,11 +157,17 @@ export interface ConversionQueuePort {
   deliveryState(
     conversionJobId: string,
     executionGeneration: number,
+    deliveryBatchId?: string,
   ): Promise<'pending' | 'terminal' | 'missing'>;
   enqueue(
     conversionJobId: string,
     priority: ConversionPriority,
     executionGeneration?: number,
+  ): Promise<void>;
+  enqueueBatch?(
+    id: string,
+    priority: ConversionPriority,
+    deliveries: ConversionDelivery[],
   ): Promise<void>;
   getHealth?(): Promise<ConversionQueueHealth>;
 }
@@ -150,6 +178,7 @@ export interface ConversionEngineInput {
   projectId: string;
   screenId?: string;
   inputReference?: string;
+  sourceSnapshotReference?: string;
   conversionType: ConversionType;
 }
 export interface ConversionEngineOutput {
@@ -158,5 +187,8 @@ export interface ConversionEngineOutput {
 }
 export interface ConversionEnginePort {
   execute(input: ConversionEngineInput): Promise<ConversionEngineOutput>;
+  executeBatch?(
+    inputs: ConversionEngineInput[],
+  ): Promise<Map<string, ConversionEngineOutput | Error>>;
 }
 export const CONVERSION_ENGINE = Symbol('CONVERSION_ENGINE');
