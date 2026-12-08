@@ -19,6 +19,8 @@ export class ConversionJob {
   @Prop() processingToken?: string;
   @Prop() processingLeaseExpiresAt?: Date;
   @Prop() inputReference?: string;
+  @Prop() deliveryBatchId?: string;
+  @Prop() sourceSnapshotReference?: string;
   @Prop() resultReference?: string;
   @Prop() errorCode?: string;
   @Prop() errorMessage?: string;

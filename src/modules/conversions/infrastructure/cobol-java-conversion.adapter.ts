@@ -1,8 +1,11 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
+import { createHash } from 'node:crypto';
 import * as os from 'os';
 import * as path from 'path';
+import { mapFilesConcurrently } from '../../../shared/utils/map-files-concurrently';
+import { CobolSourceSnapshot } from './cobol-source-snapshot';
 import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port';
 import { ConversionEngineInput, ConversionEngineOutput } from '../domain/conversion-job.types';
 import {
@@ -31,6 +34,7 @@ const BATCH_BASE_PACKAGE = 'jp.co.alsm.batch';
 interface ConversionReport {
   converted?: number;
   failed?: number;
+  succeeded?: { programId: string; file: string; outputDirectory: string; javaFiles: number }[];
   failures?: { programId: string; file?: string; line?: number; reason?: string }[];
 }
 
@@ -49,9 +53,16 @@ export class CobolJavaConversionAdapter {
     @Inject(STORAGE_PORT) private readonly storage: StoragePort,
     @Inject(ERROR_LOG_REPOSITORY) private readonly errorLogs: ErrorLogRepository,
     @Inject(SCREEN_REPOSITORY) private readonly screens: ScreenRepository,
+    @Optional() private readonly sourceSnapshot?: CobolSourceSnapshot,
   ) {}
 
   async execute(input: ConversionEngineInput): Promise<ConversionEngineOutput> {
+    if (input.sourceSnapshotReference) {
+      const result = (await this.executeBatch([input])).get(input.conversionJobId);
+      if (result instanceof Error) throw result;
+      if (!result) throw new Error('COBOL engine did not return the retried program');
+      return result;
+    }
     if (!input.inputReference) {
       throw new Error('COBOL conversion requires an uploaded source (inputReference is missing)');
     }
@@ -97,26 +108,7 @@ export class CobolJavaConversionAdapter {
       }
     }
 
-    let jarPath = this.config.get<string>('TOOL2JAVA_JAR_PATH');
-    if (jarPath) {
-      jarPath = path.isAbsolute(jarPath) ? jarPath : path.resolve(process.cwd(), jarPath);
-    } else {
-      const candidatePaths = [
-        path.resolve(process.cwd(), '../ALSM_TOOL_BE/target/akaBatch-1.0.jar'),
-        path.resolve(process.cwd(), '../ALSM_TOOL/tool2java/target/akaBatch-1.0.jar'),
-      ];
-      for (const candidate of candidatePaths) {
-        if (fs.existsSync(candidate)) {
-          jarPath = candidate;
-          break;
-        }
-      }
-      if (!jarPath) {
-        throw new Error(
-          'TOOL2JAVA_JAR_PATH is not configured and neither ../ALSM_TOOL_BE/target/akaBatch-1.0.jar nor ../ALSM_TOOL/tool2java/target/akaBatch-1.0.jar was found',
-        );
-      }
-    }
+    const jarPath = this.resolveJar();
 
     const projectSourcesDir = this.storage.resolvePath(`sources/${input.projectId}`);
     const sourceDir = fs.existsSync(projectSourcesDir)
@@ -137,6 +129,10 @@ export class CobolJavaConversionAdapter {
       // then each program is converted into <outDir>/src/main/java/jp/co/alsm/batch/jobs/<program>/;
       // a program that cannot be converted gets a stub, and conversion_report.json says why.
       const args = [
+        '-XX:+TieredCompilation',
+        '-XX:TieredStopAtLevel=1',
+        '-Xms128m',
+        '-Xmx512m',
         '-jar',
         jarPath,
         '-project',
@@ -226,6 +222,245 @@ export class CobolJavaConversionAdapter {
     }
   }
 
+  async executeBatch(
+    inputs: ConversionEngineInput[],
+  ): Promise<Map<string, ConversionEngineOutput | Error>> {
+    const output = new Map<string, ConversionEngineOutput | Error>();
+    if (!inputs.length) return output;
+    const { organizationId, projectId, sourceSnapshotReference } = inputs[0];
+    if (
+      !this.sourceSnapshot ||
+      !sourceSnapshotReference ||
+      inputs.some(
+        (input) =>
+          input.organizationId !== organizationId ||
+          input.projectId !== projectId ||
+          input.sourceSnapshotReference !== sourceSnapshotReference ||
+          input.conversionType !== inputs[0].conversionType,
+      )
+    ) {
+      throw new Error('Incompatible source snapshots in COBOL conversion batch');
+    }
+    const jarPath = this.resolveJar();
+    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'alsm-conversion-'));
+    const outDir = path.join(workDir, 'out');
+    const sourceDir = path.join(workDir, 'src');
+    try {
+      const encoding = this.config.get<string>('CONVERSION_SOURCE_ENCODING') || '';
+      const verify =
+        String(this.config.get('CONVERSION_VERIFY_BUILD') ?? '').toLowerCase() === 'true';
+      await this.copyToolConfig(jarPath, workDir);
+      const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+      const jarVersion = digest(await fs.promises.readFile(jarPath));
+      const toolConfig = await fs.promises
+        .readFile(path.join(workDir, 'Config.properties'))
+        .catch(() => Buffer.alloc(0));
+      const sources = await this.sourceSnapshot.prepare(
+        organizationId,
+        projectId,
+        sourceSnapshotReference,
+        [jarVersion, digest(toolConfig), encoding, String(verify), BATCH_BASE_PACKAGE],
+        sourceDir,
+      );
+      const availableNames = new Set(
+        [...sources].map((file) => normalizeCopyName(path.posix.basename(file))),
+      );
+      const selected = new Map<string, ConversionEngineInput[]>();
+      const prefix = 'sources/' + projectId + '/';
+      for (const input of inputs) {
+        const screen = input.screenId
+          ? await this.screens.findById(input.screenId, organizationId)
+          : null;
+        const reference = input.inputReference;
+        if (
+          !screen ||
+          screen.projectId !== projectId ||
+          !reference?.startsWith(prefix) ||
+          !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(reference.slice(prefix.length)) ||
+          !screen.name ||
+          /[\\/:,]/.test(screen.name)
+        ) {
+          output.set(
+            input.conversionJobId,
+            new Error('COBOL job source does not belong to the queued project'),
+          );
+          continue;
+        }
+        const sourceFile = reference.slice(prefix.length) + '/' + screen.name;
+        if (!sources.has(sourceFile)) {
+          output.set(
+            input.conversionJobId,
+            new Error('COBOL program is missing from the queued source snapshot'),
+          );
+          continue;
+        }
+        const blockers =
+          screen.dependencyStatus === 'BLOCKED'
+            ? findCopybookBlockers(screen.dependencies ?? []).filter((blocker) => {
+                const match = blocker.match(/'([^']+)'/);
+                return !match || !availableNames.has(normalizeCopyName(match[1]));
+              })
+            : [];
+        if (blockers.length) {
+          output.set(
+            input.conversionJobId,
+            new CopybookDependencyBlockedError(
+              'Blocked by unresolved copybook dependencies: ' + blockers.join(' | '),
+            ),
+          );
+          continue;
+        }
+        const jobs = selected.get(sourceFile) ?? [];
+        jobs.push(input);
+        selected.set(sourceFile, jobs);
+      }
+      if (!selected.size) return output;
+
+      const args = [
+        '-XX:+TieredCompilation',
+        '-XX:TieredStopAtLevel=1',
+        '-Xms128m',
+        '-Xmx512m',
+        '-jar',
+        jarPath,
+        '-project',
+        sourceDir,
+        '-odir',
+        outDir,
+        '-basePackage',
+        BATCH_BASE_PACKAGE,
+        '-only',
+        [...selected.keys()].join(','),
+        verify ? '-scaffold' : '-noverify',
+      ];
+      if (encoding) args.push('-encoding', encoding);
+      const timeoutMs =
+        (this.config.get<number>('CONVERSION_TOOL_TIMEOUT_MS') ?? 120_000) +
+        (selected.size - 1) * (this.config.get<number>('COBOL_BATCH_PROGRAM_TIMEOUT_MS') ?? 5_000);
+      const result = await runConversionTool(
+        this.config.get<string>('JAVA_EXECUTABLE') || 'java',
+        args,
+        {
+          cwd: workDir,
+          timeoutMs,
+        },
+      );
+      if (result.timedOut || result.code !== 0) {
+        const problem = new Error(
+          result.timedOut
+            ? 'COBOL batch process timed out after ' + timeoutMs + 'ms'
+            : 'COBOL batch process did not complete (exit ' + result.code + ')',
+        );
+        for (const jobs of selected.values()) {
+          for (const input of jobs) output.set(input.conversionJobId, problem);
+        }
+        return output;
+      }
+      const report = await this.readReport(outDir);
+      if (!report || !Array.isArray(report.succeeded) || !Array.isArray(report.failures)) {
+        throw new Error('COBOL batch engine did not produce a supported conversion report');
+      }
+      for (const [sourceFile, jobs] of selected) {
+        const failures = report.failures.filter((item) => item.file === sourceFile);
+        const succeeded = report.succeeded.filter((item) => item.file === sourceFile);
+        for (const input of jobs) {
+          try {
+            if (failures.length) {
+              await this.recordFailures(input, failures);
+              throw new Error(
+                'COBOL translation failed: ' +
+                  failures
+                    .map(({ programId, reason }) => programId + ': ' + reason)
+                    .join(' | ')
+                    .slice(0, 1800),
+              );
+            }
+            if (succeeded.length !== 1)
+              throw new Error('COBOL program did not resolve uniquely in the project index');
+            output.set(
+              input.conversionJobId,
+              await this.publishProgram(outDir, input, succeeded[0]),
+            );
+          } catch (error) {
+            output.set(
+              input.conversionJobId,
+              error instanceof Error ? error : new Error('COBOL result publication failed'),
+            );
+          }
+        }
+      }
+      return output;
+    } finally {
+      await fs.promises.rm(workDir, { recursive: true, force: true }).catch((error: unknown) => {
+        this.logger.warn('Failed to clean up COBOL batch workspace: ' + String(error));
+      });
+    }
+  }
+
+  private async publishProgram(
+    outDir: string,
+    input: ConversionEngineInput,
+    result: NonNullable<ConversionReport['succeeded']>[number],
+  ): Promise<ConversionEngineOutput> {
+    const jobsPath = 'src/main/java/' + BATCH_BASE_PACKAGE.replace(/\./g, '/') + '/jobs/';
+    const directory = result.outputDirectory;
+    const folder =
+      typeof directory === 'string' && directory.startsWith(jobsPath)
+        ? directory.slice(jobsPath.length)
+        : '';
+    if (
+      !/^[a-z0-9_]+$/.test(folder) ||
+      folder !== result.programId.toLowerCase().replace(/[^a-z0-9_]/g, '')
+    ) {
+      throw new Error('COBOL engine reported an invalid program output folder');
+    }
+    const artifacts = await this.listJavaFiles(path.join(outDir, directory));
+    if (!artifacts.length || artifacts.length !== result.javaFiles) {
+      throw new Error('COBOL program output does not match the conversion report');
+    }
+    const javaRoot = path.join(outDir, 'src', 'main', 'java');
+    const files = await mapFilesConcurrently(artifacts, async (file) => ({
+      relativePath: path.relative(javaRoot, file).split(path.sep).join('/'),
+      content: Buffer.from(sanitizeJavaSource(await fs.promises.readFile(file, 'utf8'))),
+    }));
+    for (const report of ['conversion_report.json', 'conversion_report.md']) {
+      files.push({
+        relativePath: report,
+        content: await fs.promises.readFile(path.join(outDir, 'program-reports', folder, report)),
+      });
+    }
+    const resultReference = await this.storage.writeFiles(
+      'results/' + input.projectId + '/' + input.conversionJobId,
+      files,
+    );
+    return { resultReference, toolVersion: 'tool2java' };
+  }
+
+  private resolveJar(): string {
+    let jarPath = this.config.get<string>('TOOL2JAVA_JAR_PATH');
+    if (jarPath) {
+      jarPath = path.isAbsolute(jarPath) ? jarPath : path.resolve(process.cwd(), jarPath);
+    } else {
+      const candidatePaths = [
+        path.resolve(process.cwd(), '../ALSM_TOOL_BE/target/akaBatch-1.0.jar'),
+        path.resolve(process.cwd(), '../ALSM_TOOL/tool2java/target/akaBatch-1.0.jar'),
+      ];
+      for (const candidate of candidatePaths) {
+        if (fs.existsSync(candidate)) {
+          jarPath = candidate;
+          break;
+        }
+      }
+      if (!jarPath) {
+        throw new Error(
+          'TOOL2JAVA_JAR_PATH is not configured and neither ../ALSM_TOOL_BE/target/akaBatch-1.0.jar nor ../ALSM_TOOL/tool2java/target/akaBatch-1.0.jar was found',
+        );
+      }
+    }
+
+    return jarPath;
+  }
+
   /**
    * Copies the uploaded bundle into the job workspace and rewrites EXEC CICS blocks (plus a
    * few other constructs) into the dialect tool2java can parse, adding stand-ins for the
@@ -293,7 +528,10 @@ export class CobolJavaConversionAdapter {
    */
   private async copyToolConfig(jarPath: string, jobWorkDir: string): Promise<void> {
     const jarDir = path.dirname(jarPath);
-    for (const candidate of [path.join(jarDir, 'Config.properties'), path.join(jarDir, '..', 'Config.properties')]) {
+    for (const candidate of [
+      path.join(jarDir, 'Config.properties'),
+      path.join(jarDir, '..', 'Config.properties'),
+    ]) {
       try {
         await fs.promises.copyFile(candidate, path.join(jobWorkDir, 'Config.properties'));
         return;
@@ -301,7 +539,9 @@ export class CobolJavaConversionAdapter {
         // not there - try the next location
       }
     }
-    this.logger.warn(`No Config.properties found next to ${jarPath}; the tool will use its defaults`);
+    this.logger.warn(
+      `No Config.properties found next to ${jarPath}; the tool will use its defaults`,
+    );
   }
 
   private async listJavaFiles(dir: string): Promise<string[]> {
@@ -357,7 +597,10 @@ export class CobolJavaConversionAdapter {
     await this.recordErrors(input, this.parseToolErrors(stdout));
   }
 
-  private async recordErrors(input: ConversionEngineInput, errors: ParsedToolError[]): Promise<void> {
+  private async recordErrors(
+    input: ConversionEngineInput,
+    errors: ParsedToolError[],
+  ): Promise<void> {
     for (const error of errors) {
       try {
         await this.errorLogs.create({

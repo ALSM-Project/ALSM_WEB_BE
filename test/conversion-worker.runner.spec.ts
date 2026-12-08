@@ -4,13 +4,16 @@ import { environmentValidationSchema } from '../src/config/environment.validatio
 import { ConversionWorkerRunner } from '../src/modules/conversions/infrastructure/conversion-worker.runner';
 import {
   ConversionEnginePort,
+  ConversionEngineOutput,
   ConversionJobRepository,
   ConversionQueuePort,
 } from '../src/modules/conversions/domain/conversion-job.types';
 import { ScreenRepository, ScreenStatus } from '../src/modules/screens/domain/screen.types';
+import { ConversionQueuePayload } from '../src/modules/conversions/infrastructure/bullmq-conversion.queue';
 
 type Processor = (job: {
-  data: { conversionJobId: string; executionGeneration?: number };
+  id?: string;
+  data: ConversionQueuePayload;
   attemptsMade?: number;
   opts?: { attempts?: number };
 }) => Promise<void>;
@@ -38,7 +41,7 @@ describe('ConversionWorkerRunner', () => {
     listByScreen: jest.fn(),
   };
   const queue = { deliveryState: jest.fn() };
-  const engine = { execute: jest.fn() };
+  const engine = { execute: jest.fn(), executeBatch: jest.fn() };
   const screens = { updateStatus: jest.fn(), listStuckProcessing: jest.fn().mockResolvedValue([]) };
   const enabledValues: Record<string, unknown> = {
     CONVERSION_WORKER_ENABLED: true,
@@ -191,8 +194,8 @@ describe('ConversionWorkerRunner', () => {
       return options.concurrency;
     };
 
-    it('runs four conversions at once by default', async () => {
-      expect(await concurrencyOf(undefined)).toBe(4);
+    it('runs two tool executions at once by default', async () => {
+      expect(await concurrencyOf(undefined)).toBe(2);
     });
 
     it('takes CONVERSION_WORKER_CONCURRENCY from the configuration', async () => {
@@ -202,7 +205,7 @@ describe('ConversionWorkerRunner', () => {
     it.each([
       [0, 1],
       [50, 8],
-      [Number.NaN, 4],
+      [Number.NaN, 2],
     ])('keeps %s inside the supported range (%s)', async (value, expected) => {
       expect(await concurrencyOf(value)).toBe(expected);
     });
@@ -214,12 +217,100 @@ describe('ConversionWorkerRunner', () => {
       );
       expect(error?.details.some((d) => d.path[0] === 'CONVERSION_WORKER_CONCURRENCY')).toBeFalsy();
       expect(
-        environmentValidationSchema.validate(
-          { CONVERSION_WORKER_CONCURRENCY: '0' },
-          { allowUnknown: true, abortEarly: false },
-        ).error?.details.some((d) => d.path[0] === 'CONVERSION_WORKER_CONCURRENCY'),
+        environmentValidationSchema
+          .validate(
+            { CONVERSION_WORKER_CONCURRENCY: '0' },
+            { allowUnknown: true, abortEarly: false },
+          )
+          .error?.details.some((d) => d.path[0] === 'CONVERSION_WORKER_CONCURRENCY'),
       ).toBe(true);
     });
+  });
+
+  it('completes successful batch members and retries only the unsettled member', async () => {
+    const first = '0123456789abcdef01234567';
+    const second = '0123456789abcdef01234568';
+    jobs.markProcessing.mockImplementation(async (id: string) => ({ id, organizationId: 'org' }));
+    engine.executeBatch.mockResolvedValueOnce(
+      new Map<string, ConversionEngineOutput | Error>([
+        [first, { resultReference: 'first-version' }],
+        [second, new Error('program failed')],
+      ]),
+    );
+    const worker = runner();
+    worker.start();
+    const delivery = {
+      id: 'batch-test',
+      data: { deliveries: [{ conversionJobId: first }, { conversionJobId: second }] },
+      opts: { attempts: 2 },
+    };
+    await expect(capturedProcessor!({ ...delivery, attemptsMade: 0 })).rejects.toThrow(
+      'deliveries failed',
+    );
+    expect(jobs.markProcessing).toHaveBeenCalledWith(
+      first,
+      expect.any(String),
+      expect.any(Date),
+      0,
+      'batch-test',
+    );
+    expect(jobs.markCompleted).toHaveBeenCalledTimes(1);
+    expect(jobs.markCompleted.mock.calls[0][0]).toBe(first);
+    expect(jobs.releaseProcessingForRetry).toHaveBeenCalledWith(second, expect.any(String));
+
+    jobs.markProcessing.mockImplementation(async (id: string) =>
+      id === first ? null : { id, organizationId: 'org' },
+    );
+    jobs.findByIdAnyOrganization.mockResolvedValue({ status: 'COMPLETED' });
+    engine.executeBatch.mockResolvedValueOnce(
+      new Map([[second, new Error('program failed again')]]),
+    );
+    await expect(capturedProcessor!({ ...delivery, attemptsMade: 1 })).rejects.toThrow(
+      'deliveries failed',
+    );
+    expect(engine.executeBatch.mock.calls[1][0]).toEqual([
+      expect.objectContaining({ conversionJobId: second }),
+    ]);
+    expect(jobs.markFailed).toHaveBeenCalledWith(
+      second,
+      'CONVERSION_ENGINE_UNAVAILABLE',
+      'program failed again',
+      expect.any(String),
+    );
+    expect(jobs.markCompleted).toHaveBeenCalledTimes(1);
+    await worker.onModuleDestroy();
+  });
+
+  it('fences a batch member whose lease was revoked while its peer finishes', async () => {
+    const cancelled = '0123456789abcdef01234567';
+    const live = '0123456789abcdef01234568';
+    jobs.markProcessing.mockImplementation(async (id: string) => ({
+      id,
+      screenId: id,
+      organizationId: 'org',
+    }));
+    jobs.markCompleted.mockImplementation(async (id: string) => (id === cancelled ? null : { id }));
+    jobs.markFailed.mockResolvedValue(false);
+    engine.executeBatch.mockResolvedValueOnce(
+      new Map([
+        [cancelled, { resultReference: 'discarded' }],
+        [live, { resultReference: 'live' }],
+      ]),
+    );
+    const worker = runner();
+    worker.start();
+    await expect(
+      capturedProcessor!({
+        id: 'batch-test',
+        data: { deliveries: [{ conversionJobId: cancelled }, { conversionJobId: live }] },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+      }),
+    ).rejects.toThrow('deliveries failed');
+    expect(screens.updateStatus).not.toHaveBeenCalledWith(cancelled, 'org', ScreenStatus.COMPLETED);
+    expect(screens.updateStatus).not.toHaveBeenCalledWith(cancelled, 'org', ScreenStatus.FAILED);
+    expect(screens.updateStatus).toHaveBeenCalledWith(live, 'org', ScreenStatus.COMPLETED);
+    await worker.onModuleDestroy();
   });
 
   it.each(['BMS_DSPF_TO_FRONTEND', 'COBOL_TO_JAVA'])(

@@ -29,6 +29,17 @@ export class MongoScreenRepository implements ScreenRepository {
     return doc ? this.map(doc) : null;
   }
 
+  async findByProjectIds(
+    ids: string[],
+    projectId: string,
+    organizationId: string,
+  ): Promise<ScreenRecord[]> {
+    const valid = ids.filter((id) => /^[a-f\d]{24}$/i.test(id));
+    if (!valid.length) return [];
+    const docs = await this.model.find({ _id: { $in: valid }, projectId, organizationId }).exec();
+    return docs.map((doc) => this.map(doc));
+  }
+
   async listByProject(projectId: string, organizationId: string): Promise<ScreenRecord[]> {
     return (
       await this.model.find({ projectId, organizationId }).sort({ createdAt: -1 }).exec()

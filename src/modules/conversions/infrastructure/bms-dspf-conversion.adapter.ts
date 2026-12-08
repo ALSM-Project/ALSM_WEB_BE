@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port';
+import { mapFilesConcurrently } from '../../../shared/utils/map-files-concurrently';
 import { ConversionEngineInput, ConversionEngineOutput } from '../domain/conversion-job.types';
 import {
   ERROR_LOG_REPOSITORY,
@@ -92,12 +93,10 @@ export class BmsDspfConversionAdapter {
 
       await this.recordFailedFiles(input, sourceFiles, extensions, generatedComponents);
 
-      const files = await Promise.all(
-        outputFiles.map(async (name) => ({
-          relativePath: name,
-          content: await fs.promises.readFile(path.join(outDir, name)),
-        })),
-      );
+      const files = await mapFilesConcurrently(outputFiles, async (name) => ({
+        relativePath: name,
+        content: await fs.promises.readFile(path.join(outDir, name)),
+      }));
       const resultReference = await this.storage.writeFiles(
         `results/${input.projectId}/${input.conversionJobId}`,
         files,

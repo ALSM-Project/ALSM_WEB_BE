@@ -7,16 +7,20 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { randomUUID } from 'node:crypto';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import { ProjectService } from '../../projects/application/project.service';
 import {
+  COBOL_BATCH_SOURCE,
+  CobolBatchSourcePort,
   CONVERSION_JOB_REPOSITORY,
   CONVERSION_QUEUE,
   ConversionJobRecord,
@@ -148,6 +152,7 @@ export class ConversionJobService {
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
     @Inject(SCREEN_REPOSITORY) private readonly screens: ScreenRepository,
     private readonly access: ConversionProjectAccessService,
+    @Optional() @Inject(COBOL_BATCH_SOURCE) private readonly cobolSource?: CobolBatchSourcePort,
   ) {}
 
   async create(
@@ -179,6 +184,42 @@ export class ConversionJobService {
       OrganizationRole.MEMBER,
     ]);
     const project = await this.projects.getForOrganization(projectId, organization.id);
+    if (
+      project.conversionType === ConversionType.COBOL_TO_JAVA &&
+      this.cobolSource?.batchSize() &&
+      this.screens.findByProjectIds &&
+      new Set(input.screenIds.map((id) => id.toLowerCase())).size === input.screenIds.length
+    ) {
+      const loaded = await this.screens.findByProjectIds(
+        input.screenIds,
+        project.id,
+        organization.id,
+      );
+      const byId = new Map(loaded.map((screen) => [screen.id.toLowerCase(), screen]));
+      const screens = input.screenIds.flatMap((id) => byId.get(id.toLowerCase()) ?? []);
+      if (
+        screens.length === input.screenIds.length &&
+        screens.every((screen) => !screen.sourceType || screen.sourceType === 'COBOL')
+      ) {
+        const batch = await this.prepareBulkExecution(organization.id, project, screens);
+        if (batch) {
+          const jobs: ConversionJobRecord[] = [];
+          for (let i = 0; i < screens.length; i += batch.size) {
+            jobs.push(
+              ...(await this.createJobBatch(
+                organization,
+                project,
+                userId,
+                screens.slice(i, i + batch.size),
+                input.priority,
+                batch.reference,
+              )),
+            );
+          }
+          return jobs;
+        }
+      }
+    }
     const jobs: ConversionJobRecord[] = [];
     for (const screenId of input.screenIds) {
       jobs.push(
@@ -212,10 +253,16 @@ export class ConversionJobService {
     const screen = await this.screens.findById(input.screenId, organization.id);
     const problem = await this.findStartProblem(organization.id, project, input.screenId, screen);
     if (problem) throw this.toException(problem);
-    return this.createJobRecord(organization, project, userId, {
-      screenId: input.screenId,
-      priority: input.priority,
-    });
+    return this.createJobRecord(
+      organization,
+      project,
+      userId,
+      {
+        screenId: input.screenId,
+        priority: input.priority,
+      },
+      screen,
+    );
   }
 
   /**
@@ -236,28 +283,78 @@ export class ConversionJobService {
       projectId,
     );
     const skipped: SkippedConversion[] = [];
-    const eligible: string[] = [];
-    for (const screenId of Array.from(new Set(input.screenIds))) {
-      const screen = await this.screens.findById(screenId, organization.id);
-      const problem = await this.findStartProblem(organization.id, project, screenId, screen);
+    const eligible: ScreenRecord[] = [];
+    const ids = [...new Map(input.screenIds.map((id) => [id.toLowerCase(), id])).values()];
+    const loaded = this.screens.findByProjectIds
+      ? new Map(
+          (await this.screens.findByProjectIds(ids, project.id, organization.id)).map((screen) => [
+            screen.id.toLowerCase(),
+            screen,
+          ]),
+        )
+      : undefined;
+    const active =
+      loaded && this.jobs.findActiveScreens
+        ? await this.jobs.findActiveScreens(
+            project.id,
+            organization.id,
+            [...loaded.values()].map(({ id }) => id),
+            new Date(Date.now() - IN_FLIGHT_STALE_AFTER_MS),
+          )
+        : undefined;
+    let copyNames: Set<string> | undefined;
+    for (const screenId of ids) {
+      const screen = loaded
+        ? (loaded.get(screenId.toLowerCase()) ?? null)
+        : await this.screens.findById(screenId, organization.id);
+      const problem = await this.findStartProblem(
+        organization.id,
+        project,
+        screenId,
+        screen,
+        active,
+        () => (copyNames ??= this.findProjectCopyNames(project.id)),
+      );
       if (problem) skipped.push(problem);
-      else eligible.push(screenId);
+      else if (screen) eligible.push(screen);
     }
 
+    const batch = await this.prepareBulkExecution(organization.id, project, eligible);
+    const size = batch?.size ?? 1;
     const jobs: ConversionJobRecord[] = [];
-    for (let i = 0; i < eligible.length; i++) {
+    for (let i = 0; i < eligible.length; i += size) {
       try {
-        jobs.push(
-          await this.createJobRecord(organization, project, userId, {
-            screenId: eligible[i],
-            priority: input.priority,
-          }),
-        );
+        if (batch) {
+          jobs.push(
+            ...(await this.createJobBatch(
+              organization,
+              project,
+              userId,
+              eligible.slice(i, i + size),
+              input.priority,
+              batch.reference,
+            )),
+          );
+        } else {
+          const screen = eligible[i];
+          jobs.push(
+            await this.createJobRecord(
+              organization,
+              project,
+              userId,
+              {
+                screenId: screen.id,
+                priority: input.priority,
+              },
+              screen,
+            ),
+          );
+        }
       } catch (error) {
         if (!this.isQueueUnavailable(error)) throw error;
-        for (const screenId of eligible.slice(i)) {
+        for (const screen of eligible.slice(i)) {
           skipped.push({
-            screenId,
+            screenId: screen.id,
             code: 'CONVERSION_QUEUE_UNAVAILABLE',
             message: 'Conversion job could not be queued',
           });
@@ -267,6 +364,70 @@ export class ConversionJobService {
       }
     }
     return { jobs, skipped };
+  }
+
+  private async prepareBulkExecution(
+    organizationId: string,
+    project: ProjectRecord,
+    screens: ScreenRecord[],
+  ): Promise<{ size: number; reference: string } | undefined> {
+    const size = this.cobolSource?.batchSize();
+    if (
+      !size ||
+      !this.cobolSource ||
+      !this.queue.enqueueBatch ||
+      project.conversionType !== ConversionType.COBOL_TO_JAVA ||
+      screens.length === 0
+    )
+      return;
+    const prefix = 'sources/' + project.id + '/';
+    if (
+      screens.some(
+        (screen) =>
+          !screen.inputReference?.startsWith(prefix) ||
+          !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(
+            screen.inputReference.slice(prefix.length),
+          ) ||
+          !screen.name ||
+          /[\\/:,]/.test(screen.name),
+      )
+    )
+      return;
+    const reference = await this.cobolSource.capture(organizationId, project.id);
+    return reference ? { size, reference } : undefined;
+  }
+
+  private async createJobBatch(
+    organization: OrganizationRecord,
+    project: ProjectRecord,
+    userId: string,
+    screens: ScreenRecord[],
+    priority: ConversionPriority | undefined,
+    sourceSnapshotReference: string,
+  ): Promise<ConversionJobRecord[]> {
+    const deliveryBatchId = 'batch-' + randomUUID();
+    const created = await Promise.allSettled(
+      screens.map((screen) =>
+        this.persistJob(organization, project, userId, { screenId: screen.id, priority }, screen, {
+          deliveryBatchId,
+          sourceSnapshotReference,
+        }),
+      ),
+    );
+    const jobs = created.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+    const failure = created.find((result) => result.status === 'rejected');
+    if (failure) {
+      await Promise.all(jobs.map((job) => this.markQueueUnavailable(job)));
+      throw failure.reason;
+    }
+    await this.dispatchJobs(jobs, () =>
+      this.queue.enqueueBatch!(
+        deliveryBatchId,
+        jobs[0].priority,
+        jobs.map(({ id, executionGeneration }) => ({ conversionJobId: id, executionGeneration })),
+      ),
+    );
+    return jobs;
   }
 
   private async resolveWritableProject(
@@ -289,6 +450,8 @@ export class ConversionJobService {
     project: ProjectRecord,
     screenId: string,
     screen: ScreenRecord | null,
+    active?: Set<string>,
+    copyNames = () => this.findProjectCopyNames(project.id),
   ): Promise<SkippedConversion | null> {
     if (!screen || screen.projectId !== project.id) {
       return {
@@ -299,12 +462,16 @@ export class ConversionJobService {
     }
 
     const now = Date.now();
-    const jobs = await this.jobs.listByScreen(project.id, screen.id, organizationId);
-    const running = jobs.find(
-      (job) =>
-        IN_FLIGHT_STATUSES.has(job.status) &&
-        now - new Date(job.updatedAt).getTime() < IN_FLIGHT_STALE_AFTER_MS,
-    );
+    const activeScreens = active ?? (await this.jobs.findActiveScreens?.(
+      project.id, organizationId, [screen.id], new Date(now - IN_FLIGHT_STALE_AFTER_MS),
+    ));
+    const running = activeScreens
+      ? activeScreens.has(screen.id)
+      : (await this.jobs.listByScreen(project.id, screen.id, organizationId)).some(
+          (job) =>
+            IN_FLIGHT_STATUSES.has(job.status) &&
+            now - new Date(job.updatedAt).getTime() < IN_FLIGHT_STALE_AFTER_MS,
+        );
     if (running) {
       return {
         screenId,
@@ -324,26 +491,11 @@ export class ConversionJobService {
       if (screen.dependencyStatus === 'BLOCKED') {
         const blockers = findCopybookBlockers(screen.dependencies ?? []);
         if (blockers.length > 0) {
-          const projectSourcesDir = path.resolve(process.env.STORAGE_ROOT || './storage', 'sources', project.id);
-          let allFound = false;
-          if (fs.existsSync(projectSourcesDir)) {
-            const allNames = new Set<string>();
-            const scanNames = (dir: string) => {
-              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-                if (ent.isDirectory()) scanNames(path.join(dir, ent.name));
-                else if (ent.isFile()) allNames.add(normalizeCopyName(ent.name));
-              }
-            };
-            scanNames(projectSourcesDir);
-            const remaining = blockers.filter((b) => {
-              const match = b.match(/'([^']+)'/);
-              const name = match ? normalizeCopyName(match[1]) : '';
-              return !allNames.has(name);
-            });
-            if (remaining.length === 0) {
-              allFound = true;
-            }
-          }
+          const names = copyNames();
+          const allFound = blockers.every((blocker) => {
+            const match = blocker.match(/'([^']+)'/);
+            return match && names.has(normalizeCopyName(match[1]));
+          });
           if (!allFound) {
             return {
               screenId,
@@ -374,6 +526,19 @@ export class ConversionJobService {
     return null;
   }
 
+  private findProjectCopyNames(projectId: string): Set<string> {
+    const root = path.resolve(process.env.STORAGE_ROOT || './storage', 'sources', projectId);
+    const names = new Set<string>();
+    const scan = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) scan(path.join(dir, entry.name));
+        else if (entry.isFile()) names.add(normalizeCopyName(entry.name));
+      }
+    };
+    if (fs.existsSync(root)) scan(root);
+    return names;
+  }
+
   private toException(problem: SkippedConversion): HttpException {
     const body = { code: problem.code, message: problem.message };
     switch (problem.code) {
@@ -399,15 +564,32 @@ export class ConversionJobService {
     project: ProjectRecord,
     userId: string,
     input: { screenId?: string; priority?: ConversionPriority; inputReference?: string },
+    loadedScreen?: ScreenRecord | null,
+  ): Promise<ConversionJobRecord> {
+    const job = await this.persistJob(organization, project, userId, input, loadedScreen);
+    await this.dispatchJobs([job], () => this.queue.enqueue(job.id, job.priority));
+    return job;
+  }
+
+  private async persistJob(
+    organization: OrganizationRecord,
+    project: ProjectRecord,
+    userId: string,
+    input: { screenId?: string; priority?: ConversionPriority; inputReference?: string },
+    loadedScreen?: ScreenRecord | null,
+    execution?: { deliveryBatchId: string; sourceSnapshotReference: string },
   ): Promise<ConversionJobRecord> {
     // The screen (once one exists) is the source of truth for where its real uploaded
     // file lives — resolve inputReference from it server-side rather than trusting
     // whatever (if anything) the caller passed. This is what makes bulk conversion work:
     // the bulk endpoint only ever received one shared inputReference for the whole
     // batch (or none), which is wrong for every screen but the first.
-    const screen = input.screenId
-      ? await this.screens.findById(input.screenId, organization.id)
-      : null;
+    const screen =
+      loadedScreen !== undefined
+        ? loadedScreen
+        : input.screenId
+          ? await this.screens.findById(input.screenId, organization.id)
+          : null;
     if (input.screenId && (!screen || screen.projectId !== project.id)) {
       throw new NotFoundException({ code: 'SCREEN_NOT_FOUND', message: 'Screen was not found' });
     }
@@ -436,7 +618,7 @@ export class ConversionJobService {
     }
     const inputReference = screen ? screen.inputReference : input.inputReference;
     if (!screen) await this.requireSourceAccess(organization.id, project.id, inputReference);
-    const job = await this.jobs.create({
+    return this.jobs.create({
       organizationId: organization.id,
       projectId: project.id,
       screenId: input.screenId,
@@ -447,37 +629,45 @@ export class ConversionJobService {
       maxAttempts: 3,
       inputReference,
       createdBy: userId,
+      ...execution,
     });
-    // Actual execution happens asynchronously in ConversionWorkerRunner, which consumes
-    // this queue entry — never inline here. Running it inline too (as a prior version of
-    // this method did) raced with the worker over the same job id / working directory.
+  }
+
+  private async dispatchJobs(
+    jobs: ConversionJobRecord[],
+    enqueue: () => Promise<void>,
+  ): Promise<void> {
     try {
-      await this.queue.enqueue(job.id, job.priority);
+      await enqueue();
     } catch (error) {
-      await this.jobs.markFailed(
-        job.id,
-        'CONVERSION_QUEUE_UNAVAILABLE',
-        'Conversion job could not be queued',
-        undefined,
-        job.executionGeneration ?? 0,
-      );
-      // A BadRequestException is never logged by the global exception filter (it only logs
-      // unhandled 500s) — without this, an enqueue failure reaches the user with no trace
-      // anywhere on the server, which is no better than the silent swallow this replaced.
-      this.logger.error(`Failed to enqueue conversion job ${job.id}: ${String(error)}`);
+      await Promise.all(jobs.map((job) => this.markQueueUnavailable(job)));
+      this.logger.error('Failed to enqueue conversion jobs: ' + String(error));
       throw new BadRequestException({
         code: 'CONVERSION_QUEUE_UNAVAILABLE',
         message: 'Conversion job could not be queued',
       });
     }
-    await this.audit.append({
-      actorUserId: userId,
-      organizationId: organization.id,
-      action: 'CONVERSION_JOB_CREATED',
-      resourceType: 'CONVERSION_JOB',
-      resourceId: job.id,
-    });
-    return job;
+    await Promise.all(
+      jobs.map((job) =>
+        this.audit.append({
+          actorUserId: job.createdBy,
+          organizationId: job.organizationId,
+          action: 'CONVERSION_JOB_CREATED',
+          resourceType: 'CONVERSION_JOB',
+          resourceId: job.id,
+        }),
+      ),
+    );
+  }
+
+  private markQueueUnavailable(job: ConversionJobRecord): Promise<boolean> {
+    return this.jobs.markFailed(
+      job.id,
+      'CONVERSION_QUEUE_UNAVAILABLE',
+      'Conversion job could not be queued',
+      undefined,
+      job.executionGeneration ?? 0,
+    );
   }
 
   listQueueProjects(userId: string, organizationHeader?: string): Promise<ProjectRecord[]> {
@@ -754,7 +944,7 @@ export class ConversionJobService {
     }
     if (!job) throw this.notFound();
     const organization = await this.organizationContext.resolve(userId, organizationHeader, job.projectId);
-    if (!job) throw this.notFound();
+    if (organization.id !== job.organizationId) throw this.notFound();
     await this.access.requireAssignment(userId, organization.id, job.projectId);
     await this.projects.getForOrganization(job.projectId, organization.id);
     return job;
