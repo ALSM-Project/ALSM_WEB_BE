@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { UnrecoverableError } from 'bullmq';
 import * as fs from 'fs';
 import { createHash } from 'node:crypto';
 import * as os from 'os';
@@ -64,7 +65,9 @@ export class CobolJavaConversionAdapter {
       return result;
     }
     if (!input.inputReference) {
-      throw new Error('COBOL conversion requires an uploaded source (inputReference is missing)');
+      throw new UnrecoverableError(
+        'COBOL conversion requires an uploaded source (inputReference is missing)',
+      );
     }
 
     let ownProgram: string | undefined;
@@ -164,7 +167,7 @@ export class CobolJavaConversionAdapter {
       const report = await this.readReport(outDir);
       if (report && report.converted === 0 && (report.failures?.length ?? 0) > 0) {
         await this.recordFailures(input, report.failures ?? []);
-        throw new Error(
+        throw new UnrecoverableError(
           `No program could be converted: ${(report.failures ?? [])
             .map((f) => `${f.programId}: ${f.reason}`)
             .join('; ')
@@ -178,7 +181,7 @@ export class CobolJavaConversionAdapter {
       const jobsDir = path.join(javaRoot, ...BATCH_BASE_PACKAGE.split('.'), 'jobs');
       const generatedFiles = await this.listJavaFiles(jobsDir);
       if (generatedFiles.length === 0) {
-        throw new Error(`No Java files were generated. Tool output: ${toolOutput()}`);
+        throw new UnrecoverableError(`No Java files were generated. Tool output: ${toolOutput()}`);
       }
 
       if (report) await this.recordFailures(input, report.failures ?? []);
@@ -367,7 +370,7 @@ export class CobolJavaConversionAdapter {
           try {
             if (failures.length) {
               await this.recordFailures(input, failures);
-              throw new Error(
+              throw new UnrecoverableError(
                 'COBOL translation failed: ' +
                   failures
                     .map(({ programId, reason }) => programId + ': ' + reason)
@@ -376,7 +379,9 @@ export class CobolJavaConversionAdapter {
               );
             }
             if (succeeded.length !== 1)
-              throw new Error('COBOL program did not resolve uniquely in the project index');
+              throw new UnrecoverableError(
+                'COBOL program did not resolve uniquely in the project index',
+              );
             output.set(
               input.conversionJobId,
               await this.publishProgram(outDir, input, succeeded[0]),

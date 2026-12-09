@@ -78,14 +78,10 @@ export class AuthService {
       fullName: fullName.trim(),
       isEmailVerified: false,
     });
-    const organization = await this.organizations.create({
-      name: `${user.fullName}'s Organization`,
-      type: OrganizationType.SELF_SERVICE,
-      members: [{ userId: user.id, role: OrganizationRole.OWNER }],
-    });
+    const organization = await this.ensureUserOrganization(user, `${user.fullName}'s Organization`);
     await this.audit.append({
       actorUserId: user.id,
-      organizationId: organization.id,
+      organizationId: organization?.id,
       action: 'USER_REGISTERED',
       resourceType: 'USER',
       resourceId: user.id,
@@ -283,17 +279,8 @@ export class AuthService {
         fullName: payload.name?.trim() || email.split('@')[0],
         isEmailVerified: true,
       });
-      // Ensure the user has a personal workspace
-      let existingOrg = this.organizations?.findFirstForMember
-        ? await this.organizations.findFirstForMember(user.id)
-        : null;
-      if (!existingOrg && this.organizations) {
-        existingOrg = await this.organizations.create({
-          name: `${user.fullName}'s Workspace`,
-          type: OrganizationType.SELF_SERVICE,
-          members: [{ userId: user.id, role: OrganizationRole.OWNER }],
-        });
-      }
+      // Ensure the user is linked to their contract organization (if re-registering) or personal workspace
+      const existingOrg = await this.ensureUserOrganization(user, `${user.fullName}'s Workspace`);
 
       await this.audit.append({
         actorUserId: user.id,
@@ -472,16 +459,10 @@ export class AuthService {
     if (hasPassword) providers.push('PASSWORD');
     providers.push('GOOGLE');
 
-    let org = this.organizations?.findFirstForMember
-      ? await this.organizations.findFirstForMember(userId)
-      : null;
-    if (!org && typeof this.organizations?.create === 'function') {
-      org = await this.organizations.create({
-        name: user.fullName ? `${user.fullName}'s Workspace` : 'Personal Workspace',
-        type: OrganizationType.SELF_SERVICE,
-        members: [{ userId: user.id, role: OrganizationRole.OWNER }],
-      });
-    }
+    const org = await this.ensureUserOrganization(
+      user,
+      user.fullName ? `${user.fullName}'s Workspace` : 'Personal Workspace',
+    );
 
     let hasWeb3Access = false;
     if (this.connection?.db) {
@@ -764,6 +745,75 @@ export class AuthService {
   // registrations can pass the findByEmail check above and still fail here
   // with a MongoDB E11000 duplicate-key error. Normalize that to a 409 so the
   // client sees EMAIL_ALREADY_REGISTERED instead of a generic 500.
+  private async ensureUserOrganization(
+    user: UserRecord,
+    fallbackName: string,
+  ) {
+    if (!this.organizations) return null;
+
+    if (this.connection?.db && user.email) {
+      try {
+        const userEmail = user.email.trim().toLowerCase();
+        const contractsCol = this.connection.db.collection('contracts');
+        const matchedContract = await contractsCol.findOne(
+          {
+            $or: [
+              { 'customer.contactEmail': userEmail },
+              { 'signingProcess.customerSigner.email': userEmail },
+            ],
+            organizationId: { $exists: true, $ne: null },
+          },
+          {
+            sort: { updatedAt: -1, createdAt: -1 },
+            projection: { _id: 1, organizationId: 1, customerUserId: 1 },
+          },
+        );
+        if (matchedContract?.organizationId) {
+          const contractOrgId = String(matchedContract.organizationId);
+          const contractOrg = await this.organizations.findById(contractOrgId);
+          if (contractOrg) {
+            const alreadyMember = contractOrg.members.some(
+              (m) => String(m.userId) === String(user.id),
+            );
+            if (!alreadyMember && typeof this.organizations.addMember === 'function') {
+              await this.organizations.addMember(contractOrg.id, {
+                userId: user.id,
+                role: OrganizationRole.OWNER,
+              });
+            }
+            if (String(matchedContract.customerUserId ?? '') !== String(user.id)) {
+              await contractsCol.updateMany(
+                {
+                  $or: [
+                    { 'customer.contactEmail': userEmail },
+                    { 'signingProcess.customerSigner.email': userEmail },
+                  ],
+                },
+                { $set: { customerUserId: user.id } },
+              );
+            }
+            return contractOrg;
+          }
+        }
+      } catch {
+        // Fall back to standard organization lookup/creation if contract lookup fails
+      }
+    }
+
+    let org =
+      typeof this.organizations.findFirstForMember === 'function'
+        ? await this.organizations.findFirstForMember(user.id)
+        : null;
+    if (!org && typeof this.organizations.create === 'function') {
+      org = await this.organizations.create({
+        name: fallbackName,
+        type: OrganizationType.SELF_SERVICE,
+        members: [{ userId: user.id, role: OrganizationRole.OWNER }],
+      });
+    }
+    return org;
+  }
+
   private async createUserCatchingDuplicate(
     input: Parameters<UserRepository['create']>[0],
   ): Promise<UserRecord> {

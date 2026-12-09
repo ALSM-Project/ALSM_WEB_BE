@@ -1,6 +1,9 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
+import * as fs from 'fs';
+import * as path from 'path';
 import { Connection, Model, Types } from 'mongoose';
+import { STORAGE_PORT, StoragePort } from '../../../../shared/storage/storage.port';
 import { Subscription, SubscriptionDocument } from '../subscription.schema';
 import { Project, ProjectDocument } from '../../../projects/infrastructure/project.schema';
 import {
@@ -34,6 +37,7 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
     @Optional() @InjectModel(EngagementType.name) private readonly engagementModel?: Model<EngagementTypeDocument>,
     @Optional() @InjectModel(ScreenDocument.name) private readonly screenModel?: Model<ScreenDocument>,
     @Optional() @InjectConnection() private readonly connection?: Connection,
+    @Optional() @Inject(STORAGE_PORT) private readonly storage?: StoragePort,
   ) {}
 
   async findActiveSubscription(userId: string): Promise<SubscriptionProps | null> {
@@ -84,6 +88,58 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
         projectId: { $in: projectIds },
         sourceType: { $in: ['COBOL', 'RPG'] },
       });
+    } catch {
+      return 0;
+    }
+  }
+
+  private async sumDirectoryBytes(dirPath: string): Promise<number> {
+    try {
+      const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+      const sizes = await Promise.all(
+        entries.map(async (entry) => {
+          const fullPath = path.join(dirPath, entry.name);
+          if (entry.isDirectory()) return this.sumDirectoryBytes(fullPath);
+          if (entry.isFile()) {
+            const stat = await fs.promises.stat(fullPath).catch(() => null);
+            return stat?.size ?? 0;
+          }
+          return 0;
+        }),
+      );
+      return sizes.reduce((sum, n) => sum + n, 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  async calculateStorageUsageGb(organizationId: string): Promise<number> {
+    try {
+      const projects = await this.projectModel
+        .find({
+          organizationId: new Types.ObjectId(organizationId),
+          deletedAt: null,
+        })
+        .select('_id');
+
+      const scopes = new Set<string>([`org/${organizationId}`]);
+      for (const p of projects) {
+        const pid = p._id.toString();
+        scopes.add(`sources/${pid}`);
+        scopes.add(`results/${pid}`);
+        scopes.add(`data-migration/${pid}`);
+      }
+
+      const resolveScope = (scope: string) =>
+        this.storage
+          ? this.storage.resolvePath(scope)
+          : path.resolve(process.env.STORAGE_ROOT || './storage', scope);
+
+      const scopeSizes = await Promise.all(
+        Array.from(scopes).map((scope) => this.sumDirectoryBytes(resolveScope(scope))),
+      );
+      const totalBytes = scopeSizes.reduce((sum, n) => sum + n, 0);
+      return Number((totalBytes / (1024 * 1024 * 1024)).toFixed(6));
     } catch {
       return 0;
     }
