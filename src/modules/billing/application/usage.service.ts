@@ -90,6 +90,9 @@ export class UsageService {
     const programCount = this.usageRepo.countProgramsByOrganization
       ? await this.usageRepo.countProgramsByOrganization(targetOrgId)
       : 0;
+    const storageUsedGb = this.usageRepo.calculateStorageUsageGb
+      ? await this.usageRepo.calculateStorageUsageGb(targetOrgId)
+      : 0;
 
     const periodStart = subscription?.currentPeriodStart || new Date(new Date().getFullYear(), new Date().getMonth(), 1);
     const conversionCount = await this.usageRepo.countConversionsByOrganizationSince(
@@ -125,7 +128,7 @@ export class UsageService {
         max: maxProjects,
       },
       storage: {
-        usedGb: 0,
+        usedGb: storageUsedGb,
         maxGb: maxStorageGb,
       },
       monthlyConversions: formattedMonthly,

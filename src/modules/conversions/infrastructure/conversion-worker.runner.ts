@@ -225,9 +225,21 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
     } catch (error) {
       publish(error instanceof Error ? error : new Error('COBOL batch process failed'));
     }
-    const failed = (await settled).find((member) => member.status === 'rejected');
-    if (failed)
-      throw new Error('One or more conversion deliveries failed', { cause: failed.reason });
+    const settledResults = await settled;
+    const rejected = settledResults.filter(
+      (member): member is PromiseRejectedResult => member.status === 'rejected',
+    );
+    if (rejected.length > 0) {
+      const allUnrecoverable = rejected.every(
+        (member) =>
+          member.reason instanceof UnrecoverableError ||
+          member.reason instanceof CopybookDependencyBlockedError,
+      );
+      if (allUnrecoverable) {
+        throw new UnrecoverableError('One or more conversion deliveries failed');
+      }
+      throw new Error('One or more conversion deliveries failed', { cause: rejected[0].reason });
+    }
   }
 
   private async processDelivery(
@@ -326,8 +338,9 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
       // A lost owner must not release or fail a newer owner's execution.
       if (leaseLost) throw error;
       const attemptsAllowed = queueJob.opts.attempts ?? 1;
-      const isFinalAttempt =
-        error instanceof UnrecoverableError || queueJob.attemptsMade + 1 >= attemptsAllowed;
+      const isUnrecoverable =
+        error instanceof UnrecoverableError || error instanceof CopybookDependencyBlockedError;
+      const isFinalAttempt = isUnrecoverable || queueJob.attemptsMade + 1 >= attemptsAllowed;
       if (isFinalAttempt) {
         const failed = await this.jobs.markFailed(job.id, code, message, token);
         if (failed) {
@@ -359,6 +372,9 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
         }
       } else {
         await this.jobs.releaseProcessingForRetry(job.id, token);
+      }
+      if (error instanceof CopybookDependencyBlockedError) {
+        throw new UnrecoverableError(message);
       }
       throw error;
     } finally {
