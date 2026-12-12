@@ -19,6 +19,18 @@ export class RbacSeedService implements OnApplicationBootstrap {
   // The permission catalogue gates every request, so startup waits for it (and fails if it cannot
   // be written) instead of opening the port with an incomplete catalogue.
   async onApplicationBootstrap(): Promise<void> {
+    if (
+      process.env.RBAC_FORCE_SEED !== 'true' &&
+      typeof this.roleModel.countDocuments === 'function'
+    ) {
+      const existingRolesCount = await this.roleModel.countDocuments().exec();
+      if (existingRolesCount > 0) {
+        this.logger.log(
+          `RBAC already initialized (${existingRolesCount} roles); skipping startup seed so UI RBAC changes are preserved.`,
+        );
+        return;
+      }
+    }
     const started = Date.now();
     await this.seed();
     this.logger.log(`RBAC seed finished in ${((Date.now() - started) / 1000).toFixed(1)}s`);
@@ -567,7 +579,11 @@ export class RbacSeedService implements OnApplicationBootstrap {
       }
       this.existingPermissions.set(normalizedKey, { label, group, description });
       this.logger.log(`Seeded permission ${normalizedKey}`);
-    } else {
+    } else if (
+      existing.label !== label ||
+      existing.group !== group ||
+      existing.description !== description
+    ) {
       await this.rbacService.updatePermission(normalizedKey, label, group, description);
     }
   }

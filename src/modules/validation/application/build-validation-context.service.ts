@@ -122,7 +122,12 @@ export class BuildValidationContextService {
         }
       }
 
+      const normalizedTargetPath = input.targetFilePath?.replace(/\\/g, '/').toLowerCase();
       const matchingTargets = decodedTargetFiles.filter((f) => {
+        const normPath = f.path.replace(/\\/g, '/').toLowerCase();
+        if (normalizedTargetPath && (normPath === normalizedTargetPath || normPath.endsWith(`/${normalizedTargetPath}`))) {
+          return true;
+        }
         const base = path.basename(f.path).toLowerCase().replace(/\.[^/.]+$/, '');
         return (
           base === cleanBaseWithoutExt ||

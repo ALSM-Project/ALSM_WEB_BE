@@ -1,3 +1,4 @@
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import { Inject, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Types } from 'mongoose';
@@ -51,6 +52,7 @@ export class PublishPartnerExportService {
     private readonly projects: ProjectService,
     @Optional() private readonly deliverableService?: DeliverableService,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   async publish(
@@ -65,6 +67,7 @@ export class PublishPartnerExportService {
       ...request.options,
       customNotes,
     });
+    await this.contractBilling?.assertProjectAction(projectId, built.organizationId, 'DELIVERABLE_RELEASE');
     this.bundleBuilder.assertHasContent(built);
 
     const buffer = await this.bundleBuilder.zip(built);

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { buildContractDocumentData, FormattedDocumentData } from './enterprise-contract-document.helper';
 import { Connection, Types } from 'mongoose';
@@ -37,6 +37,8 @@ import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagin
 import { executeNativeCollectionKeyset } from '../../../shared/database/mongo-keyset-pagination';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import { syncSignedContractToCrmLead } from './contract-lead-sync.helper';
+import { ContractBillingService } from './contract-billing.service';
+import { buildPaymentSchedule, isVnd, paymentScheduleDocument, roundPercentVnd } from '../domain/contract-payment-schedule';
 
 export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
   articleNumber: a.articleNumber,
@@ -60,6 +62,7 @@ export class EnterpriseContractService {
     @Optional() private readonly moduleRef?: ModuleRef,
     @Optional() private readonly paymentPermissions?: EffectivePermissionsService,
     @Optional() private readonly invoicePayments?: InvoicePaymentService,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) { }
 
   private getNotificationsService(): NotificationsService | undefined {
@@ -487,6 +490,15 @@ export class EnterpriseContractService {
     invoice?: any,
   ): Promise<boolean> {
     if (!user) return false;
+    if (doc?.billingTerms && this.contractBilling) {
+      try {
+        await this.contractBilling.authorize(doc, user.userId ?? '');
+        return true;
+      } catch (error) {
+        if (error instanceof ForbiddenException) return false;
+        throw error;
+      }
+    }
     if (this.isInternalProviderActor(user)) return true;
     const userObjIdStr = user.userId ? user.userId.toString() : '';
     const docCreatedByUserId = (doc?.createdByUserId || '').toString();
@@ -540,7 +552,7 @@ export class EnterpriseContractService {
       doc.lifecycleStatus === 'CUSTOMER_SIGNED' ||
       doc.lifecycleStatus === 'COMPLETED';
 
-    if (isSigned && !invoice) {
+    if (isSigned && !invoice && !doc.billingTerms) {
       invoice = await this.getOrCreateContractInvoice(doc);
     }
 
@@ -634,6 +646,9 @@ export class EnterpriseContractService {
       throw new ForbiddenException('Only internal Sales or Admin staff can create enterprise contracts.');
     }
     const now = new Date();
+    if (dto.billingTerms && this.config?.get<boolean>('CONTRACT_PAYMENT_NEW_TERMS_ENABLED') === false) {
+      throw new ConflictException('Creation of new payment schedules is paused.');
+    }
     const year = now.getUTCFullYear();
     const randomSuffix = randomUUID().replace(/-/g, '').slice(0, 4).toUpperCase();
     const contractNumber = `ALSM-CTR-${year}-${randomSuffix}`;
@@ -652,13 +667,28 @@ export class EnterpriseContractService {
     const afterDiscount = subtotal - discountAmount;
     const vatRate = (dto.commercialTerms.vatRate || 10) / 100;
     const vatAmount = Math.round(afterDiscount * vatRate);
-    const finalTotal = afterDiscount + vatAmount;
+    const finalTotal = dto.billingTerms
+      ? this.scheduledCommercialTotals(subtotal, dto.commercialTerms.discountPercent ?? 0, dto.commercialTerms.vatRate ?? 10).totalValue
+      : afterDiscount + vatAmount;
 
     // Default Milestones if not provided
     const milestones =
       dto.milestones && dto.milestones.length > 0
         ? dto.milestones
         : this.generateDefaultMilestones(dto.serviceMode, dto.effectiveDate, dto.endDate);
+
+    const billingTerms = dto.billingTerms && buildPaymentSchedule(dto.billingTerms, finalTotal,
+      dto.commercialTerms.currency || 'VND', dto.effectiveDate, dto.endDate, milestones.length);
+    if (billingTerms && (!Types.ObjectId.isValid(dto.organizationId) ||
+        !(await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) })))) {
+      throw new BadRequestException({
+        code: 'CONTRACT_ORGANIZATION_NOT_FOUND',
+        message: 'A scheduled contract requires an existing organization.',
+      });
+    }
+    const scheduledTotals = billingTerms ? this.scheduledCommercialTotals(
+      subtotal, dto.commercialTerms.discountPercent ?? 0, dto.commercialTerms.vatRate ?? 10,
+    ) : undefined;
 
     // Default Clauses: Map all 15 pre-approved legal articles if not explicitly provided
     const clauses =
@@ -674,6 +704,7 @@ export class EnterpriseContractService {
           finalTotal,
           effectiveDate: dto.effectiveDate,
           endDate: dto.endDate,
+          ...(billingTerms ? { billingTerms } : {}),
         }),
       )
       .digest('hex');
@@ -874,9 +905,9 @@ export class EnterpriseContractService {
       commercialTerms: {
         subtotal,
         discountPercent: dto.commercialTerms.discountPercent || 0,
-        discountAmount,
-        vatRate: dto.commercialTerms.vatRate || 10,
-        vatAmount,
+        discountAmount: scheduledTotals?.discountAmount ?? discountAmount,
+        vatRate: scheduledTotals?.vatRate ?? (dto.commercialTerms.vatRate || 10),
+        vatAmount: scheduledTotals?.vatAmount ?? vatAmount,
         totalValue: finalTotal,
         currency: dto.commercialTerms.currency || 'VND',
         paymentStructure: dto.commercialTerms.paymentStructure || 'MILESTONE_BASED',
@@ -884,6 +915,7 @@ export class EnterpriseContractService {
         paymentTermsDays:
           dto.commercialTerms.paymentTermsDays || 'Net 15 days upon milestone invoice',
       },
+      ...(billingTerms ? { billingTerms } : {}),
       totalValue: finalTotal,
       currency: dto.commercialTerms.currency || 'VND',
       clauses,
@@ -937,6 +969,13 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 5. UPDATE CONTRACT DRAFT
   // ─────────────────────────────────────────────────────────────────────────────
+  private scheduledCommercialTotals(subtotal: number, discountPercent: number, vatRate: number) {
+    if (!isVnd(subtotal)) throw new BadRequestException('Contract subtotal must be whole VND.');
+    const discountAmount = roundPercentVnd(subtotal, discountPercent);
+    const vatAmount = roundPercentVnd(subtotal - discountAmount, vatRate);
+    return { subtotal, discountPercent, discountAmount, vatRate, vatAmount, totalValue: subtotal - discountAmount + vatAmount };
+  }
+
   async updateContract(
     contractId: string,
     updates: Partial<CreateEnterpriseContractDto>,
@@ -951,7 +990,7 @@ export class EnterpriseContractService {
     });
     if (!contract) throw new NotFoundException('Contract not found.');
 
-    if (!['DRAFT', 'CHANGES_REQUESTED'].includes(contract.lifecycleStatus)) {
+    if (contract.signedBillingTerms || !['DRAFT', 'CHANGES_REQUESTED'].includes(contract.lifecycleStatus)) {
       throw new BadRequestException('Only drafts or contracts with requested changes can be edited.');
     }
 
@@ -984,6 +1023,28 @@ export class EnterpriseContractService {
       setFields.totalValue = finalTotal;
     }
 
+    if (updates.billingTerms !== undefined || contract.billingTerms) {
+      if (!contract.billingTerms && this.config?.get<boolean>('CONTRACT_PAYMENT_NEW_TERMS_ENABLED') === false) {
+        throw new ConflictException('Creation of new payment schedules is paused.');
+      }
+      const commercial = { ...contract.commercialTerms, ...updates.commercialTerms };
+      const totals = this.scheduledCommercialTotals(
+        updates.commercialTerms?.totalValue ?? contract.commercialTerms.subtotal,
+        commercial.discountPercent ?? 0, commercial.vatRate ?? 10,
+      );
+      setFields.commercialTerms = { ...commercial, ...totals };
+      setFields.totalValue = totals.totalValue;
+      setFields.currency = commercial.currency || 'VND';
+      setFields.billingTerms = buildPaymentSchedule(updates.billingTerms ?? contract.billingTerms,
+        totals.totalValue, setFields.currency, setFields.effectiveDate ?? contract.effectiveDate,
+        setFields.endDate ?? contract.endDate, (setFields.milestones ?? contract.milestones ?? []).length);
+      setFields['signingProcess.documentSha256'] = createHash('sha256').update(JSON.stringify({
+        id: String(contract._id), customer: contract.customer, scope: setFields.scope ?? contract.scope,
+        milestones: setFields.milestones ?? contract.milestones, terms: setFields.billingTerms,
+        effectiveDate: setFields.effectiveDate ?? contract.effectiveDate, endDate: setFields.endDate ?? contract.endDate,
+      })).digest('hex');
+    }
+
     const auditEntry = {
       id: randomUUID(),
       action: 'CONTRACT_DRAFT_UPDATED',
@@ -994,7 +1055,7 @@ export class EnterpriseContractService {
     };
 
     await this.contractsCol.updateOne(
-      { _id: contract._id },
+      { _id: contract._id, lifecycleStatus: contract.lifecycleStatus, ...(contract.billingTerms ? { signedBillingTerms: { $exists: false } } : {}) },
       {
         $set: setFields,
         $push: { auditTrail: auditEntry } as any,
@@ -1160,6 +1221,10 @@ export class EnterpriseContractService {
     }
 
     this.assertContractLegalReadiness(contract);
+    if (contract.billingTerms) {
+      buildPaymentSchedule(contract.billingTerms, contract.totalValue, contract.currency,
+        contract.effectiveDate, contract.endDate, (contract.milestones ?? []).length);
+    }
 
     const now = new Date();
     const token = randomUUID();
@@ -1356,6 +1421,24 @@ export class EnterpriseContractService {
       }
     }
 
+    let billingSignerUserId = contract.billingSignerUserId;
+    if (contract.billingTerms) {
+      if (!isAlsm) {
+        const signer = await this.requirePaymentActor(actor.userId ?? '');
+        const email = String(signer.email ?? '').trim().toLowerCase();
+        const expected = String(contract.customer?.contactEmail ?? '').trim().toLowerCase();
+        if (!email || email !== expected || (dto.signerEmail && dto.signerEmail.trim().toLowerCase() !== email) ||
+          (contract.customerUserId && String(contract.customerUserId) !== actor.userId)) {
+          throw new ForbiddenException('The verified contract customer must sign the payment schedule.');
+        }
+        billingSignerUserId = actor.userId;
+      }
+      if (contract.signedBillingTerms) return this.getContractDetail(contractId);
+      if (!['SENT_TO_CUSTOMER', 'CUSTOMER_SIGNED', 'ALSM_SIGNED', 'CUSTOMER_VIEWED'].includes(contract.lifecycleStatus)) {
+        throw new BadRequestException('Send the approved contract to the customer before signing.');
+      }
+    }
+
     // Synchronize latest organization legal profile & authorized signatory credentials before validation
     if (!isAlsm) {
       if (!contract.customer) contract.customer = {};
@@ -1412,6 +1495,7 @@ export class EnterpriseContractService {
     const now = new Date();
     const signatureHash = createHash('sha256')
       .update(`${contract.contractNumber}-${dto.signerRole}-${dto.signerEmail}-${now.toISOString()}`)
+      .update(contract.billingTerms ? JSON.stringify(contract.billingTerms) : '')
       .digest('hex');
 
     const signerRecord: any = {
@@ -1442,6 +1526,7 @@ export class EnterpriseContractService {
       if (sigCfg?.autoCounterSignEnabled ?? true) {
         const alsmHash = createHash('sha256')
           .update(`${contract.contractNumber}-ALSM-${sigCfg?.signerEmail || 'contracts@alsm.io'}-${now.toISOString()}`)
+          .update(contract.billingTerms ? JSON.stringify(contract.billingTerms) : '')
           .digest('hex');
         updatedSigningProcess.providerSigningStatus = 'SIGNED';
         updatedSigningProcess.alsmSigner = {
@@ -1474,7 +1559,7 @@ export class EnterpriseContractService {
     let nextStatus = contract.status;
 
     if (bothSigned) {
-      nextLifecycle = 'COMPLETED';
+      nextLifecycle = contract.billingTerms ? 'FULLY_SIGNED' : 'COMPLETED';
       nextActivation = 'ELIGIBLE';
       nextStatus = 'SIGNED';
     } else if (isAlsm) {
@@ -1495,13 +1580,27 @@ export class EnterpriseContractService {
       details: `Digitally signed by ${signerRecord.name} (${signerRecord.title}). Signature Hash: ${signatureHash.slice(0, 16)}... Certificate: ${signerRecord.certificateReference}`,
     };
 
-    await this.contractsCol.updateOne(
-      { _id: contract._id },
+    const signatureWrite = await this.contractsCol.updateOne(
+      { _id: contract._id, ...(contract.billingTerms ? {
+        signedBillingTerms: { $exists: false },
+        'signingProcess.customerSigningStatus': contract.signingProcess?.customerSigningStatus,
+        'signingProcess.providerSigningStatus': contract.signingProcess?.providerSigningStatus,
+        lifecycleStatus: contract.lifecycleStatus,
+      } : {}) },
       {
         $set: {
           customer: contract.customer,
           parties: contract.parties,
           signingProcess: updatedSigningProcess,
+          ...(contract.billingTerms && billingSignerUserId ? { billingSignerUserId } : {}),
+          ...(contract.billingTerms && bothSigned ? {
+            signedBillingTerms: contract.billingTerms,
+            billingSignedAt: now, billingNextCheckAt: now,
+            billingMilestones: (contract.milestones ?? []).map((milestone: any, index: number) => ({
+              sequence: index + 1, title: milestone.title, description: milestone.description,
+              targetDate: milestone.targetDate, acceptanceCriteria: milestone.deliverables ?? [], status: 'PENDING',
+            })),
+          } : {}),
           lifecycleStatus: nextLifecycle,
           activationStatus: nextActivation,
           status: nextStatus,
@@ -1512,9 +1611,17 @@ export class EnterpriseContractService {
       },
     );
 
+    if (contract.billingTerms && !signatureWrite.modifiedCount) {
+      throw new BadRequestException('Contract changed while signing. Reload and retry.');
+    }
+    if (contract.billingTerms && bothSigned) {
+      await this.contractBilling?.issueDue({ ...contract, signedBillingTerms: contract.billingTerms, billingSignerUserId, billingSignedAt: now })
+        .catch(() => { /* billingNextCheckAt is persisted for the scheduled retry */ });
+    }
+
     // Auto-generate invoice ONLY when both parties have signed fully
     let invoiceNumber = `INV-${contract.contractNumber.replace('ALSM-CTR-', '')}`;
-    if (bothSigned) {
+    if (bothSigned && !contract.billingTerms) {
       try {
         const existingInvoice = await this.invoicesCol.findOne({
           $or: [
@@ -1725,6 +1832,14 @@ export class EnterpriseContractService {
     }
     if (!contract) throw new NotFoundException('Contract not found.');
 
+    if (contract.billingTerms) {
+      const activated = await this.contractBilling?.activateIfEligible(String(contract._id));
+      if (!activated && contract.activationStatus !== 'COMPLETED') {
+        throw new BadRequestException('Signed activation payments must be confirmed in full before provisioning.');
+      }
+      return { success: true, alreadyActive: !activated, contractId: String(contract._id), organizationId: String(contract.organizationId) };
+    }
+
     // Enforce condition: must be signed or forced by admin
     const isSigned =
       contract.lifecycleStatus === 'COMPLETED' ||
@@ -1778,9 +1893,12 @@ export class EnterpriseContractService {
     const customerEmail = contract.customer?.contactEmail || contract.signingProcess?.customerSigner?.email;
 
     // Find customer user to assign ORGANIZATION_OWNER
-    const customerUser = customerEmail
+    const matchedCustomerUser = customerEmail
       ? await this.usersCol.findOne({ email: customerEmail.toLowerCase().trim() })
       : null;
+    const customerUser = matchedCustomerUser?.isEmailVerified === true &&
+      (!contract.customerUserId || String(contract.customerUserId) === String(matchedCustomerUser._id))
+      ? matchedCustomerUser : null;
 
     if (orgId && Types.ObjectId.isValid(orgId)) {
       const orgUpdate: any = {
@@ -2269,6 +2387,18 @@ export class EnterpriseContractService {
       throw new ForbiddenException('Bạn không có quyền truy cập hóa đơn của hợp đồng này.');
     }
 
+    if (contract?.billingTerms) {
+      if (!invoice || !user?.userId || !this.contractBilling) {
+        throw new BadRequestException('Select an issued payment stage for this contract.');
+      }
+      const request = await this.contractBilling.paymentRequest(String(contract._id), String(invoice._id), user.userId);
+      return { invoiceId: request.id, invoiceNumber: request.invoiceNumber, contractId: String(contract._id),
+        contractNumber: contract.contractNumber, status: request.status, amountVnd: request.amountVnd,
+        subtotalVnd: request.amountVnd, taxAmountVnd: 0, vatRate: 0, totalAmountVnd: request.amountVnd, currency: 'VND',
+        outstandingVnd: request.remainingVnd, dueDate: request.dueAt, paymentDetails: request.payment,
+        qrDataUrl: request.payment && 'qrDataUrl' in request.payment ? request.payment.qrDataUrl : undefined };
+    }
+
     // Allow invoice generation and QR payment anytime during contract lifecycle
     const isBothSigned =
       contract &&
@@ -2499,6 +2629,8 @@ export class EnterpriseContractService {
       throw new ForbiddenException('Bạn không có quyền gửi xác nhận thanh toán cho hợp đồng này.');
     }
 
+    if (contract.billingTerms) throw new BadRequestException('Scheduled payments are confirmed from reconciled bank transactions.');
+
     const isCustomerSigned =
       contract.signingProcess?.customerSigningStatus === 'SIGNED' ||
       contract.status === 'SIGNED' ||
@@ -2633,6 +2765,7 @@ export class EnterpriseContractService {
       }
     }
     if (!contract) throw new NotFoundException('Contract not found.');
+    if (contract.billingTerms) throw new BadRequestException('Use invoice-level bank reconciliation for scheduled payments.');
     const contractStatusUpper = String(contract.status || '').toUpperCase();
     const contractLifecycleUpper = String(contract.lifecycleStatus || '').toUpperCase();
     if (
@@ -2987,6 +3120,7 @@ export class EnterpriseContractService {
   }
 
   async getOrCreateContractInvoice(contract: any) {
+    if (contract.billingTerms) throw new BadRequestException('Choose an issued payment stage.');
     const invoice = await this.invoicesCol.findOne({
       $or: [{ contractId: contract._id.toString() }, { contractNumber: contract.contractNumber }],
     });
@@ -3091,6 +3225,7 @@ export class EnterpriseContractService {
     });
     if (!contract) throw new NotFoundException('Contract not found.');
 
+    if (contract.billingTerms) throw new BadRequestException('Use signed payment schedule amendments for billing changes.');
     const now = new Date();
     const amendmentNumber = `AMD-${contract.contractNumber}-${(contract.amendments?.length || 0) + 1}`;
 
@@ -3152,6 +3287,7 @@ export class EnterpriseContractService {
       _id: new Types.ObjectId(contractId),
     });
     if (!contract) throw new NotFoundException('Contract not found.');
+    if (contract.billingTerms) throw new BadRequestException('Scheduled contracts must be renewed through a new signed agreement.');
 
     const now = new Date();
     const currentEnd = new Date(contract.endDate || now);
@@ -3232,7 +3368,11 @@ export class EnterpriseContractService {
       },
     );
 
-    if (contract.organizationId && Types.ObjectId.isValid(contract.organizationId)) {
+    if (contract.billingTerms) {
+      await this.subscriptionsCol.updateMany({ contractId: contract._id.toString() }, {
+        $set: { status: 'CANCELLED', updatedAt: now },
+      });
+    } else if (contract.organizationId && Types.ObjectId.isValid(contract.organizationId)) {
       await this.orgsCol.updateOne(
         {
           _id: new Types.ObjectId(contract.organizationId),
@@ -3388,12 +3528,44 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. SELECTABLE CUSTOMERS (ORGS & CONVERTED LEADS)
   // ─────────────────────────────────────────────────────────────────────────────
+  private async findLeadCustomerOrganization(leadId?: string) {
+    if (!leadId || !Types.ObjectId.isValid(leadId)) return null;
+    const lead = await this.leadsCol.findOne({ _id: new Types.ObjectId(leadId) });
+    if (!lead) return null;
+
+    // The lead's organizationId scopes the CRM record. The converted ID identifies the customer tenant.
+    const linkedId = String(lead.convertedOrganizationId ??
+      (lead.provisioning?.status === 'COMPLETED' ? lead.provisioning.organizationId : '') ?? '');
+    if (Types.ObjectId.isValid(linkedId)) {
+      const organization = await this.orgsCol.findOne({ _id: new Types.ObjectId(linkedId) });
+      if (organization) return organization;
+    }
+
+    const email = String(lead.signatoryEmail || lead.contactEmail || '').trim().toLowerCase();
+    if (!email) return null;
+    const user = await this.usersCol.findOne({
+      email, isEmailVerified: true, isActive: true, isLocked: { $ne: true },
+    }, { projection: { organizationId: 1 } });
+    if (!user) return null;
+    const ownedTrial = {
+      type: 'SELF_SERVICE',
+      members: { $elemMatch: { userId: { $in: [user._id, String(user._id)] }, role: OrganizationRole.OWNER } },
+    };
+    const currentId = String(user.organizationId ?? '');
+    if (Types.ObjectId.isValid(currentId)) {
+      const organization = await this.orgsCol.findOne({ ...ownedTrial, _id: new Types.ObjectId(currentId) });
+      if (organization) return organization;
+    }
+    const candidates = await this.orgsCol.find(ownedTrial).limit(2).toArray();
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+
   async getSelectableCustomers(actor?: {
     userId?: string;
     email?: string;
     isPlatformAdmin?: boolean;
     roles?: string[];
-  }) {
+  }, selection: { leadId?: string; organizationId?: string } = {}) {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal staff can list selectable customers.');
     }
@@ -3410,9 +3582,20 @@ export class EnterpriseContractService {
       .sort({ createdAt: -1 })
       .limit(50)
       .toArray();
+    const recommended = await this.findLeadCustomerOrganization(selection.leadId);
+    const requestedId = selection.organizationId;
+    const requested = requestedId && Types.ObjectId.isValid(requestedId) &&
+      !orgs.some(organization => String(organization._id) === requestedId)
+      ? await this.orgsCol.findOne({ _id: new Types.ObjectId(requestedId) })
+      : null;
+    const organizations = new Map(orgs.map(organization => [String(organization._id), organization]));
+    for (const match of [recommended, requested]) {
+      if (match) organizations.set(String(match._id), match);
+    }
 
     return {
-      organizations: orgs.map((o) => ({
+      recommendedOrganizationId: recommended ? String(recommended._id) : undefined,
+      organizations: [...organizations.values()].map((o) => ({
         id: o._id.toString(),
         name: o.name || 'Unnamed Organization',
         taxId: o.taxId || '',
@@ -3488,6 +3671,15 @@ export class EnterpriseContractService {
     };
 
     const docData = buildContractDocumentData(contract, configDict);
+    const schedule = paymentScheduleDocument(contract.signedBillingTerms ?? contract.billingTerms);
+    const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const scheduleHtml = schedule ? [
+      '<section><h2>Payment Schedule</h2>',
+      ...schedule.paragraphs.map(paragraph => '<p>' + escape(paragraph) + '</p>'),
+      '<table><thead><tr>' + schedule.headings.map(title => '<th>' + title + '</th>').join('') + '</tr></thead><tbody>',
+      ...schedule.rows.map(row => '<tr>' + row.map(cell => '<td>' + escape(cell) + '</td>').join('') + '</tr>'),
+      '</tbody></table></section>',
+    ].join('') : '';
 
     const isSigned =
       contract?.lifecycleStatus === 'COMPLETED' ||
@@ -3627,6 +3819,7 @@ export class EnterpriseContractService {
         )
         .join('')}
 
+  ${scheduleHtml}
   <div class="signature-closing">
     Hợp đồng này được lập thành 02 bản điện tử có giá trị pháp lý như nhau. Mỗi Bên giữ 01 bản để thực hiện. Các Bên xác nhận đã đọc, hiểu rõ và hoàn toàn đồng ý với toàn bộ các điều khoản và tiến hành ký tên dưới đây.
   </div>
@@ -3826,6 +4019,7 @@ export class EnterpriseContractService {
 
   private async mapFullContract(doc: any, invoice?: any) {
     const summary = this.mapContractSummary(doc, invoice);
+    const billing = doc.billingTerms && this.contractBilling ? await this.contractBilling.summarize(doc) : undefined;
     const isCustomerSigned = summary.signingStatus.customer;
     const isDemoMode = process.env.DEMO_MODE !== 'false';
 
@@ -3844,7 +4038,7 @@ export class EnterpriseContractService {
       paymentMethod: 'VIETQR_BANK_TRANSFER',
     };
 
-    if (true) {
+    if (!doc.billingTerms) {
       const money = invoiceFinancials(effectiveInvoice);
       const refCode = effectiveInvoice.invoiceNumber;
       invoiceDetails = {
@@ -3905,6 +4099,10 @@ export class EnterpriseContractService {
 
     return {
       ...summary,
+      ...(billing && !billing.legacy ? { paymentStatus: billing.paymentStatus } : {}),
+      billingTerms: doc.billingTerms,
+      signedBillingTerms: doc.signedBillingTerms,
+      billing,
       invoice: invoiceDetails,
       qrPayment,
       paymentInstructions: qrPayment?.paymentInstructions || null,

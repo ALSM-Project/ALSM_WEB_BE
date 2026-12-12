@@ -17,6 +17,9 @@ export class Screen {
   projectId!: Types.ObjectId;
 
   @Prop({ required: true }) name!: string;
+  @Prop() normalizedName?: string;
+  @Prop() clientFileId?: string;
+  @Prop() uploadSessionId?: string;
   @Prop({ enum: ScreenSourceType, required: true }) sourceType!: ScreenSourceType;
   @Prop({ enum: ScreenStatus, required: true }) status!: ScreenStatus;
   @Prop({ required: true }) inputReference!: string;
@@ -35,3 +38,10 @@ export class Screen {
 
 export const ScreenSchema = SchemaFactory.createForClass(Screen);
 ScreenSchema.index({ organizationId: 1, projectId: 1, createdAt: -1 });
+ScreenSchema.index(
+  { projectId: 1, normalizedName: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { normalizedName: { $type: 'string' } },
+  },
+);

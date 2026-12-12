@@ -57,25 +57,28 @@ export class SaveScreenCodeService {
     const targetFilename = input.filename || `${input.screenId}.tsx`;
 
     // Specifically identify the screen component file:
-    // 1. Exact match with input.filename or basename
-    // 2. OR any .tsx / .jsx file that is NOT routes.tsx or router.tsx
-    const targetIndex = files.findIndex((f) => {
-      const normF = f.relativePath.replace(/\\/g, '/').toLowerCase();
-      if (input.filename) {
-        const normTarget = input.filename.replace(/\\/g, '/').toLowerCase();
-        const baseTarget = normTarget.split('/').pop() || '';
+    // 1. Exact match with input.filename or basename (only fall back to first component if filename was omitted)
+    let targetIndex = -1;
+    if (input.filename) {
+      const normTarget = input.filename.replace(/\\/g, '/').toLowerCase();
+      const baseTarget = normTarget.split('/').pop() || '';
+      targetIndex = files.findIndex((f) => {
+        const normF = f.relativePath.replace(/\\/g, '/').toLowerCase();
         const baseF = normF.split('/').pop() || '';
-        if (normF === normTarget || normF.endsWith('/' + normTarget) || normF.endsWith(normTarget)) {
-          return true;
-        }
-        if (baseTarget && baseF === baseTarget) {
-          return true;
-        }
-      }
-      if (normF.endsWith('.json')) return false;
-      if (normF.endsWith('routes.tsx') || normF.endsWith('router.tsx')) return false;
-      return normF.endsWith('.tsx') || normF.endsWith('.jsx') || normF.endsWith('.java');
-    });
+        return (
+          normF === normTarget ||
+          normF.endsWith('/' + normTarget) ||
+          (Boolean(baseTarget) && baseF === baseTarget)
+        );
+      });
+    } else {
+      targetIndex = files.findIndex((f) => {
+        const normF = f.relativePath.replace(/\\/g, '/').toLowerCase();
+        if (normF.endsWith('.json')) return false;
+        if (normF.endsWith('routes.tsx') || normF.endsWith('router.tsx')) return false;
+        return normF.endsWith('.tsx') || normF.endsWith('.jsx') || normF.endsWith('.java');
+      });
+    }
 
     const updatedFiles = [...files];
     if (targetIndex >= 0) {

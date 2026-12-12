@@ -3,7 +3,7 @@
     "module": "commonjs", "declaration": true, "removeComments": true,
     "emitDecoratorMetadata": true, "experimentalDecorators": true,
     "allowSyntheticDefaultImports": true, "target": "ES2023", "sourceMap": true,
-    "outDir": "./dist", "baseUrl": "./", "incremental": true,
+    "outDir": "./dist", "baseUrl": "./", "incremental": true, "resolveJsonModule": true,
     "strict": true, "noImplicitOverride": true, "skipLibCheck": true,
     "paths": { "@/*": ["src/*"] },
     "ignoreDeprecations": "5.0"

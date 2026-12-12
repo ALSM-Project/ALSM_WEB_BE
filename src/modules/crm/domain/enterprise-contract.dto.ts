@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber, IsEnum, IsArray, ValidateNested } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsNumber, IsEnum, IsArray, IsObject, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export type ServiceMode = 'SELF_SERVICE_CONVERSION' | 'SELF_SERVICE' | 'WE_CONVERT_FOR_YOU' | 'HYBRID';
@@ -204,6 +204,10 @@ export class CreateEnterpriseContractDto {
   @IsArray()
   @IsOptional()
   milestones?: ContractMilestoneDto[];
+
+  @IsOptional()
+  @IsObject()
+  billingTerms?: Record<string, unknown>;
 
   @IsString()
   @IsOptional()

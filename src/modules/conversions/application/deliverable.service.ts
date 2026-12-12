@@ -13,6 +13,7 @@ import { CreateDeliverableCandidateDto } from '../presentation/deliverable.dto';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import { Project, ProjectDocument } from '../../projects/infrastructure/project.schema';
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
 
 @Injectable()
 export class DeliverableService {
@@ -23,6 +24,7 @@ export class DeliverableService {
     @Optional()
     @InjectModel(Project.name)
     private readonly projectModel?: Model<ProjectDocument>,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   private map(doc: DeliverableDocument): DeliverableRecord {
@@ -244,6 +246,7 @@ export class DeliverableService {
       });
     }
 
+    await this.contractBilling?.assertProjectAction(doc.projectId.toString(), doc.organizationId.toString(), 'DELIVERABLE_RELEASE');
     doc.status = 'PUBLISHED';
     doc.publishedAt = new Date();
     doc.publishedBy = user.userId;

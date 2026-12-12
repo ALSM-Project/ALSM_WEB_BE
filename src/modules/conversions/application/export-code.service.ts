@@ -13,12 +13,32 @@ import {
 import type { ExportConfiguration, ExportFileItem, BundleMetrics } from '../domain/export.types';
 import { DataMigrationService } from '../../data-migration/application/data-migration.service';
 import { buildSpringBootProjectTree, type MigratedDataBundleInput } from './spring-boot-scaffold';
+import { reactExportDependencies } from './react-export-dependencies';
+import { adaptLegacyDspfExport, LEGACY_DSPF_SUPPORT_PATH, LEGACY_DSPF_SUPPORT_SOURCE } from './legacy-dspf-export';
+import type { ArtifactType } from '../infrastructure/build-artifact.schema';
+import {
+  javaReadyToRunReadmeSection,
+  javaRuntimeDockerfileContent,
+  reactComposeYmlContent,
+  reactNginxConfContent,
+  reactReadyToRunReadmeSection,
+  reactRuntimeDockerfileContent,
+  reactSourceDockerfileContent,
+} from './ready-to-run-templates';
 
 export interface ScreenExport {
   screenId: string;
   componentName: string;
   files: { relativePath: string; content: string }[];
   language: 'typescript' | 'java';
+}
+
+interface ReactExportScreen {
+  route: string;
+  file: string;
+  content: string;
+  defaultExport: boolean;
+  namedExport: string;
 }
 
 @Injectable()
@@ -106,11 +126,193 @@ export class ExportCodeService {
     const buffer = await this.zipFileTree(tree);
 
     const safeName = projectName.toLowerCase().replace(/[^a-z0-9]/g, '-');
+    const prefix = config.exportMode === 'ready-to-run' ? `${safeName}-ready-to-run` : `${safeName}-export-code`;
     const filename = config.includeMigratedData
-      ? `${safeName}-export-code-and-data.zip`
-      : `${safeName}-export-code.zip`;
+      ? `${prefix}-and-data.zip`
+      : `${prefix}.zip`;
 
     return { buffer, filename };
+  }
+
+  async prepareExportSnapshot(
+    userId: string,
+    organizationHeader: string | undefined,
+    projectId: string,
+    config: ExportConfiguration,
+  ): Promise<{
+    organizationId: string;
+    projectName: string;
+    screens: ScreenExport[];
+    fileTree: ExportFileItem[];
+    artifactType: ArtifactType;
+    conversionResultRefs: string[];
+  }> {
+    const [{ screens, organizationId, conversionResultRefs }, migratedData] = await Promise.all([
+      this.loadScreenExports(userId, organizationHeader, projectId, config),
+      this.resolveMigratedDataBundle(userId, organizationHeader, projectId, config.includeMigratedData),
+    ]);
+    const projectName = config.projectName || 'Modernized System';
+    const fileTree = this.buildFileTree(config, projectName, screens, migratedData);
+    const convertedScreens = screens.filter((s) => s.files.length > 0);
+    const hasJava = convertedScreens.some((s) => s.language === 'java');
+    const hasReact = convertedScreens.some((s) => s.language !== 'java');
+    const artifactType: ArtifactType = hasJava && !hasReact ? 'JAVA_JAR' : 'REACT_DIST';
+
+    return {
+      organizationId,
+      projectName,
+      screens,
+      fileTree,
+      artifactType,
+      conversionResultRefs,
+    };
+  }
+
+  async applyReadyToRunOverlay(
+    tree: ExportFileItem[],
+    artifactType: ArtifactType,
+    artifactBuffer: Buffer,
+    config: ExportConfiguration,
+  ): Promise<ExportFileItem[]> {
+    const cloned: ExportFileItem[] = JSON.parse(JSON.stringify(tree));
+    const rootChildren = cloned[0]?.type === 'dir' && cloned[0].children ? cloned[0].children : cloned;
+    const projectName = config.projectName || 'Modernized System';
+
+    if (artifactType === 'JAVA_JAR') {
+      const targetJavaVersion = config.frameworkTarget === 'java-21' ? '21' : '17';
+      const existingDockerfileIdx = rootChildren.findIndex((c) => c.name === 'Dockerfile');
+      if (existingDockerfileIdx >= 0) {
+        const sourceDockerfile = rootChildren[existingDockerfileIdx];
+        rootChildren.push({
+          ...sourceDockerfile,
+          path: 'Dockerfile.source',
+          name: 'Dockerfile.source',
+        });
+        rootChildren[existingDockerfileIdx] = {
+          path: 'Dockerfile',
+          name: 'Dockerfile',
+          size: '0.6 KB',
+          type: 'file',
+          content: javaRuntimeDockerfileContent(targetJavaVersion),
+        };
+      } else {
+        rootChildren.push({
+          path: 'Dockerfile',
+          name: 'Dockerfile',
+          size: '0.6 KB',
+          type: 'file',
+          content: javaRuntimeDockerfileContent(targetJavaVersion),
+        });
+      }
+
+      rootChildren.push({
+        path: 'artifacts',
+        name: 'artifacts',
+        size: 'Prebuilt JAR',
+        type: 'dir',
+        children: [
+          {
+            path: 'artifacts/application.jar',
+            name: 'application.jar',
+            size: `${(artifactBuffer.length / (1024 * 1024)).toFixed(2)} MB`,
+            type: 'file',
+            binaryContent: artifactBuffer,
+          },
+        ],
+      });
+
+      const readme = rootChildren.find((c) => c.name === 'README.md');
+      if (readme && readme.content !== undefined) {
+        readme.content += javaReadyToRunReadmeSection();
+      }
+      return cloned;
+    }
+
+    // REACT_DIST
+    const distZip = await JSZip.loadAsync(artifactBuffer);
+    const distChildren: ExportFileItem[] = [];
+    for (const [entryPath, zipEntry] of Object.entries(distZip.files)) {
+      if (zipEntry.dir) continue;
+      const contentBuf = await zipEntry.async('nodebuffer');
+      this.insertBinaryFile(distChildren, `dist/${entryPath}`, entryPath, contentBuf);
+    }
+
+    rootChildren.push({
+      path: 'dist',
+      name: 'dist',
+      size: 'Prebuilt dist',
+      type: 'dir',
+      children: distChildren,
+    });
+    rootChildren.push({
+      path: 'nginx.conf',
+      name: 'nginx.conf',
+      size: '0.6 KB',
+      type: 'file',
+      content: reactNginxConfContent(),
+    });
+    rootChildren.push({
+      path: 'Dockerfile',
+      name: 'Dockerfile',
+      size: '0.4 KB',
+      type: 'file',
+      content: reactRuntimeDockerfileContent(),
+    });
+    rootChildren.push({
+      path: 'Dockerfile.source',
+      name: 'Dockerfile.source',
+      size: '0.4 KB',
+      type: 'file',
+      content: reactSourceDockerfileContent(),
+    });
+    rootChildren.push({
+      path: 'docker-compose.yml',
+      name: 'docker-compose.yml',
+      size: '0.3 KB',
+      type: 'file',
+      content: reactComposeYmlContent(projectName),
+    });
+
+    const readme = rootChildren.find((c) => c.name === 'README.md');
+    if (readme && readme.content !== undefined) {
+      readme.content += reactReadyToRunReadmeSection(config.publicApiBaseUrl);
+    }
+
+    return cloned;
+  }
+
+  private insertBinaryFile(
+    children: ExportFileItem[],
+    fullPath: string,
+    relativePath: string,
+    content: Buffer,
+  ): void {
+    const parts = relativePath.split('/').filter(Boolean);
+    if (parts.length === 0) return;
+    if (parts.length === 1) {
+      children.push({
+        path: fullPath,
+        name: parts[0],
+        size: `${(content.length / 1024).toFixed(1)} KB`,
+        type: 'file',
+        binaryContent: content,
+      });
+      return;
+    }
+    const [dirName, ...rest] = parts;
+    let dir = children.find((c) => c.type === 'dir' && c.name === dirName);
+    if (!dir) {
+      dir = {
+        path: fullPath.slice(0, fullPath.length - rest.join('/').length - 1),
+        name: dirName,
+        size: 'Dir',
+        type: 'dir',
+        children: [],
+      };
+      children.push(dir);
+    }
+    dir.children ??= [];
+    this.insertBinaryFile(dir.children, fullPath, rest.join('/'), content);
   }
 
   /** The runnable React/Vite project tree for already-loaded screens (reused by UC-48). */
@@ -132,6 +334,9 @@ export class ExportCodeService {
           if (subFolder && item.children) {
             addItemsToZip(item.children, subFolder);
           }
+        } else if (item.binaryContent !== undefined) {
+          const unixPermissions = item.name === 'mvnw' || item.name === 'import-data.sh' ? 0o755 : 0o644;
+          currentFolder.file(item.name, item.binaryContent, { unixPermissions });
         } else if (item.content !== undefined) {
           const unixPermissions = item.name === 'mvnw' || item.name === 'import-data.sh' ? 0o755 : 0o644;
           currentFolder.file(item.name, item.content, { unixPermissions });
@@ -159,11 +364,12 @@ export class ExportCodeService {
     organizationHeader: string | undefined,
     projectId: string,
     config: ExportConfiguration,
-  ): Promise<{ screens: ScreenExport[] }> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
+  ): Promise<{ screens: ScreenExport[]; organizationId: string; conversionResultRefs: string[] }> {
+    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
     await this.projects.getForOrganization(projectId, organization.id);
 
     const screens: ScreenExport[] = [];
+    const conversionResultRefs: string[] = [];
     for (const screenId of config.selectedScreenIds) {
       const jobsForScreen = await this.jobs.listByScreen(projectId, screenId, organization.id);
       const latestCompleted = jobsForScreen
@@ -179,6 +385,8 @@ export class ExportCodeService {
         });
         continue;
       }
+
+      conversionResultRefs.push(`${screenId}:${latestCompleted.id}:${latestCompleted.resultReference}`);
 
       // toolVersion tells us which conversion engine produced this job's output:
       // 'tool2java' (COBOL->Java) writes .java files, everything else (convert2fe,
@@ -205,7 +413,7 @@ export class ExportCodeService {
         language: isJavaJob ? 'java' : 'typescript',
       });
     }
-    return { screens };
+    return { screens, organizationId: organization.id, conversionResultRefs };
   }
 
   private buildFileTree(
@@ -239,26 +447,49 @@ export class ExportCodeService {
       });
     }
 
-    const componentFiles: ExportFileItem[] = [];
+    const exportedScreens: ReactExportScreen[] = [];
+    const paths = new Set<string>();
+    const routes = new Set<string>();
+    let needsLegacyDspfSupport = false;
     for (const screen of reactScreens) {
       for (const file of screen.files) {
-        componentFiles.push({
-          path: `components/${file.relativePath}`,
-          name: file.relativePath,
-          size: `${(Buffer.byteLength(file.content, 'utf8') / 1024).toFixed(1)} KB`,
-          type: 'file',
-          language: 'typescript',
-          content: file.content,
+        const path = file.relativePath.replace(/\\/g, '/');
+        if (paths.has(path)) continue;
+        paths.add(path);
+        const namedExport = this.getComponentName(path.split('/').pop() ?? path) || 'Screen';
+        const baseRoute = file === screen.files[0] ? screen.componentName || namedExport : namedExport;
+        let route = baseRoute;
+        for (let suffix = 2; routes.has(route.toLowerCase()); suffix++) route = `${baseRoute}${suffix}`;
+        routes.add(route.toLowerCase());
+        const content = adaptLegacyDspfExport(file.content, path);
+        needsLegacyDspfSupport ||= content !== file.content;
+        exportedScreens.push({
+          route,
+          file: path,
+          content,
+          defaultExport: /^\s*export\s+default\b/m.test(content),
+          namedExport,
         });
       }
+    }
+    const componentFiles: ExportFileItem[] = [];
+    for (const screen of exportedScreens) {
+      componentFiles.push({
+        path: `components/${screen.file}`,
+        name: screen.file,
+        size: `${(Buffer.byteLength(screen.content, 'utf8') / 1024).toFixed(1)} KB`,
+        type: 'file',
+        language: 'typescript',
+        content: screen.content,
+      });
       if (config.includeUnitTests) {
         componentFiles.push({
-          path: `components/${screen.componentName}.test.tsx`,
-          name: `${screen.componentName}.test.tsx`,
+          path: `components/${screen.route}.test.tsx`,
+          name: `${screen.route}.test.tsx`,
           size: '1.9 KB',
           type: 'file',
           language: 'typescript',
-          content: this.getUnitTestContent(screen.componentName),
+          content: this.getUnitTestContent(screen),
         });
       }
     }
@@ -268,8 +499,20 @@ export class ExportCodeService {
       size: '0.4 KB',
       type: 'file',
       language: 'typescript',
-      content: reactScreens.map((s) => `export * from './${s.componentName}';`).join('\n'),
+      content: exportedScreens.map((s) => {
+        const module = JSON.stringify(`./${s.file.replace(/\.tsx$/i, '')}`);
+        return s.defaultExport ? `export { default as ${s.route} } from ${module};` : `export * from ${module};`;
+      }).join('\n'),
     });
+
+    const legacyDspfSupport: ExportFileItem[] = needsLegacyDspfSupport ? [{
+      path: LEGACY_DSPF_SUPPORT_PATH,
+      name: LEGACY_DSPF_SUPPORT_PATH,
+      size: `${Buffer.byteLength(LEGACY_DSPF_SUPPORT_SOURCE, 'utf8')} bytes`,
+      type: 'file',
+      language: 'typescript',
+      content: LEGACY_DSPF_SUPPORT_SOURCE,
+    }] : [];
 
     // Real generated Java source, preserving the package folder structure tool2java
     // already produced (e.g. cobolprogramclasses/cbact01c/Cbact01cTasklet.java). No
@@ -333,7 +576,7 @@ export class ExportCodeService {
           name: `${safeProjectName}-components`,
           size: 'Root',
           type: 'dir',
-          children: rootChildren,
+          children: [...rootChildren, ...legacyDspfSupport],
         },
       ];
     }
@@ -345,6 +588,7 @@ export class ExportCodeService {
     // completely unstyled, which is strictly worse than including a config the project
     // happens not to need - so Tailwind is always wired up for a React scaffold until
     // the generator itself supports an alternative styling output.
+    const dependencies = reactExportDependencies(config, safeProjectName);
     rootChildren.push(
       {
         path: 'index.html',
@@ -360,7 +604,15 @@ export class ExportCodeService {
         size: '1.2 KB',
         type: 'file',
         language: 'json',
-        content: this.getPackageJsonContent(config, safeProjectName),
+        content: dependencies.manifest,
+      },
+      {
+        path: 'package-lock.json',
+        name: 'package-lock.json',
+        size: `${(Buffer.byteLength(dependencies.lockfile, 'utf8') / 1024).toFixed(1)} KB`,
+        type: 'file',
+        language: 'json',
+        content: dependencies.lockfile,
       },
       {
         path: 'tsconfig.json',
@@ -466,7 +718,7 @@ export class ExportCodeService {
                 size: '1.5 KB',
                 type: 'file',
                 language: 'typescript',
-                content: this.getAppTsxContent(reactScreens),
+                content: this.getAppTsxContent(exportedScreens),
               },
               {
                 path: 'src/main.tsx',
@@ -484,6 +736,7 @@ export class ExportCodeService {
                 language: 'css',
                 content: `@tailwind base;\n@tailwind components;\n@tailwind utilities;\n\nbody {\n  margin: 0;\n  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;\n}\n`,
               },
+              ...legacyDspfSupport.map((file) => ({ ...file, path: `src/${file.path}` })),
             ],
           },
           ...rootChildren.filter((c) => c.path !== 'components'),
@@ -557,20 +810,26 @@ export class ExportCodeService {
    * never a hardcoded sample list, and the default route (`/`) opens the first
    * real screen directly instead of a blank landing page.
    */
-  private getAppTsxContent(reactScreens: ScreenExport[]): string {
+  private getReactScreenImport(screen: ReactExportScreen, alias: string, directory: string): string {
+    const binding = screen.defaultExport ? alias : `{ ${screen.namedExport} as ${alias} }`;
+    const module = JSON.stringify(`${directory}/${screen.file.replace(/\.tsx$/i, '')}`);
+    return `import ${binding} from ${module};`;
+  }
+
+  private getAppTsxContent(reactScreens: ReactExportScreen[]): string {
     const imports = reactScreens
-      .map((s) => `import { ${s.componentName} } from './components/${s.componentName}';`)
+      .map((s, index) => this.getReactScreenImport(s, `Screen${index}`, './components'))
       .join('\n');
-    const screenEntries = reactScreens.map((s) => `  { id: '${s.componentName}', Component: ${s.componentName} },`).join('\n');
+    const screenEntries = reactScreens.map((s, index) => `  { id: ${JSON.stringify(s.route)}, Component: Screen${index} },`).join('\n');
     const routes = reactScreens
       .map(
-        (s) =>
-          `        <Route path="/${s.componentName}" element={<ScreenRoute id="${s.componentName}" Component={${s.componentName}} />} />`,
+        (s, index) =>
+          `        <Route path="/${s.route}" element={<ScreenRoute id="${s.route}" Component={Screen${index}} />} />`,
       )
       .join('\n');
     const hasScreens = reactScreens.length > 0;
     const defaultRoute = hasScreens
-      ? `<Navigate to="/${reactScreens[0].componentName}" replace />`
+      ? `<Navigate to="/${reactScreens[0].route}" replace />`
       : '<EmptyState />';
     // Only declared when actually reachable - with real screens present, '/' always
     // redirects to the first one, so an unconditionally-declared EmptyState would be
@@ -720,50 +979,6 @@ export default App;
 `;
   }
 
-  private getPackageJsonContent(config: ExportConfiguration, safeProjectName: string): string {
-    const isReact19 = config.frameworkTarget === 'react-19';
-    return JSON.stringify(
-      {
-        name: `${safeProjectName}-app`,
-        private: true,
-        version: '1.0.0',
-        type: 'module',
-        scripts: {
-          dev: 'vite',
-          build: 'tsc -b && vite build',
-          preview: 'vite preview',
-          ...(config.includeUnitTests ? { test: 'vitest run' } : {}),
-        },
-        dependencies: {
-          react: isReact19 ? '^19.2.8' : '^18.3.1',
-          'react-dom': isReact19 ? '^19.2.8' : '^18.3.1',
-          'react-router-dom': '^7.18.2',
-          axios: '^1.20.0',
-        },
-        devDependencies: {
-          '@types/react': isReact19 ? '^19.2.17' : '^18.3.3',
-          '@types/react-dom': isReact19 ? '^19.2.3' : '^18.3.3',
-          '@vitejs/plugin-react': '^6.0.4',
-          typescript: '~6.0.2',
-          vite: '^8.2.0',
-          tailwindcss: '^3.4.19',
-          autoprefixer: '^10.5.4',
-          postcss: '^8.5.26',
-          ...(config.includeUnitTests
-            ? {
-                vitest: '^4.1.11',
-                jsdom: '^29.1.1',
-                '@testing-library/react': '^16.3.3',
-                '@testing-library/jest-dom': '^7.0.1',
-              }
-            : {}),
-        },
-      },
-      null,
-      2,
-    );
-  }
-
   private calculateMetrics(screens: ScreenExport[], fileTree: ExportFileItem[]): BundleMetrics {
     const convertedScreens = screens.filter((s) => s.files.length > 0);
     const allFiles = convertedScreens.flatMap((s) => s.files);
@@ -803,14 +1018,36 @@ export default App;
       .replace(/^[0-9]/, 'Comp');
   }
 
-  private getUnitTestContent(compName: string): string {
-    // Every generated screen calls useNavigate() internally, so it must render inside a
-    // Router or React throws immediately. The assertion only checks that the component
-    // renders without crashing (container has content) rather than asserting the literal
-    // component name is visible text - real converted screens never render their own
-    // class name, they render BMS field labels/values, which this generic test has no
-    // way to know in advance.
-    return `import { describe, it, expect } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { MemoryRouter } from 'react-router-dom';\nimport { ${compName} } from './${compName}';\n\ndescribe('${compName}', () => {\n  it('renders without crashing', () => {\n    const { container } = render(<${compName} />, { wrapper: MemoryRouter });\n    expect(container.firstChild).toBeTruthy();\n  });\n});\n`;
+  private getUnitTestContent(screen: ReactExportScreen): string {
+    return `import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
+${this.getReactScreenImport(screen, 'Screen', '.')}
+
+describe(${JSON.stringify(screen.route)}, () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders without crashing', () => {
+    act(() => root.render(<MemoryRouter><Screen /></MemoryRouter>));
+    expect(container.firstChild).toBeTruthy();
+  });
+});
+`;
   }
 
   private getReadmeContent(
@@ -834,7 +1071,7 @@ export default App;
       return `# ${projectName} - Modernized Export Package\n\nGenerated automatically by **ALSM Platform Backend Engine** from real conversion job output.\n\n## Configuration\n- Target Framework: ${config.frameworkTarget}\n- Output Option: ${config.outputOption}\n- Styling: ${config.stylingOption}\n- Converted Screens: ${convertedScreens.map((s) => s.screenId).join(', ') || 'none'}\n${missingNote}\n${
         javaScreens.length > 0
           ? `\n## Java Output\nThis package contains real COBOL -> Java source generated by tool2java (${javaScreens.length} program(s)) under \`java/\`. No build scaffold (pom.xml, JUnit) is included - this is source-only output; wire it into your own Java build as needed.\n`
-          : `\n## Components Only\nThis is a flat component bundle (\`outputOption: standalone\`), not a runnable app. Copy \`components/\` into an existing React + TypeScript + Vite project (the components use Tailwind utility classNames and call \`axios\` directly against \`VITE_API_BASE_URL\`).\n`
+          : `\n## Components Only\nThis is a flat component bundle (\`outputOption: standalone\`), not a runnable app. Copy \`components/\` and \`_alsm/\` if present into an existing React + TypeScript + Vite project (the components use Tailwind utility classNames and call \`axios\` directly against \`VITE_API_BASE_URL\`).\n`
       }`;
     }
 
@@ -848,13 +1085,13 @@ Modernized React/TypeScript app generated automatically by **ALSM (Automating Le
 ${missingNote}
 ## Requirements
 
-- Node.js 18 or newer
-- npm 9 or newer
+- Node.js 20.19+, 22.13+, or 24+ (an even-numbered LTS release)
+- npm 10 or newer
 
 ## Install
 
 \`\`\`bash
-npm install
+npm ci
 \`\`\`
 
 ## Run in development
@@ -876,9 +1113,15 @@ npm run build
 \`\`\`bash
 npm run preview
 \`\`\`
+
+Open the address Vite prints and verify the first screen, then open a screen URL
+directly and exercise a field or submit against your development backend.
+For a static web server, serve \`dist/\` and configure history fallback to
+\`/index.html\` for client routes (for example, Nginx
+\`try_files $uri $uri/ /index.html;\`). Route APIs to the backend separately.
 ${
   config.includeUnitTests
-    ? `\n## Run tests\n\n\`\`\`bash\nnpm run test\n\`\`\`\n\nEach screen ships with a smoke test that renders it inside a router and asserts it mounts without crashing. These tests do not assert field-level behavior - verify that by hand against the original BMS map before trusting a screen in production.\n`
+    ? `\n## Run tests\n\n\`\`\`bash\nnpm run test\n\`\`\`\n\nEach screen ships with a smoke test that renders it inside a router and asserts it mounts without crashing. These tests do not assert field-level behavior - verify that by hand against the original legacy screen before trusting a screen in production.\n`
     : ''
 }
 ## Project structure
@@ -896,17 +1139,21 @@ src/components/      One .tsx (+ .test.tsx) per converted screen, plus index.ts 
 
 ## Backend / API configuration
 
-Each screen calls \`POST {VITE_API_BASE_URL}/api/<SCREEN_NAME>\` with the current form fields and expects back \`{ fields, errmsg?, nextScreen? }\`. Copy \`.env.example\` to \`.env\` and set:
+Copy \`.env.example\` to \`.env\` and set the public API URL before building. Inspect each component's generated request path and response type. BMS screens use \`/api/<SCREEN_NAME>\` relative to the configured base, and DSPF screens use their screen path (for example, \`/File1\`) and read the output field map directly from the response.
 
 \`\`\`bash
 VITE_API_BASE_URL=http://localhost:3000/api/v1
 \`\`\`
 
-to point at your real backend. **If that backend is not implemented yet**, the app still starts and every screen still renders - submitting a form will just show a request-failed error until the matching endpoint exists.
+Set backend CORS or configure a same-origin reverse proxy. This URL is public and
+embedded in the browser bundle. Keep secrets out of \`VITE_*\` variables. To deploy
+after a source or API URL edit, run \`npm run build\` again and replace the static
+files. After an intentional dependency change, run \`npm install\` to update both
+dependency files, then verify with \`npm ci\` and \`npm run build\`.
 
 ## Troubleshooting
 
-- **"Cannot find module" / blank page on \`npm run dev\`**: run \`npm install\` again; delete \`node_modules\` and reinstall if it persists.
+- **"Cannot find module" / blank page on \`npm run dev\`**: run \`npm ci\` in the directory that contains \`package-lock.json\`.
 - **TypeScript errors on \`npm run build\`**: run \`npx tsc -b\` directly to see the full list; this package was generated with \`strict: ${config.includeTypeScriptStrict}\`.
 - **"Port 3000 is already in use"**: another process is using it - stop it, or pass \`--port <n>\` to \`npm run dev\`.
 - **A submit button does nothing / shows a request error**: the backend endpoint for that screen isn't reachable yet - confirm \`VITE_API_BASE_URL\` in \`.env\` and that the backend is running.

@@ -73,6 +73,7 @@ export class PendingPaymentCheckJob {
 
       // Find all pending invoices created on or before cutoff date
       const expiredInvoices = await this.invoiceModel.find({
+        scheduleVersion: { $exists: false },
         status: { $in: [InvoiceStatus.PENDING, InvoiceStatus.ISSUED] },
         createdAt: { $lte: cutoffDate },
       });

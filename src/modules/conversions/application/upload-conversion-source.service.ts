@@ -1,3 +1,4 @@
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -18,6 +19,7 @@ import { ScreenService } from '../../screens/application/screen.service';
 import { ScreenRecord, ScreenSourceType } from '../../screens/domain/screen.types';
 import { analyzeBundle } from '../domain/copybook-dependency-resolver';
 import { expandZipArchives } from './source-archive.util';
+import { UploadSessionService } from './upload-session.service';
 
 export interface UploadedSourceFile {
   originalname: string;
@@ -73,6 +75,8 @@ export class UploadConversionSourceService {
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
     private readonly effectivePermissions: EffectivePermissionsService,
     @Optional() private readonly dataMigration?: DataMigrationService,
+    @Optional() private readonly uploadSessions?: UploadSessionService,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   async execute(
@@ -80,7 +84,13 @@ export class UploadConversionSourceService {
     organizationHeader: string | undefined,
     projectId: string,
     uploads: UploadedSourceFile[],
-    options?: { classifyDataFiles?: boolean },
+    options?: {
+      classifyDataFiles?: boolean;
+      sessionId?: string;
+      batchId?: string;
+      idempotencyKey?: string;
+      deferDependencyAnalysis?: boolean;
+    },
   ): Promise<UploadConversionSourceResult> {
     if (!uploads || uploads.length === 0) {
       throw new BadRequestException({
@@ -96,6 +106,7 @@ export class UploadConversionSourceService {
       });
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    await this.contractBilling?.assertProjectAction(projectId, organization.id, 'SOURCE_UPLOAD');
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
@@ -103,6 +114,17 @@ export class UploadConversionSourceService {
     ]);
     const project = await this.projects.getForOrganization(projectId, organization.id);
     const allowedExtensions = ALLOWED_EXTENSIONS[project.conversionType];
+
+    if (options?.sessionId && options?.idempotencyKey && this.uploadSessions) {
+      const existingBatchResult = await this.uploadSessions.findBatchResponse<UploadConversionSourceResult>(
+        options.sessionId,
+        project.id,
+        options.idempotencyKey,
+      );
+      if (existingBatchResult) {
+        return existingBatchResult;
+      }
+    }
 
     // If caller opted into mixed-bundle classification on COBOL_TO_JAVA projects, separate
     // optional legacy datasets (.txt/.dat/.csv) from source uploads without blocking source conversion.
@@ -230,6 +252,16 @@ export class UploadConversionSourceService {
     // their own, but they do share this same inputReference bundle so the COBOL
     // adapter can still resolve COPY statements against them later.
     const screens: ScreenRecord[] = [];
+    const bulkInputs: Array<{
+      organizationId: string;
+      projectId: string;
+      name: string;
+      sourceType: ScreenSourceType;
+      inputReference: string;
+      sizeBytes: number;
+      createdBy: string;
+      uploadSessionId?: string;
+    }> = [];
     for (const file of finalFiles) {
       const ext = path.extname(file.originalname).toLowerCase();
       const sourceType = SCREEN_SOURCE_TYPE_BY_EXTENSION[ext];
@@ -238,20 +270,41 @@ export class UploadConversionSourceService {
       if (existing) {
         screens.push(existing);
       } else {
-        screens.push(
-          await this.screenService.create(organization.id, project.id, userId, {
-            name: file.originalname,
-            sourceType,
-            inputReference,
-            sizeBytes: file.size,
-          }),
-        );
+        bulkInputs.push({
+          organizationId: organization.id,
+          projectId: project.id,
+          name: file.originalname,
+          sourceType,
+          inputReference,
+          sizeBytes: file.size,
+          createdBy: userId,
+          ...(options?.sessionId ? { uploadSessionId: options.sessionId } : {}),
+        });
+      }
+    }
+
+    if (bulkInputs.length > 0) {
+      if (typeof this.screenService.bulkUpsertForUpload === 'function') {
+        const bulkResult = await this.screenService.bulkUpsertForUpload(bulkInputs);
+        screens.push(...bulkResult.screens);
+      } else {
+        for (const item of bulkInputs) {
+          screens.push(
+            await this.screenService.create(item.organizationId, item.projectId, item.createdBy, {
+              name: item.name,
+              sourceType: item.sourceType,
+              inputReference: item.inputReference,
+              sizeBytes: item.sizeBytes,
+            }),
+          );
+        }
       }
     }
 
     // Copybook Dependency Resolver: analyze all project files (across all upload batches)
-    // so programs and copybooks uploaded in separate folders/batches still resolve one another.
-    if (project.conversionType === ConversionType.COBOL_TO_JAVA) {
+    // unless deferred to session finalization so intermediate batches don't produce false
+    // MISSING_DEPENDENCY diagnostics before copybooks arrive.
+    if (project.conversionType === ConversionType.COBOL_TO_JAVA && !options?.deferDependencyAnalysis) {
       const allProjectFiles: { name: string; content: string }[] = [];
       const projectSourcesDir = this.storage.resolvePath(`sources/${project.id}`);
       if (fs.existsSync(projectSourcesDir)) {
@@ -288,19 +341,41 @@ export class UploadConversionSourceService {
       } catch {
         allScreens = screens;
       }
+      const diagnosticUpdates: Array<{
+        id: string;
+        organizationId: string;
+        diagnostics: { status: any; dependencies: any; analyzedAt: Date };
+      }> = [];
       for (const sc of allScreens) {
         const programAnalysis = analysis.get(sc.name);
         if (!programAnalysis) continue;
-        await this.screenService.recordDependencyDiagnostics(organization.id, sc.id, {
-          status: programAnalysis.status,
-          dependencies: programAnalysis.dependencies,
-          analyzedAt,
+        diagnosticUpdates.push({
+          id: sc.id,
+          organizationId: organization.id,
+          diagnostics: {
+            status: programAnalysis.status,
+            dependencies: programAnalysis.dependencies,
+            analyzedAt,
+          },
         });
         const matched = screens.find((s) => s.id === sc.id);
         if (matched) {
           matched.dependencyStatus = programAnalysis.status;
           matched.dependencies = programAnalysis.dependencies;
           matched.dependencyAnalyzedAt = analyzedAt;
+        }
+      }
+      if (diagnosticUpdates.length > 0) {
+        if (typeof this.screenService.bulkRecordDependencyDiagnostics === 'function') {
+          await this.screenService.bulkRecordDependencyDiagnostics(diagnosticUpdates);
+        } else {
+          for (const u of diagnosticUpdates) {
+            await this.screenService.recordDependencyDiagnostics(
+              u.organizationId,
+              u.id,
+              u.diagnostics,
+            );
+          }
         }
       }
     }
@@ -326,7 +401,7 @@ export class UploadConversionSourceService {
           ]
         : [];
 
-    return {
+    const responsePayload: UploadConversionSourceResult = {
       inputReference,
       files: finalFiles.map((file) => ({ name: file.originalname, sizeBytes: file.size })),
       screens,
@@ -334,6 +409,31 @@ export class UploadConversionSourceService {
       ...(dataDatasets ? { dataDatasets } : {}),
       ...(detectedDataEntries.length > 0 ? { detectedDataEntries } : {}),
     };
+
+    if (options?.sessionId && options?.idempotencyKey && this.uploadSessions) {
+      const screenIdByName = new Map(screens.map((s) => [s.name.toLowerCase(), s.id]));
+      await this.uploadSessions
+        .recordBatchSuccess(
+          options.sessionId,
+          project.id,
+          {
+            batchId: options.batchId || options.idempotencyKey,
+            idempotencyKey: options.idempotencyKey,
+            status: 'COMPLETED',
+            inputReference,
+            fileNames: finalFiles.map((f) => f.originalname),
+            receivedAt: new Date(),
+            responseSnapshot: responsePayload,
+          },
+          screenIdByName,
+          options.deferDependencyAnalysis ? 'UPLOADED' : 'COMPLETED',
+        )
+        .catch((err) => {
+          this.logger.warn(`Failed to record upload session batch: ${String(err)}`);
+        });
+    }
+
+    return responsePayload;
   }
 
   /**

@@ -1068,8 +1068,8 @@ ${excluded}${embedsRuntime ? '\n## Bundled runtime\n\nThe classes under `src/mai
 
 ## Prerequisites
 
-- **Docker Quick Start:** Docker Engine / Docker Desktop with Compose v2 (\`docker compose\`)
-- **Local Maven Build/Run:** JDK ${javaVersion}+ and PostgreSQL 14+ (Maven Wrapper downloads Maven automatically)
+- **Docker Quick Start:** Docker Engine or Docker Desktop with BuildKit and Compose v2 (\`docker compose\`)
+- **Local Maven Build/Run:** JDK ${javaVersion} and PostgreSQL 14+. Maven Wrapper downloads and verifies its pinned Maven distribution.
 
 ## Quick start (Docker Compose — recommended)
 
@@ -1088,6 +1088,8 @@ ${excluded}${embedsRuntime ? '\n## Bundled runtime\n\nThe classes under `src/mai
    \`\`\`
 
 PostgreSQL runs on the internal Compose network (\`postgres:5432\`) with persistent volume \`postgres_data\` and is not exposed publicly by default.
+
+Compose builds the JAR inside Docker. After editing Java source, run the same \`docker compose up --build -d\` command. The builder reuses the Maven download and local dependency cache when available. If you changed the POM, Maven resolves new dependencies during the build. The build requires access to the Docker and Maven repositories on a fresh machine.
 
 ## Local Maven setup (without Docker)
 
