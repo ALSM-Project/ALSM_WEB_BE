@@ -88,14 +88,16 @@ export class PaymentService implements OnModuleInit {
 
   async onModuleInit() {
 
-    // ─── START AUTOMATIC CASSO BANK TRANSACTION SYNC (Every 1 minute = 60000ms) ───
+    // ─── START AUTOMATIC CASSO BANK TRANSACTION SYNC ───
     const cassoKey = this.configService.get<string>('CASSO_API_KEY');
     if (cassoKey) {
       setTimeout(() => this.syncCassoTransactions().catch(() => {}), 1000);
 
+      // Each tick only calls Casso while an invoice awaits payment (otherwise just a cheap
+      // Mongo count), so a short period keeps QR payments fast without idle API traffic.
       this.syncIntervalTimer = setInterval(() => {
         this.syncCassoTransactions().catch(() => {});
-      }, 60000);
+      }, this.cassoSyncIntervalMs());
     } else {
       this.logger.warn('CASSO_API_KEY not configured. Background auto-sync is disabled.');
     }
@@ -112,9 +114,9 @@ export class PaymentService implements OnModuleInit {
       return { synced: 0, matched: 0, reason: 'BANK_CONFIRMATION_REQUIRED' };
     }
 
-    // Throttle calls to minimum 15 seconds unless forced
+    // Throttle Casso API calls (checkout pages poll every few seconds) unless forced
     const now = Date.now();
-    if (!force && now - this.lastSyncTimestamp < 15000) {
+    if (!force && now - this.lastSyncTimestamp < this.cassoSyncMinGapMs()) {
       return { synced: 0, matched: 0, throttled: true };
     }
 
@@ -190,6 +192,16 @@ export class PaymentService implements OnModuleInit {
   }
 
   // ─── Bank Config Get / Update ─────────────────────────────
+
+  /** Background sync period (default 5s). */
+  private cassoSyncIntervalMs(): number {
+    return Number(this.configService.get('CASSO_SYNC_INTERVAL_MS')) || 5000;
+  }
+
+  /** Minimum gap between two Casso API calls (default 3s). */
+  private cassoSyncMinGapMs(): number {
+    return Number(this.configService.get('CASSO_SYNC_MIN_GAP_MS')) || 3000;
+  }
 
   private async requireApprovedBank() { // 72 hours expiry (bỏ giới hạn 15 phút)
 

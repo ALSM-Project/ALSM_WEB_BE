@@ -37,6 +37,7 @@ import { RequirePermissions } from '../../../shared/security/require-permissions
 import { DataMigrationService, UploadedDataFile } from '../application/data-migration.service';
 import { DataMigrationJobStatus } from '../domain/data-migration.types';
 import {
+  ConfirmAllMappingsDto,
   PostgresTargetDto,
   PreviewDatasetDto,
   TriggerTransformDto,
@@ -97,6 +98,20 @@ export class DataMigrationController {
     @Body() dto: UpdateDatasetMappingDto,
   ) {
     return this.migration.updateDatasetMapping(user.userId, organizationId, projectId, datasetId, dto);
+  }
+
+  @Post('projects/:projectId/data-migration/mappings/confirm-all')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Confirm every dataset\'s suggested mapping with one duplicate-key policy and return the refreshed overview',
+  })
+  async confirmAllMappings(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+    @Body() dto: ConfirmAllMappingsDto,
+  ) {
+    return this.migration.confirmAllDatasetMappings(user.userId, organizationId, projectId, dto.duplicatePolicy);
   }
 
   @Post('projects/:projectId/data-migration/datasets/:datasetId/preview')

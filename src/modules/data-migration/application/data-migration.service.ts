@@ -28,6 +28,7 @@ import {
   DATA_MIGRATION_DATASET_REPOSITORY,
   DATA_MIGRATION_JOB_REPOSITORY,
   DATA_MIGRATION_QUEUE,
+  CopybookLayout,
   DataMigrationDatasetRecord,
   DataMigrationDatasetRepository,
   DataMigrationDatasetStatus,
@@ -60,6 +61,8 @@ export interface UploadedDataFile {
 
 export const SUPPORTED_DATA_EXTENSIONS = ['.txt', '.dat', '.csv'];
 const MAX_DATA_ARCHIVE_ENTRIES = 200;
+/** Source files that feed copybook parsing and table introspection. */
+const SOURCE_CONTEXT_FILE = /\.(cpy|cbl|cob|java|sql)$/i;
 const MAX_DATA_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_DATA_TOTAL_BYTES = 200 * 1024 * 1024;
 const TRIAL_MAX_DATASET_BYTES = 256 * 1024;
@@ -185,9 +188,70 @@ export class DataMigrationService {
     }
   }
 
-  private loadProjectSourceAndTargetContext(projectId: string) {
-    const sourceFiles = this.loadTextFiles(this.storage.resolvePath(`sources/${projectId}`));
-    const convertedFiles = this.loadTextFiles(this.storage.resolvePath(`conversions/${projectId}`));
+  /**
+   * Parsing every COBOL source and introspecting converted tables costs ~200 ms for a few
+   * hundred files and blocks the event loop, and nearly every endpoint of this page needs it.
+   * The result is cached per project and reused until a file under sources/ or conversions/
+   * is added, removed, resized or modified (checked with stat only, no reads).
+   * Callers must treat the returned copybooks and tables as read-only: they are shared.
+   */
+  private readonly sourceContextCache = new Map<
+    string,
+    { signature: string; value: { copybooks: CopybookLayout[]; targetTables: TargetTableSchema[] } }
+  >();
+  private static readonly SOURCE_CONTEXT_CACHE_LIMIT = 20;
+
+  private loadProjectSourceAndTargetContext(projectId: string): {
+    copybooks: CopybookLayout[];
+    targetTables: TargetTableSchema[];
+  } {
+    const sourceDir = this.storage.resolvePath(`sources/${projectId}`);
+    const conversionDir = this.storage.resolvePath(`conversions/${projectId}`);
+    const signature = `${this.sourceTreeSignature(sourceDir)}|${this.sourceTreeSignature(conversionDir)}`;
+    const cached = this.sourceContextCache.get(projectId);
+    if (cached && cached.signature === signature) {
+      // Re-insert to keep the most recently used projects at the end of the Map.
+      this.sourceContextCache.delete(projectId);
+      this.sourceContextCache.set(projectId, cached);
+      return cached.value;
+    }
+
+    const value = this.parseProjectSourceAndTargetContext(sourceDir, conversionDir);
+    this.sourceContextCache.delete(projectId);
+    this.sourceContextCache.set(projectId, { signature, value });
+    while (this.sourceContextCache.size > DataMigrationService.SOURCE_CONTEXT_CACHE_LIMIT) {
+      const oldest = this.sourceContextCache.keys().next().value as string;
+      this.sourceContextCache.delete(oldest);
+    }
+    return value;
+  }
+
+  private sourceTreeSignature(dir: string): string {
+    if (!fs.existsSync(dir)) return 'none';
+    const hash = createHash('sha1');
+    const walk = (cur: string, relBase = '') => {
+      const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        const full = path.join(cur, ent.name);
+        const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) walk(full, rel);
+        else if (ent.isFile() && SOURCE_CONTEXT_FILE.test(ent.name)) {
+          try {
+            const st = fs.statSync(full);
+            hash.update(`${rel}:${st.size}:${st.mtimeMs}\n`);
+          } catch {
+            // ignore unreadable
+          }
+        }
+      }
+    };
+    walk(dir);
+    return hash.digest('hex');
+  }
+
+  private parseProjectSourceAndTargetContext(sourceDir: string, conversionDir: string) {
+    const sourceFiles = this.loadTextFiles(sourceDir);
+    const convertedFiles = this.loadTextFiles(conversionDir);
     const copybooks = this.copybookParser.parseSourceFiles(sourceFiles);
     const introspected = this.introspector.introspectProjectTables(
       convertedFiles.map((f) => ({ relativePath: f.name, content: f.content })),
@@ -463,6 +527,126 @@ export class DataMigrationService {
     }
 
     const { copybooks, targetTables } = this.loadProjectSourceAndTargetContext(projectId);
+    const { mapping, table } = this.buildConfirmedMapping(dataset, input, userId, copybooks, targetTables);
+
+    const updated = await this.datasets.updateById(dataset.id, organization.id, {
+      mapping,
+      status: DataMigrationDatasetStatus.MAPPED,
+      validation: undefined,
+      transformArtifact: undefined,
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+
+    await this.audit.append({
+      actorUserId: userId,
+      organizationId: organization.id,
+      action: 'DATA_MIGRATION_MAPPING_CONFIRMED',
+      resourceType: 'DATA_MIGRATION_DATASET',
+      resourceId: dataset.id,
+      metadata: {
+        tableName: table.tableName,
+        duplicatePolicy: input.duplicatePolicy,
+      },
+    });
+
+    return updated!;
+  }
+
+  /**
+   * Confirms every dataset's current (suggested or earlier confirmed) mapping in one request,
+   * applying one duplicate-key policy. Same rules as updateDatasetMapping per dataset, but the
+   * access check and source parsing run once, and the refreshed overview is returned so the
+   * page does not need another round trip.
+   */
+  async confirmAllDatasetMappings(
+    userId: string,
+    organizationHeader: string | undefined,
+    projectId: string,
+    duplicatePolicy: DuplicatePolicy,
+  ): Promise<{ updatedCount: number; overview: ProjectDataMigrationOverview }> {
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const all = await this.datasets.listByProject(projectId, organization.id);
+
+    const unmapped = all.filter((d) => !d.mapping);
+    if (unmapped.length > 0) {
+      throw new BadRequestException({
+        code: 'MAPPING_REQUIRED',
+        message: `Please select a copybook & target table first for: ${unmapped.map((d) => d.fileName).join(', ')}`,
+      });
+    }
+
+    const toUpdate = all.filter(
+      (d) =>
+        d.status === DataMigrationDatasetStatus.PENDING_MAPPING ||
+        d.status === DataMigrationDatasetStatus.UPLOADED ||
+        d.mapping!.duplicatePolicy !== duplicatePolicy,
+    );
+
+    if (toUpdate.length > 0) {
+      const { copybooks, targetTables } = this.loadProjectSourceAndTargetContext(projectId);
+      // Build every mapping first so one bad dataset fails the request before anything is saved.
+      const planned = toUpdate.map((dataset) => {
+        const current = dataset.mapping!;
+        const { mapping, table } = this.buildConfirmedMapping(
+          dataset,
+          {
+            copybookId: current.formatMode === 'CSV' ? 'CSV_HEADER' : current.copybookId,
+            targetTableName: current.targetTableName,
+            formatMode: current.formatMode,
+            duplicatePolicy,
+            allowTrimmedTrailingFiller: current.allowTrimmedTrailingFiller ?? true,
+          },
+          userId,
+          copybooks,
+          targetTables,
+        );
+        return { dataset, mapping, table };
+      });
+
+      await Promise.all(
+        planned.map(({ dataset, mapping, table }) =>
+          this.datasets
+            .updateById(dataset.id, organization.id, {
+              mapping,
+              status: DataMigrationDatasetStatus.MAPPED,
+              validation: undefined,
+              transformArtifact: undefined,
+              errorCode: undefined,
+              errorMessage: undefined,
+            })
+            .then(() =>
+              this.audit.append({
+                actorUserId: userId,
+                organizationId: organization.id,
+                action: 'DATA_MIGRATION_MAPPING_CONFIRMED',
+                resourceType: 'DATA_MIGRATION_DATASET',
+                resourceId: dataset.id,
+                metadata: { tableName: table.tableName, duplicatePolicy, batch: 'true' },
+              }),
+            ),
+        ),
+      );
+    }
+
+    const overview = await this.getOverview(userId, organizationHeader, projectId);
+    return { updatedCount: toUpdate.length, overview };
+  }
+
+  private buildConfirmedMapping(
+    dataset: DataMigrationDatasetRecord,
+    input: {
+      copybookId: string;
+      targetTableName: string;
+      formatMode: RecordFormatMode;
+      duplicatePolicy: DuplicatePolicy;
+      allowTrimmedTrailingFiller?: boolean;
+      fieldMappings?: DatasetMappingConfig['fieldMappings'];
+    },
+    userId: string,
+    copybooks: CopybookLayout[],
+    targetTables: TargetTableSchema[],
+  ): { mapping: DatasetMappingConfig; table: TargetTableSchema } {
     const table = targetTables.find((t) => t.tableName === input.targetTableName);
     if (!table) {
       throw new BadRequestException({
@@ -509,29 +693,7 @@ export class DataMigrationService {
       confirmedByUserId: userId,
       confirmedAt: new Date(),
     };
-
-    const updated = await this.datasets.updateById(dataset.id, organization.id, {
-      mapping,
-      status: DataMigrationDatasetStatus.MAPPED,
-      validation: undefined,
-      transformArtifact: undefined,
-      errorCode: undefined,
-      errorMessage: undefined,
-    });
-
-    await this.audit.append({
-      actorUserId: userId,
-      organizationId: organization.id,
-      action: 'DATA_MIGRATION_MAPPING_CONFIRMED',
-      resourceType: 'DATA_MIGRATION_DATASET',
-      resourceId: dataset.id,
-      metadata: {
-        tableName: table.tableName,
-        duplicatePolicy: input.duplicatePolicy,
-      },
-    });
-
-    return updated!;
+    return { mapping, table };
   }
 
   async previewDataset(
@@ -1197,7 +1359,7 @@ export class DataMigrationService {
         const full = path.join(cur, ent.name);
         const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
         if (ent.isDirectory()) walk(full, rel);
-        else if (ent.isFile() && /\.(cpy|cbl|cob|java|sql)$/i.test(ent.name)) {
+        else if (ent.isFile() && SOURCE_CONTEXT_FILE.test(ent.name)) {
           try {
             results.push({ name: rel, content: fs.readFileSync(full, 'utf8') });
           } catch {

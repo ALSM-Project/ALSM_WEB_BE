@@ -66,7 +66,12 @@ describe('ConversionJobService', () => {
         status: ConversionJobStatus.QUEUED,
       }),
     );
-    expect(queue.enqueue).toHaveBeenCalledWith('job-1', ConversionPriority.NORMAL);
+    expect(queue.enqueue).toHaveBeenCalledWith(
+      'job-1',
+      ConversionPriority.NORMAL,
+      undefined,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
   });
   it('rejects retry for a job that is not failed or dead', async () => {
     jobs.retry.mockResolvedValue(null);
@@ -81,7 +86,12 @@ describe('ConversionJobService', () => {
 
     await service.retry('u1', 'org-a', 'job-1');
 
-    expect(queue.enqueue).toHaveBeenCalledWith('job-1', ConversionPriority.HIGH, 0);
+    expect(queue.enqueue).toHaveBeenCalledWith(
+      'job-1',
+      ConversionPriority.HIGH,
+      0,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
   });
   it('surfaces a real error instead of a silently stuck job when re-enqueuing a retry fails', async () => {
     jobs.retry.mockResolvedValue({ id: 'job-1', priority: ConversionPriority.NORMAL });
@@ -105,8 +115,20 @@ describe('ConversionJobService', () => {
     expect(jobs.create).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: 'p1', screenId: 'scr-dashboard' }),
     );
-    expect(queue.enqueue).toHaveBeenNthCalledWith(1, 'job-1', ConversionPriority.NORMAL);
-    expect(queue.enqueue).toHaveBeenNthCalledWith(2, 'job-2', ConversionPriority.NORMAL);
+    expect(queue.enqueue).toHaveBeenNthCalledWith(
+      1,
+      'job-1',
+      ConversionPriority.NORMAL,
+      undefined,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
+    expect(queue.enqueue).toHaveBeenNthCalledWith(
+      2,
+      'job-2',
+      ConversionPriority.NORMAL,
+      undefined,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
   });
   it("resolves each screen's own inputReference for bulk conversion instead of one shared value", async () => {
     // Regression test for the bug where every job in a bulk request ended up with

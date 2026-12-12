@@ -1,9 +1,4 @@
-import {
-  Injectable,
-  Logger,
-  OnModuleDestroy,
-  OnModuleInit,
-} from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
 import { Queue, Worker } from 'bullmq';
@@ -21,9 +16,7 @@ interface BuildArtifactJobData {
 }
 
 @Injectable()
-export class BuildArtifactWorker
-  implements BuildArtifactDispatcher, OnModuleInit, OnModuleDestroy
-{
+export class BuildArtifactWorker implements BuildArtifactDispatcher, OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BuildArtifactWorker.name);
   private queue: Queue<BuildArtifactJobData> | null = null;
   private worker: Worker<BuildArtifactJobData> | null = null;
@@ -41,7 +34,9 @@ export class BuildArtifactWorker
   async onModuleInit(): Promise<void> {
     const redisHost = this.config.get<string>('REDIS_HOST');
     if (!redisHost) {
-      this.logger.log('REDIS_HOST not configured; build artifact worker using bounded in-process fallback.');
+      this.logger.log(
+        'REDIS_HOST not configured; build artifact worker using bounded in-process fallback.',
+      );
       return;
     }
 
@@ -86,7 +81,9 @@ export class BuildArtifactWorker
 
       const timeoutMs = Number(this.config.get<number>('BUILD_JOB_TIMEOUT_MS') ?? 300_000);
       const recoverStale = () => {
-        void this.getBuildArtifactsService().failStaleBuilds(timeoutMs + 30_000).catch(() => undefined);
+        void this.getBuildArtifactsService()
+          .failStaleBuilds(timeoutMs + 30_000)
+          .catch(() => undefined);
       };
       recoverStale();
       this.staleTimer = setInterval(recoverStale, 60_000);

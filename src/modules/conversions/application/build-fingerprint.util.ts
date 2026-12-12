@@ -3,6 +3,8 @@ import type { ExportFileItem } from '../domain/export.types';
 import type { ArtifactType } from '../infrastructure/build-artifact.schema';
 
 export const READY_TO_RUN_TEMPLATE_VERSION = 'rtr-v1';
+// v2: only files that end up in the artifact feed the fingerprint (see isBuildInput).
+const FINGERPRINT_SCHEME = 'build-inputs-v2';
 
 export interface FingerprintInput {
   organizationId: string;
@@ -13,7 +15,6 @@ export interface FingerprintInput {
   stylingOption: string;
   includeTypeScriptStrict: boolean;
   includeUnitTests: boolean;
-  includeMigratedData: boolean;
   conversionResultRefs: string[];
   fileTree: ExportFileItem[];
   toolchainVersion: string;
@@ -50,8 +51,31 @@ export function flattenExportFiles(
   return out;
 }
 
+/**
+ * Files outside the compiled artifact: docs, Docker/Compose files, env templates, migrated data
+ * and import scripts. They change with options such as Option A/B or documentation, and those
+ * changes must not force a rebuild of an identical JAR or dist bundle.
+ */
+const NON_BUILD_DIRS = ['artifacts/', 'dist/', 'data/', 'scripts/', 'docs/'];
+const NON_BUILD_FILE = /^(?:[^/]+\.md|Dockerfile(?:\.[^/]+)?|compose\.ya?ml|docker-compose\.ya?ml|\.env\.example|\.gitignore|\.dockerignore|nginx\.conf)$/i;
+
+/** Java: the JAR is built only from the POM, the Maven wrapper config, src/ and Config.properties. */
+function isJavaBuildInput(path: string): boolean {
+  return path === 'pom.xml' || path === 'Config.properties' || path.startsWith('.mvn/') || path.startsWith('src/');
+}
+
+export function isBuildInput(path: string, artifactType: ArtifactType): boolean {
+  if (artifactType === 'JAVA_JAR') return isJavaBuildInput(path);
+  if (NON_BUILD_DIRS.some((dir) => path.startsWith(dir))) return false;
+  return !NON_BUILD_FILE.test(path);
+}
+
 export function computeBuildFingerprint(input: FingerprintInput): FingerprintResult {
-  const flatFiles = flattenExportFiles(input.fileTree)
+  const allFiles = flattenExportFiles(input.fileTree);
+  const buildInputs = allFiles.filter((f) => isBuildInput(f.path, input.artifactType));
+  // An unexpected tree layout (no recognised build input) must never yield a fingerprint
+  // that ignores the source, so fall back to hashing every file.
+  const flatFiles = (buildInputs.length > 0 ? buildInputs : allFiles)
     .filter((f) => !f.path.startsWith('artifacts/') && !f.path.startsWith('dist/'))
     .sort((a, b) => a.path.localeCompare(b.path));
 
@@ -71,6 +95,7 @@ export function computeBuildFingerprint(input: FingerprintInput): FingerprintRes
     }, {});
 
   const payload = JSON.stringify({
+    scheme: FINGERPRINT_SCHEME,
     organizationId: input.organizationId,
     projectId: input.projectId,
     artifactType: input.artifactType,
@@ -79,7 +104,6 @@ export function computeBuildFingerprint(input: FingerprintInput): FingerprintRes
     stylingOption: input.stylingOption,
     includeTypeScriptStrict: input.includeTypeScriptStrict,
     includeUnitTests: input.includeUnitTests,
-    includeMigratedData: input.includeMigratedData,
     conversionResultRefs: sortedRefs,
     sourceSnapshotHash,
     toolchainVersion: input.toolchainVersion,

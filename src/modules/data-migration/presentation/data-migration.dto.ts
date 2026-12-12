@@ -156,3 +156,9 @@ export class PostgresTargetDto {
   @IsEnum(['REJECT_ON_CONFLICT', 'SKIP_DUPLICATES', 'UPSERT'])
   conflictMode?: DuplicatePolicy;
 }
+
+export class ConfirmAllMappingsDto {
+  @ApiProperty({ enum: ['REJECT_ON_CONFLICT', 'SKIP_DUPLICATES', 'UPSERT'] })
+  @IsEnum(['REJECT_ON_CONFLICT', 'SKIP_DUPLICATES', 'UPSERT'])
+  duplicatePolicy!: DuplicatePolicy;
+}

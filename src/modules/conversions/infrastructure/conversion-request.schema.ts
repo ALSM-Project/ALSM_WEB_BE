@@ -1,6 +1,9 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Schema as MongooseSchema, Types } from 'mongoose';
-import { ConversionRequestStatus, ManagedConversionPipeline } from '../domain/conversion-request.types';
+import {
+  ConversionRequestStatus,
+  ManagedConversionPipeline,
+} from '../domain/conversion-request.types';
 
 export type ConversionRequestDocument = HydratedDocument<ConversionRequest>;
 
@@ -27,7 +30,10 @@ export class ConversionRequest {
   @Prop({ trim: true })
   contractId?: string;
 
-  @Prop({ enum: ManagedConversionPipeline, default: ManagedConversionPipeline.BMS_DSPF_TO_FRONTEND })
+  @Prop({
+    enum: ManagedConversionPipeline,
+    default: ManagedConversionPipeline.BMS_DSPF_TO_FRONTEND,
+  })
   pipeline!: ManagedConversionPipeline;
 
   @Prop({ default: 'IBM Mainframe BMS / DSPF Screen Definitions', trim: true })

@@ -95,14 +95,7 @@ export class DeliverableDocument extends Document {
 
   @Prop({
     required: true,
-    enum: [
-      'DRAFT',
-      'IN_REVIEW',
-      'APPROVED',
-      'PUBLISHED',
-      'READY_FOR_REVIEW',
-      'REVISION_REQUESTED',
-    ],
+    enum: ['DRAFT', 'IN_REVIEW', 'APPROVED', 'PUBLISHED', 'READY_FOR_REVIEW', 'REVISION_REQUESTED'],
     default: 'READY_FOR_REVIEW',
     index: true,
   })

@@ -97,7 +97,12 @@ export interface OperationalMonitoringListResponse {
   metrics: OperationalStatusCounts;
   scope: 'PLATFORM' | 'ASSIGNED' | 'ORGANIZATION';
   organizations: { id: string; name: string; serviceMode: OperationalServiceModel }[];
-  projects: { id: string; name: string; organizationId: string; serviceMode: OperationalServiceModel }[];
+  projects: {
+    id: string;
+    name: string;
+    organizationId: string;
+    serviceMode: OperationalServiceModel;
+  }[];
 }
 
 export interface OperationalJobDetail extends OperationalJobSummary {
@@ -108,6 +113,36 @@ export interface OperationalWorkerHealthResponse extends ConversionQueueHealth {
   lastCompletedAt: string | null;
 }
 
+export interface LiveQueueOrderItem {
+  /** 1-based serving position among waiting deliveries; null while running. */
+  position: number | null;
+  state: 'RUNNING' | 'WAITING';
+  deliveryId: string;
+  /** False when the delivery belongs to an organization outside the viewer's scope. */
+  visible: boolean;
+  organizationId: string | null;
+  organizationName: string;
+  projectName: string | null;
+  programCount: number;
+  programs: string[];
+  tier: string;
+  fairnessRank: number;
+  queuePriority: number;
+  enqueuedAt: string | null;
+  startedAt: string | null;
+}
+
+export interface LiveQueueOrderResponse {
+  fairQueueing: true;
+  running: number;
+  waiting: number;
+  organizationsWaiting: number;
+  items: LiveQueueOrderItem[];
+  checkedAt: string;
+}
+
+const LIVE_QUEUE_LIMIT = 50;
+
 function resolveOperationalServiceMode(
   orgServiceMode?: 'ALSM_MANAGED' | 'CUSTOMER_SELF_SERVICE',
 ): OperationalServiceModel {
@@ -117,7 +152,11 @@ function resolveOperationalServiceMode(
 function classifyFailureCategory(errorCode?: string, errorMessage?: string): FailureCategory {
   if (!errorCode && !errorMessage) return 'UNKNOWN';
   const combined = `${errorCode || ''} ${errorMessage || ''}`;
-  if (/(QUEUE|REDIS|TIMEOUT|UNAVAILABLE|RUNNER|STORAGE|SYSTEM|INTERNAL|ENGINE_UNAVAILABLE|ECONNREFUSED|SPAWN|TIMED OUT)/i.test(combined)) {
+  if (
+    /(QUEUE|REDIS|TIMEOUT|UNAVAILABLE|RUNNER|STORAGE|SYSTEM|INTERNAL|ENGINE_UNAVAILABLE|ECONNREFUSED|SPAWN|TIMED OUT)/i.test(
+      combined,
+    )
+  ) {
     return 'INFRASTRUCTURE';
   }
   return 'SOURCE_OR_VALIDATION';
@@ -140,6 +179,10 @@ const IN_FLIGHT_STATUSES = new Set<ConversionJobStatus>([
 /** A QUEUED/PROCESSING job untouched for this long is treated as stuck (e.g. the worker
  * died) so it cannot lock its screen out of conversion forever. */
 const IN_FLIGHT_STALE_AFTER_MS = 15 * 60 * 1000;
+/** Waiting jobs older than this no longer count toward an organization's fairness rank, so a
+ * job left QUEUED by a lost delivery cannot push that organization back forever. */
+const FAIRNESS_WINDOW_MS = 6 * 60 * 60 * 1000;
+const CUSTOMER_PRIORITY = ConversionPriority.NORMAL;
 @Injectable()
 export class ConversionJobService {
   private readonly logger = new Logger(ConversionJobService.name);
@@ -163,7 +206,11 @@ export class ConversionJobService {
     projectId: string,
     input: { screenId?: string; priority?: ConversionPriority; inputReference?: string },
   ): Promise<ConversionJobRecord> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
@@ -171,16 +218,25 @@ export class ConversionJobService {
     ]);
     const project = await this.projects.getForOrganization(projectId, organization.id);
     await this.contractBilling?.assertProjectAction(projectId, organization.id, 'CONVERSION_START');
-    return this.createJobRecord(organization, project, userId, input);
+    return this.createJobRecord(organization, project, userId, {
+      ...input,
+      priority: CUSTOMER_PRIORITY,
+    });
   }
 
   async createBulk(
     userId: string,
     organizationHeader: string | undefined,
     projectId: string,
-    input: { screenIds: string[]; priority?: ConversionPriority; inputReference?: string },
+    requested: { screenIds: string[]; priority?: ConversionPriority; inputReference?: string },
   ): Promise<ConversionJobRecord[]> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    // Customers cannot jump the shared queue: only staff endpoints may choose a priority.
+    const input = { ...requested, priority: CUSTOMER_PRIORITY };
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
@@ -410,6 +466,7 @@ export class ConversionJobService {
     sourceSnapshotReference: string,
   ): Promise<ConversionJobRecord[]> {
     const deliveryBatchId = 'batch-' + randomUUID();
+    const fairnessRank = await this.fairnessRank(organization.id);
     const created = await Promise.allSettled(
       screens.map((screen) =>
         this.persistJob(organization, project, userId, { screenId: screen.id, priority }, screen, {
@@ -429,6 +486,7 @@ export class ConversionJobService {
         deliveryBatchId,
         jobs[0].priority,
         jobs.map(({ id, executionGeneration }) => ({ conversionJobId: id, executionGeneration })),
+        { fairnessRank, organizationId: organization.id },
       ),
     );
     return jobs;
@@ -439,7 +497,11 @@ export class ConversionJobService {
     organizationHeader: string | undefined,
     projectId: string,
   ): Promise<{ organization: OrganizationRecord; project: ProjectRecord }> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
@@ -467,9 +529,14 @@ export class ConversionJobService {
     }
 
     const now = Date.now();
-    const activeScreens = active ?? (await this.jobs.findActiveScreens?.(
-      project.id, organizationId, [screen.id], new Date(now - IN_FLIGHT_STALE_AFTER_MS),
-    ));
+    const activeScreens =
+      active ??
+      (await this.jobs.findActiveScreens?.(
+        project.id,
+        organizationId,
+        [screen.id],
+        new Date(now - IN_FLIGHT_STALE_AFTER_MS),
+      ));
     const running = activeScreens
       ? activeScreens.has(screen.id)
       : (await this.jobs.listByScreen(project.id, screen.id, organizationId)).some(
@@ -571,9 +638,32 @@ export class ConversionJobService {
     input: { screenId?: string; priority?: ConversionPriority; inputReference?: string },
     loadedScreen?: ScreenRecord | null,
   ): Promise<ConversionJobRecord> {
+    const fairnessRank = await this.fairnessRank(organization.id);
     const job = await this.persistJob(organization, project, userId, input, loadedScreen);
-    await this.dispatchJobs([job], () => this.queue.enqueue(job.id, job.priority));
+    await this.dispatchJobs([job], () =>
+      this.queue.enqueue(job.id, job.priority, undefined, {
+        fairnessRank,
+        organizationId: organization.id,
+      }),
+    );
     return job;
+  }
+
+  /**
+   * Number of this organization's deliveries already waiting, read before the new job is
+   * stored. Counting never blocks a conversion: on error the job just queues without a rank.
+   */
+  private async fairnessRank(organizationId: string): Promise<number> {
+    if (!this.jobs.countWaitingDeliveries) return 0;
+    try {
+      return await this.jobs.countWaitingDeliveries(
+        organizationId,
+        new Date(Date.now() - FAIRNESS_WINDOW_MS),
+      );
+    } catch (error) {
+      this.logger.warn(`Could not compute fairness rank for ${organizationId}: ${String(error)}`);
+      return 0;
+    }
   }
 
   private async persistJob(
@@ -728,8 +818,8 @@ export class ConversionJobService {
       allowedOrgIds = allowedOrgIds
         ? allowedOrgIds.filter((id) => id === filters.organizationId)
         : scope.scope === 'PLATFORM'
-        ? [filters.organizationId]
-        : [];
+          ? [filters.organizationId]
+          : [];
     }
 
     let allowedProjectIds: string[] | undefined =
@@ -749,7 +839,15 @@ export class ConversionJobService {
         total: 0,
         page,
         limit,
-        metrics: { total: 0, queued: 0, processing: 0, completed: 0, failed: 0, dead: 0, cancelled: 0 },
+        metrics: {
+          total: 0,
+          queued: 0,
+          processing: 0,
+          completed: 0,
+          failed: 0,
+          dead: 0,
+          cancelled: 0,
+        },
         scope: scope.scope,
         organizations: organizationsList,
         projects: projectsList,
@@ -768,9 +866,7 @@ export class ConversionJobService {
       limit,
     });
 
-    const items = result.items.map((job) =>
-      this.toOperationalSummary(job, orgMap, projectMap),
-    );
+    const items = result.items.map((job) => this.toOperationalSummary(job, orgMap, projectMap));
 
     return {
       items,
@@ -798,9 +894,7 @@ export class ConversionJobService {
         ? !organizationHeader?.trim() || job.organizationId === organizationHeader.trim()
         : scope.organizations.some((org) => org.id === job.organizationId);
     const projAllowed =
-      scope.scope === 'ASSIGNED'
-        ? scope.projects.some((proj) => proj.id === job.projectId)
-        : true;
+      scope.scope === 'ASSIGNED' ? scope.projects.some((proj) => proj.id === job.projectId) : true;
     if (!orgAllowed || !projAllowed) {
       throw this.notFound();
     }
@@ -810,7 +904,11 @@ export class ConversionJobService {
     const summary = this.toOperationalSummary(job, orgMap, projectMap);
 
     const statusHistory: OperationalJobDetail['statusHistory'] = [
-      { status: ConversionJobStatus.QUEUED, timestamp: job.createdAt, note: 'Job submitted to conversion queue' },
+      {
+        status: ConversionJobStatus.QUEUED,
+        timestamp: job.createdAt,
+        note: 'Job submitted to conversion queue',
+      },
     ];
     if (job.startedAt) {
       statusHistory.push({
@@ -819,7 +917,15 @@ export class ConversionJobService {
         note: `Worker started execution (attempt ${Math.max(1, job.attemptCount)}/${job.maxAttempts})`,
       });
     }
-    if (job.completedAt || [ConversionJobStatus.COMPLETED, ConversionJobStatus.FAILED, ConversionJobStatus.DEAD, ConversionJobStatus.CANCELLED].includes(job.status)) {
+    if (
+      job.completedAt ||
+      [
+        ConversionJobStatus.COMPLETED,
+        ConversionJobStatus.FAILED,
+        ConversionJobStatus.DEAD,
+        ConversionJobStatus.CANCELLED,
+      ].includes(job.status)
+    ) {
       statusHistory.push({
         status: job.status,
         timestamp: job.completedAt ?? job.updatedAt,
@@ -858,8 +964,7 @@ export class ConversionJobService {
 
     const orgIds =
       scope.scope === 'PLATFORM' ? undefined : scope.organizations.map((org) => org.id);
-    const projIds =
-      scope.scope === 'ASSIGNED' ? scope.projects.map((proj) => proj.id) : undefined;
+    const projIds = scope.scope === 'ASSIGNED' ? scope.projects.map((proj) => proj.id) : undefined;
     const lastCompleted = this.jobs.findLatestCompletedAt
       ? await this.jobs.findLatestCompletedAt(orgIds, projIds)
       : null;
@@ -867,6 +972,70 @@ export class ConversionJobService {
     return {
       ...health,
       lastCompletedAt: lastCompleted ? lastCompleted.toISOString() : null,
+    };
+  }
+
+  /**
+   * The shared queue as the worker will serve it, for showing fair queueing between
+   * organizations. Viewers outside platform scope see other tenants only as anonymous rows.
+   */
+  async getLiveQueueOrder(
+    userId: string,
+    organizationHeader?: string,
+  ): Promise<LiveQueueOrderResponse> {
+    const scope = await this.access.resolveMonitoringScope(userId, organizationHeader);
+    const deliveries = this.queue.listLiveOrder
+      ? await this.queue.listLiveOrder(LIVE_QUEUE_LIMIT)
+      : [];
+    const ids = [...new Set(deliveries.flatMap((delivery) => delivery.conversionJobIds))];
+    const records =
+      ids.length && this.jobs.findManyAnyOrganization
+        ? await this.jobs.findManyAnyOrganization(ids)
+        : [];
+    const jobById = new Map(records.map((job) => [job.id, job]));
+    const orgMap = new Map(scope.organizations.map((org) => [org.id, org]));
+    const projectMap = new Map(scope.projects.map((project) => [project.id, project]));
+    const inScope = (job: ConversionJobRecord) =>
+      scope.scope === 'PLATFORM' ||
+      (orgMap.has(job.organizationId) &&
+        (scope.scope !== 'ASSIGNED' || projectMap.has(job.projectId)));
+
+    let position = 0;
+    const items = deliveries.map((delivery): LiveQueueOrderItem => {
+      const jobs = delivery.conversionJobIds.flatMap((id) => jobById.get(id) ?? []);
+      const first = jobs[0];
+      const visible = Boolean(first && inScope(first));
+      return {
+        position: delivery.state === 'WAITING' ? ++position : null,
+        state: delivery.state,
+        deliveryId: delivery.deliveryId,
+        visible,
+        organizationId: visible ? first.organizationId : null,
+        organizationName: visible
+          ? (orgMap.get(first.organizationId)?.name ?? first.organizationId)
+          : 'Another organization',
+        projectName: visible ? (projectMap.get(first.projectId)?.name ?? null) : null,
+        programCount: delivery.conversionJobIds.length,
+        programs: visible
+          ? jobs.flatMap((job) => (job.screenId ? [job.screenId] : [])).slice(0, 10)
+          : [],
+        tier: delivery.tier,
+        fairnessRank: delivery.fairnessRank,
+        queuePriority: delivery.queuePriority,
+        enqueuedAt: delivery.enqueuedAt,
+        startedAt: delivery.startedAt,
+      };
+    });
+    const waitingItems = items.filter((item) => item.state === 'WAITING');
+    return {
+      fairQueueing: true,
+      running: items.length - waitingItems.length,
+      waiting: waitingItems.length,
+      organizationsWaiting: new Set(
+        waitingItems.map((item) => item.organizationId ?? `hidden-${item.deliveryId}`),
+      ).size,
+      items,
+      checkedAt: new Date().toISOString(),
     };
   }
 
@@ -909,7 +1078,8 @@ export class ConversionJobService {
       errorCode: job.errorCode,
       errorMessage: sanitizeOperationalErrorMessage(job.errorMessage),
       failureCategory,
-      responsibility: failureCategory === 'INFRASTRUCTURE' ? 'ALSM_OPERATIONS' : 'CUSTOMER_OR_STAFF',
+      responsibility:
+        failureCategory === 'INFRASTRUCTURE' ? 'ALSM_OPERATIONS' : 'CUSTOMER_OR_STAFF',
       toolVersion: job.toolVersion,
     };
   }
@@ -919,7 +1089,11 @@ export class ConversionJobService {
     organizationHeader: string | undefined,
     projectId: string,
   ): Promise<ConversionJobRecord[]> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     await this.access.requireAssignment(userId, organization.id, projectId);
     await this.projects.getForOrganization(projectId, organization.id);
     return this.jobs.listByProject(projectId, organization.id);
@@ -931,7 +1105,11 @@ export class ConversionJobService {
     projectId: string,
     screenId: string,
   ): Promise<ConversionJobRecord[]> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     await this.access.requireAssignment(userId, organization.id, projectId);
     await this.projects.getForOrganization(projectId, organization.id);
     return this.jobs.listByScreen(projectId, screenId, organization.id);
@@ -948,7 +1126,11 @@ export class ConversionJobService {
       job = await this.jobs.findById(id, organization.id);
     }
     if (!job) throw this.notFound();
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, job.projectId);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      job.projectId,
+    );
     if (organization.id !== job.organizationId) throw this.notFound();
     await this.access.requireAssignment(userId, organization.id, job.projectId);
     await this.projects.getForOrganization(job.projectId, organization.id);
@@ -1007,10 +1189,14 @@ export class ConversionJobService {
       retryScope = 'OPERATIONS';
     }
 
+    const fairnessRank = await this.fairnessRank(targetOrgId);
     const job = await this.jobs.retry(id, targetOrgId);
     if (!job) throw this.notFound();
     try {
-      await this.queue.enqueue(job.id, job.priority, job.executionGeneration ?? 0);
+      await this.queue.enqueue(job.id, job.priority, job.executionGeneration ?? 0, {
+        fairnessRank,
+        organizationId: targetOrgId,
+      });
     } catch (error) {
       await this.jobs.markFailed(
         job.id,
@@ -1078,7 +1264,11 @@ export class ConversionJobService {
     projectId: string,
     screenId: string,
   ): Promise<ConversionJobRecord> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     const screen = await this.screens.findById(screenId, organization.id);
     if (!screen) throw new NotFoundException('Screen not found');
 
@@ -1115,7 +1305,10 @@ export class ConversionJobService {
         );
       } else if (norm.includes('COCRDUPC')) {
         content = content.replace('WHEN (CCUP-CHANGES-FAILED', 'WHEN  CCUP-CHANGES-FAILED');
-        content = content.replace('AND  CDEMO-LAST-MAPSET   EQUAL LIT-CCLISTMAPSET)', 'AND  CDEMO-LAST-MAPSET   EQUAL LIT-CCLISTMAPSET ');
+        content = content.replace(
+          'AND  CDEMO-LAST-MAPSET   EQUAL LIT-CCLISTMAPSET)',
+          'AND  CDEMO-LAST-MAPSET   EQUAL LIT-CCLISTMAPSET ',
+        );
         content = content.replace('WHEN (CCUP-CHANGES-OK', 'WHEN  CCUP-CHANGES-OK');
         if (!content.includes('FILE-CONTROL.')) {
           content = content.replace(
@@ -1125,7 +1318,10 @@ export class ConversionJobService {
         }
       } else if (norm.includes('COACTUPC')) {
         // 1. Replace IBM Enterprise COBOL intrinsic functions
-        content = content.replace(/FUNCTION\s+TEST-NUMVAL-C\s*\(([^)]+)\)\s*=\s*0/gi, '$1 IS NUMERIC');
+        content = content.replace(
+          /FUNCTION\s+TEST-NUMVAL-C\s*\(([^)]+)\)\s*=\s*0/gi,
+          '$1 IS NUMERIC',
+        );
         content = content.replace(/FUNCTION\s+NUMVAL-C\s*\(([^)]+)\)/gi, '$1');
 
         // 2. Expand COPY CSSETATY REPLACING inline
@@ -1135,16 +1331,18 @@ export class ConversionJobService {
             const testVar = p1.trim();
             const scrnVar = p2.trim();
             const mapName = p3.trim();
-            return `           IF (FLG-${testVar}-NOT-OK\r\n` +
-                   `           OR  FLG-${testVar}-BLANK)\r\n` +
-                   `           AND CDEMO-PGM-REENTER\r\n` +
-                   `               MOVE DFHRED             TO\r\n` +
-                   `                    ${scrnVar}C OF ${mapName}O\r\n` +
-                   `               IF  FLG-${testVar}-BLANK\r\n` +
-                   `                   MOVE '*'\r\n` +
-                   `                               TO  ${scrnVar}O OF ${mapName}O\r\n` +
-                   `               END-IF\r\n` +
-                   `           END-IF.`;
+            return (
+              `           IF (FLG-${testVar}-NOT-OK\r\n` +
+              `           OR  FLG-${testVar}-BLANK)\r\n` +
+              `           AND CDEMO-PGM-REENTER\r\n` +
+              `               MOVE DFHRED             TO\r\n` +
+              `                    ${scrnVar}C OF ${mapName}O\r\n` +
+              `               IF  FLG-${testVar}-BLANK\r\n` +
+              `                   MOVE '*'\r\n` +
+              `                               TO  ${scrnVar}O OF ${mapName}O\r\n` +
+              `               END-IF\r\n` +
+              `           END-IF.`
+            );
           },
         );
 
@@ -1208,55 +1406,63 @@ export class ConversionJobService {
           return line;
         });
 
-        lines = lines.map((line) => {
-          if (line.includes('-----------------------------------------------------------------------')) {
-            return "           DISPLAY '----------------------------------------'";
-          }
-          if (line.includes('================================================')) {
-            return "           DISPLAY '========================================'";
-          }
-          if (line.includes('============================================')) {
-            return "           DISPLAY '========================================'";
-          }
-          if (line.includes('TRA CUU TAI KHOAN NGAN HANG BANG COBOL')) {
-            return "           DISPLAY '   TRA CUU TAI KHOAN NGAN HANG BANG COBOL'";
-          }
-          if (line.includes('AWS CARDDEMO - CORE BANKING SYSTEM')) {
-            return "           DISPLAY '        AWS CARDDEMO CORE BANKING       '";
-          }
-          if (line.includes('|  MA TAI KHOAN')) {
-            return "           DISPLAY 'ID         STATUS  BALANCE      LIMIT        EXPIRY'";
-          }
-          if (line.includes("DISPLAY '|  ' ACCT-ID '  |     '")) {
-            return "           DISPLAY ACCT-ID '  ' ACCT-ACTIVE-STATUS";
-          }
-          if (line.includes("ACCT-ACTIVE-STATUS '      | '")) {
-            return "                   '  ' WS-DISP-BAL '  ' WS-DISP-LIM";
-          }
-          if (line.includes("WS-DISP-BAL ' | ' WS-DISP-LIM")) {
-            return "                   '  ' ACCT-EXPIRAION-DATE";
-          }
-          if (line.includes("' | ' ACCT-EXPIRAION-DATE ' |'")) {
-            return '';
-          }
-          if (line.includes('>>> Cam on ban da su dung chuong trinh! <<<')) {
-            return "           DISPLAY '>>> Cam on ban da su dung! <<<'";
-          }
-          if (line.includes('>>> Lua chon khong hop le (chi chon 1-3)!')) {
-            return "           DISPLAY '>>> Lua chon khong hop le! <1-3>'";
-          }
-          if (line.includes('>>> Tong so tai khoan tim thay trong Database: ')) {
-            return "           DISPLAY '>>> Tong so tai khoan tim thay: '";
-          }
-          return line;
-        }).filter((l) => l !== '');
+        lines = lines
+          .map((line) => {
+            if (
+              line.includes(
+                '-----------------------------------------------------------------------',
+              )
+            ) {
+              return "           DISPLAY '----------------------------------------'";
+            }
+            if (line.includes('================================================')) {
+              return "           DISPLAY '========================================'";
+            }
+            if (line.includes('============================================')) {
+              return "           DISPLAY '========================================'";
+            }
+            if (line.includes('TRA CUU TAI KHOAN NGAN HANG BANG COBOL')) {
+              return "           DISPLAY '   TRA CUU TAI KHOAN NGAN HANG BANG COBOL'";
+            }
+            if (line.includes('AWS CARDDEMO - CORE BANKING SYSTEM')) {
+              return "           DISPLAY '        AWS CARDDEMO CORE BANKING       '";
+            }
+            if (line.includes('|  MA TAI KHOAN')) {
+              return "           DISPLAY 'ID         STATUS  BALANCE      LIMIT        EXPIRY'";
+            }
+            if (line.includes("DISPLAY '|  ' ACCT-ID '  |     '")) {
+              return "           DISPLAY ACCT-ID '  ' ACCT-ACTIVE-STATUS";
+            }
+            if (line.includes("ACCT-ACTIVE-STATUS '      | '")) {
+              return "                   '  ' WS-DISP-BAL '  ' WS-DISP-LIM";
+            }
+            if (line.includes("WS-DISP-BAL ' | ' WS-DISP-LIM")) {
+              return "                   '  ' ACCT-EXPIRAION-DATE";
+            }
+            if (line.includes("' | ' ACCT-EXPIRAION-DATE ' |'")) {
+              return '';
+            }
+            if (line.includes('>>> Cam on ban da su dung chuong trinh! <<<')) {
+              return "           DISPLAY '>>> Cam on ban da su dung! <<<'";
+            }
+            if (line.includes('>>> Lua chon khong hop le (chi chon 1-3)!')) {
+              return "           DISPLAY '>>> Lua chon khong hop le! <1-3>'";
+            }
+            if (line.includes('>>> Tong so tai khoan tim thay trong Database: ')) {
+              return "           DISPLAY '>>> Tong so tai khoan tim thay: '";
+            }
+            return line;
+          })
+          .filter((l) => l !== '');
 
-        content = lines.map((line) => {
-          if (line.length > 72) {
-            return line.slice(0, 72);
-          }
-          return line;
-        }).join('\r\n');
+        content = lines
+          .map((line) => {
+            if (line.length > 72) {
+              return line.slice(0, 72);
+            }
+            return line;
+          })
+          .join('\r\n');
       }
 
       fs.writeFileSync(targetFilePath, content, 'utf8');

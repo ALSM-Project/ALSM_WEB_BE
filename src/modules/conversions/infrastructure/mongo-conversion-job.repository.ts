@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { ConversionJob, ConversionJobDocument } from './conversion-job.schema';
 import {
   ConversionExecutionRecord,
@@ -82,6 +82,35 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
       .sort({ createdAt: -1 })
       .exec();
     return docs.map((doc) => this.map(doc));
+  }
+
+  async findManyAnyOrganization(ids: string[]): Promise<ConversionJobRecord[]> {
+    const objectIds = ids
+      .filter((id) => Types.ObjectId.isValid(id))
+      .map((id) => new Types.ObjectId(id));
+    if (!objectIds.length) return [];
+    const docs = await this.model.find({ _id: { $in: objectIds } }).exec();
+    return docs.map((doc) => this.map(doc));
+  }
+
+  async countWaitingDeliveries(organizationId: string, queuedAfter: Date): Promise<number> {
+    const [row] = await this.model
+      .aggregate<{ count: number }>([
+        {
+          $match: {
+            organizationId: toValidObjectId(organizationId),
+            // A running batch still counts: otherwise an organization whose first batch was
+            // picked up instantly would get rank 0 again and stay ahead of everyone else.
+            status: { $in: [ConversionJobStatus.QUEUED, ConversionJobStatus.PROCESSING] },
+            createdAt: { $gt: queuedAfter },
+          },
+        },
+        // Jobs of one batch share a single queue delivery.
+        { $group: { _id: { $ifNull: ['$deliveryBatchId', '$_id'] } } },
+        { $count: 'count' },
+      ])
+      .exec();
+    return row?.count ?? 0;
   }
 
   async findActiveScreens(
@@ -395,7 +424,15 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
         return {
           items: [],
           total: 0,
-          counts: { total: 0, queued: 0, processing: 0, completed: 0, failed: 0, dead: 0, cancelled: 0 },
+          counts: {
+            total: 0,
+            queued: 0,
+            processing: 0,
+            completed: 0,
+            failed: 0,
+            dead: 0,
+            cancelled: 0,
+          },
         };
       }
       baseFilter.organizationId = { $in: query.organizationIds.map((id) => toValidObjectId(id)) };
@@ -406,7 +443,15 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
         return {
           items: [],
           total: 0,
-          counts: { total: 0, queued: 0, processing: 0, completed: 0, failed: 0, dead: 0, cancelled: 0 },
+          counts: {
+            total: 0,
+            queued: 0,
+            processing: 0,
+            completed: 0,
+            failed: 0,
+            dead: 0,
+            cancelled: 0,
+          },
         };
       }
       baseFilter.projectId = { $in: query.projectIds.map((id) => toValidObjectId(id)) };
@@ -481,7 +526,10 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
     };
   }
 
-  async findLatestCompletedAt(organizationIds?: string[], projectIds?: string[]): Promise<Date | null> {
+  async findLatestCompletedAt(
+    organizationIds?: string[],
+    projectIds?: string[],
+  ): Promise<Date | null> {
     const filter: Record<string, unknown> = { status: ConversionJobStatus.COMPLETED };
     if (organizationIds !== undefined) {
       if (organizationIds.length === 0) return null;

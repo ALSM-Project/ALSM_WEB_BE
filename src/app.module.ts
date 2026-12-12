@@ -81,6 +81,7 @@ import { UploadProcessingWorker } from './modules/conversions/infrastructure/upl
 import { BuildArtifact, BuildArtifactSchema } from './modules/conversions/infrastructure/build-artifact.schema';
 import { ArtifactBuilderService } from './modules/conversions/application/artifact-builder.service';
 import { BUILD_ARTIFACT_DISPATCHER, BuildArtifactService } from './modules/conversions/application/build-artifact.service';
+import { ReadyToRunPrebuildService } from './modules/conversions/application/ready-to-run-prebuild.service';
 import { BuildArtifactWorker } from './modules/conversions/infrastructure/build-artifact.worker';
 import { CONTRACT_INVITATION_UNIT_OF_WORK } from './modules/crm/application/contract-invitation-unit-of-work.port';
 import { MongoContractInvitationUnitOfWork } from './modules/crm/infrastructure/mongo-contract-invitation.unit-of-work';
@@ -782,6 +783,7 @@ import {
     { provide: UPLOAD_PROCESSING_DISPATCHER, useExisting: UploadProcessingWorker },
     ArtifactBuilderService,
     BuildArtifactService,
+    ReadyToRunPrebuildService,
     BuildArtifactWorker,
     { provide: BUILD_ARTIFACT_DISPATCHER, useExisting: BuildArtifactWorker },
     GetConversionResultService,

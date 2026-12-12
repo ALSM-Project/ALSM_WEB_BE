@@ -89,7 +89,9 @@ export class UploadProcessingWorker
     try {
       await Promise.race([
         this.queue.waitUntilReady(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Redis ready timeout')), 3000)),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Redis ready timeout')), 3000),
+        ),
       ]);
       await this.queue.add(
         'finalize-upload-session',
@@ -118,7 +120,12 @@ export class UploadProcessingWorker
     if (!sessionId || !projectId || !organizationId || !userId) {
       throw new UnrecoverableError('Invalid upload processing job payload');
     }
-    await this.getSessionsService().runCobolDependencyAnalysis(sessionId, projectId, organizationId, userId);
+    await this.getSessionsService().runCobolDependencyAnalysis(
+      sessionId,
+      projectId,
+      organizationId,
+      userId,
+    );
   }
 
   private async reconcileStaleSessions(): Promise<void> {
