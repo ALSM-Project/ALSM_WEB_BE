@@ -62,6 +62,17 @@ export class ExportConfigurationDto {
   @IsOptional()
   @IsString()
   projectName?: string;
+
+  @ApiProperty({ example: 'source', enum: ['source', 'ready-to-run'], required: false })
+  @IsOptional()
+  @IsEnum(['source', 'ready-to-run'])
+  exportMode?: 'source' | 'ready-to-run';
+
+  @ApiProperty({ example: 'http://localhost:3000/api/v1', required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  publicApiBaseUrl?: string;
 }
 
 export const CUSTOM_NOTES_MAX_LENGTH = 2000;

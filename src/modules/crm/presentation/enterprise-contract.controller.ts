@@ -64,13 +64,17 @@ export class EnterpriseContractController {
   @Get('customers')
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Get selectable organizations and converted leads for contract creation' })
-  async getCustomers(@CurrentUser() user: AuthenticatedUser) {
+  async getCustomers(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('leadId') leadId?: string,
+    @Query('organizationId') organizationId?: string,
+  ) {
     return this.contractService.getSelectableCustomers({
       userId: user?.userId,
       email: user?.email,
       isPlatformAdmin: user?.isPlatformAdmin,
       roles: user?.roles,
-    });
+    }, { leadId, organizationId });
   }
 
   @Get()

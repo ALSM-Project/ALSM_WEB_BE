@@ -1,3 +1,4 @@
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import { BadRequestException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
@@ -28,6 +29,7 @@ export class ProjectService {
     @Optional() private readonly rbac?: RbacService,
     @Optional() @Inject(ORGANIZATION_REPOSITORY) private readonly organizations?: OrganizationRepository,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   async create(
@@ -57,6 +59,7 @@ export class ProjectService {
       (organization.serviceMode as string) === 'WE_CONVERT_FOR_YOU';
     const effectiveServiceType = input.serviceType || (isPartnerOrManagedOrg ? 'MANAGED' : 'SELF_SERVICE');
     const isManaged = effectiveServiceType === 'MANAGED';
+    const scopedContractId = await this.contractBilling?.assertProjectCreation(organization.id, input.contractId, input.contractNumber, isManaged);
     const project = await this.projects.create({
       organizationId: organization.id,
       createdBy: userId,
@@ -66,7 +69,7 @@ export class ProjectService {
       serviceType: effectiveServiceType,
       status: isManaged ? ProjectStatus.SUBMITTED : ProjectStatus.DRAFT,
       contractNumber: input.contractNumber,
-      contractId: input.contractId,
+      contractId: scopedContractId ?? input.contractId,
       currentStage: isManaged ? ManagedProjectStage.REQUIREMENTS_GATHERING : undefined,
       stageIndex: isManaged ? 1 : undefined,
       progressPct: isManaged ? 11 : undefined,

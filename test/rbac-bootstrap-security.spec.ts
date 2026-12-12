@@ -315,8 +315,8 @@ describe('catalogue-only RBAC startup security', () => {
       expect(f.repo.createPermission).not.toHaveBeenCalled();
       expect(f.repo.updateRolePermissions).not.toHaveBeenCalled();
       expect(f.roleModel.updateOne).not.toHaveBeenCalled();
-      // Existing catalogue label reconciliation remains intentional; identity persistence is forbidden.
-      expect(f.repo.updatePermission).toHaveBeenCalledTimes(f.permissions.size * 3);
+      // Unchanged catalogue labels do not trigger redundant writes; identity persistence is forbidden.
+      expect(f.repo.updatePermission).not.toHaveBeenCalled();
       expect((await context.get(RbacService).getRoleById('ADMIN')).permissions).toContain(
         'users.lock',
       );

@@ -255,8 +255,8 @@ describe('BmsAiValidatorAdapter (mock HTTP only)', () => {
     await new BmsAiValidatorAdapter(config).validate(input);
     expect(fetchMock.mock.calls[0][0]).not.toContain('synthetic-key');
     expect(fetchMock.mock.calls[0][1].headers['x-goog-api-key']).toBe('synthetic-key');
-    expect(
-      JSON.parse(fetchMock.mock.calls[0][1].body).generationConfig.responseFormat.text.schema,
-    ).toBeDefined();
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(body.generationConfig.responseMimeType).toBe('application/json');
+    expect(body.generationConfig.responseSchema).toBeDefined();
   });
 });

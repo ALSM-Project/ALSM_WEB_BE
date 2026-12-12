@@ -48,6 +48,8 @@ import { MongoContractAggregateUnitOfWork } from './modules/crm/infrastructure/m
 import { ContractAggregateService } from './modules/crm/application/contract-aggregate.service';
 import { ContractAggregateController } from './modules/crm/presentation/contract-aggregate.controller';
 import { EnterpriseContractService } from './modules/crm/application/enterprise-contract.service';
+import { ContractBillingService } from './modules/crm/application/contract-billing.service';
+import { ContractBillingController } from './modules/crm/presentation/contract-billing.controller';
 import { EnterpriseContractPdfService } from './modules/crm/application/enterprise-contract-pdf.service';
 import { EnterpriseContractController } from './modules/crm/presentation/enterprise-contract.controller';
 import { ContractSigningOrchestrationService } from './modules/crm/application/contract-signing-orchestration.service';
@@ -73,6 +75,13 @@ import { VnptEContractClient } from './modules/crm/infrastructure/vnpt-econtract
 import { DemoContractSigningProviderAdapter } from './modules/crm/infrastructure/demo-contract-signing-provider.adapter';
 import { VnptContractSigningProviderAdapter } from './modules/crm/infrastructure/vnpt-contract-signing-provider.adapter';
 import { ConfigService } from '@nestjs/config';
+import { UploadSession, UploadSessionSchema } from './modules/conversions/infrastructure/upload-session.schema';
+import { UPLOAD_PROCESSING_DISPATCHER, UploadSessionService } from './modules/conversions/application/upload-session.service';
+import { UploadProcessingWorker } from './modules/conversions/infrastructure/upload-processing.worker';
+import { BuildArtifact, BuildArtifactSchema } from './modules/conversions/infrastructure/build-artifact.schema';
+import { ArtifactBuilderService } from './modules/conversions/application/artifact-builder.service';
+import { BUILD_ARTIFACT_DISPATCHER, BuildArtifactService } from './modules/conversions/application/build-artifact.service';
+import { BuildArtifactWorker } from './modules/conversions/infrastructure/build-artifact.worker';
 import { CONTRACT_INVITATION_UNIT_OF_WORK } from './modules/crm/application/contract-invitation-unit-of-work.port';
 import { MongoContractInvitationUnitOfWork } from './modules/crm/infrastructure/mongo-contract-invitation.unit-of-work';
 import { SALES_PERFORMANCE_SOURCE } from './modules/crm/domain/sales-performance-source.port';
@@ -545,6 +554,8 @@ import {
       { name: ErrorLog.name, schema: ErrorLogSchema },
       { name: ScreenDocument.name, schema: ConversionScreenSchema },
       { name: Screen.name, schema: ScreenSchema },
+      { name: UploadSession.name, schema: UploadSessionSchema },
+      { name: BuildArtifact.name, schema: BuildArtifactSchema },
       { name: ValidationRun.name, schema: ValidationRunSchema },
       { name: ValidationFinding.name, schema: ValidationFindingSchema },
       { name: AiFixSuggestion.name, schema: AiFixSuggestionSchema },
@@ -575,6 +586,7 @@ import {
     ProspectInvitationsController,
     ContractAggregateController,
     EnterpriseContractController,
+    ContractBillingController,
     ContractSigningWebhookController,
     ContractTemplateController,
     TeamsController,
@@ -639,6 +651,7 @@ import {
     ContractAggregateService,
     EnterpriseContractPdfService,
     EnterpriseContractService,
+    ContractBillingService,
     ContractSigningOrchestrationService,
     ContractSigningWebhookService,
     ContractEvidencePipelineService,
@@ -764,6 +777,13 @@ import {
     ConversionJobService,
     ConversionProjectAccessService,
     UploadConversionSourceService,
+    UploadSessionService,
+    UploadProcessingWorker,
+    { provide: UPLOAD_PROCESSING_DISPATCHER, useExisting: UploadProcessingWorker },
+    ArtifactBuilderService,
+    BuildArtifactService,
+    BuildArtifactWorker,
+    { provide: BUILD_ARTIFACT_DISPATCHER, useExisting: BuildArtifactWorker },
     GetConversionResultService,
     GetConversionQualityReviewService,
     SubmitConversionQualityReviewService,

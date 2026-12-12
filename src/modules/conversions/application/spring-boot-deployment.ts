@@ -1,6 +1,8 @@
 export const MAVEN_WRAPPER_PROPERTIES = `wrapperVersion=3.3.4
 distributionType=only-script
 distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.12/apache-maven-3.9.12-bin.zip
+distributionSha256Sum=305773a68d6ddfd413df58c82b3f8050e89778e777f3a745c8e5b8cbea4018ef
+distributionTarSha256Sum=fa2c9948729296c23afd18fd01a90f62cdda09a46191b54a8bc3764c2eee812e
 `;
 
 export const MAVEN_WRAPPER_SH = [
@@ -79,6 +81,7 @@ export const MAVEN_WRAPPER_SH = [
   '  case "${key-}" in',
   '  distributionUrl) distributionUrl=$(trim "${value-}") ;;',
   '  distributionSha256Sum) distributionSha256Sum=$(trim "${value-}") ;;',
+  '  distributionTarSha256Sum) distributionTarSha256Sum=$(trim "${value-}") ;;',
   '  esac',
   'done <"$scriptDir/.mvn/wrapper/maven-wrapper.properties"',
   '[ -n "${distributionUrl-}" ] || die "cannot read distributionUrl property in $scriptDir/.mvn/wrapper/maven-wrapper.properties"',
@@ -113,6 +116,7 @@ export const MAVEN_WRAPPER_SH = [
   'if ! command -v unzip >/dev/null; then',
   '  distributionUrl="${distributionUrl%.zip}.tar.gz"',
   '  distributionUrlName="${distributionUrl##*/}"',
+  '  distributionSha256Sum="${distributionTarSha256Sum-}"',
   'fi',
   '__MVNW_QUIET_WGET=--quiet __MVNW_QUIET_CURL=--silent __MVNW_QUIET_UNZIP=-q __MVNW_QUIET_TAR=\'\'',
   '[ "${MVNW_VERBOSE-}" != true ] || __MVNW_QUIET_WGET=\'\' __MVNW_QUIET_CURL=\'\' __MVNW_QUIET_UNZIP=\'\' __MVNW_QUIET_TAR=v',
@@ -141,6 +145,17 @@ export const MAVEN_WRAPPER_SH = [
   '\tEND',
   '  "$(native_path "$JAVACCMD")" "$(native_path "$javaSource")" || die "Failed to compile Downloader.java"',
   '  "$(native_path "$JAVACMD")" -cp "$(native_path "$TMP_DOWNLOAD_DIR")" Downloader "$distributionUrl" "$(native_path "$targetZip")"',
+  'fi',
+  '',
+  'if [ -n "${distributionSha256Sum-}" ]; then',
+  '  if command -v sha256sum >/dev/null; then',
+  '    actualChecksum=$(sha256sum "$TMP_DOWNLOAD_DIR/$distributionUrlName") || die "cannot hash Maven distribution"',
+  '  elif command -v shasum >/dev/null; then',
+  '    actualChecksum=$(shasum -a 256 "$TMP_DOWNLOAD_DIR/$distributionUrlName") || die "cannot hash Maven distribution"',
+  '  else',
+  '    die "sha256sum or shasum is required to verify the Maven distribution"',
+  '  fi',
+  '  [ "${actualChecksum%% *}" = "$distributionSha256Sum" ] || die "Maven distribution SHA-256 mismatch"',
   'fi',
   '',
   'if command -v unzip >/dev/null; then',
@@ -192,7 +207,8 @@ export const MAVEN_WRAPPER_CMD = `<# : batch portion
 @GOTO :EOF
 : end batch / begin powershell #>
 $ErrorActionPreference = "Stop"
-$distributionUrl = (Get-Content -Raw "$scriptDir/.mvn/wrapper/maven-wrapper.properties" | ConvertFrom-StringData).distributionUrl
+$wrapperProperties = Get-Content -Raw "$scriptDir/.mvn/wrapper/maven-wrapper.properties" | ConvertFrom-StringData
+$distributionUrl = $wrapperProperties.distributionUrl
 if (!$distributionUrl) { Write-Error "cannot read distributionUrl property in $scriptDir/.mvn/wrapper/maven-wrapper.properties" }
 $MVN_CMD = $script -replace '^mvnw','mvn'
 if ($env:MVNW_REPOURL) {
@@ -217,6 +233,11 @@ New-Item -Itemtype Directory -Path "$MAVEN_HOME_PARENT" -Force | Out-Null
 $webclient = New-Object System.Net.WebClient
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $webclient.DownloadFile($distributionUrl, "$TMP_DOWNLOAD_DIR/$distributionUrlName") | Out-Null
+if ($wrapperProperties.distributionSha256Sum -and (Get-FileHash -Algorithm SHA256 -LiteralPath "$TMP_DOWNLOAD_DIR/$distributionUrlName").Hash -ne $wrapperProperties.distributionSha256Sum) {
+  Remove-Item -LiteralPath "$TMP_DOWNLOAD_DIR/$distributionUrlName" -Force
+  $TMP_DOWNLOAD_DIR.Delete()
+  throw "Maven distribution SHA-256 mismatch"
+}
 Expand-Archive "$TMP_DOWNLOAD_DIR/$distributionUrlName" -DestinationPath "$TMP_DOWNLOAD_DIR" | Out-Null
 $actualDistributionDir = ""
 $expectedPath = Join-Path "$TMP_DOWNLOAD_DIR" "$distributionUrlNameMain"
@@ -282,31 +303,51 @@ export function dockerignoreContent(): string {
 .idea/
 .vscode/
 target/
+**/target/
+tmp/
+temp/
+data/
 *.log
 .env
 .env.*
-!.env.example
 `;
 }
 
+const TEMURIN_IMAGES = {
+  '17': {
+    jdk: 'sha256:c4ca466f9ff25bdb4d28ff87199655c027d37b00226469e61d53f5fa11aae873',
+    jre: 'sha256:2b4113ae80e31f103b284dd3bc3e008add670cf8555417b5b289fa1128f2f0a3',
+  },
+  '21': {
+    jdk: 'sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13',
+    jre: 'sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70',
+  },
+} as const;
+
 export function dockerfileContent(artifactId: string, javaVersion: string, legacy: boolean): string {
+  const images = javaVersion === '17' ? TEMURIN_IMAGES['17'] : TEMURIN_IMAGES['21'];
   const copyConfig = legacy ? '\nCOPY Config.properties ./' : '';
-  return `# Multi-stage build for ${artifactId} (Java ${javaVersion})
-FROM eclipse-temurin:${javaVersion}-jdk-alpine AS build
+  const repository = `--mount=type=cache,id=${artifactId}-maven-java-${javaVersion},target=/root/.m2/repository,sharing=locked`;
+  return `# syntax=docker/dockerfile:1
+# Multi-stage build for ${artifactId} (Java ${javaVersion})
+ARG JDK_IMAGE=eclipse-temurin:${javaVersion}-jdk-alpine@${images.jdk}
+ARG JRE_IMAGE=eclipse-temurin:${javaVersion}-jre-alpine@${images.jre}
+FROM \${JDK_IMAGE} AS build
 WORKDIR /workspace
 
 COPY .mvn .mvn
-COPY mvnw pom.xml ./
-RUN chmod +x mvnw${copyConfig}
+COPY mvnw ./
+RUN chmod +x mvnw && ./mvnw -B --version
+COPY pom.xml ./
+RUN ${repository} ./mvnw -B -ntp dependency:resolve${copyConfig}
 COPY src ./src
-RUN ./mvnw -B -DskipTests clean package
+RUN ${repository} ./mvnw -B -ntp clean package
 
-FROM eclipse-temurin:${javaVersion}-jre-alpine AS runtime
+FROM \${JRE_IMAGE} AS runtime
 WORKDIR /app
 
 RUN addgroup -S app && adduser -S app -G app
-COPY --from=build /workspace/target/${artifactId}.jar /app/app.jar
-RUN chown -R app:app /app
+COPY --from=build --chown=app:app /workspace/target/${artifactId}.jar /app/app.jar
 
 USER app
 

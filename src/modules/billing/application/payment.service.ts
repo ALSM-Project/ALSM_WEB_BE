@@ -5,12 +5,15 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { timingSafeEqual } from 'node:crypto';
 import { ModuleRef } from '@nestjs/core';
 import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
 import { EnterpriseContractService } from '../../crm/application/enterprise-contract.service';
+import { ContractBillingService, containsScheduledReference } from '../../crm/application/contract-billing.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { ConfigService } from '@nestjs/config';
 import { CassoTransaction, PaymentStatus, PlanTier } from '../domain/billing.types';
@@ -53,6 +56,7 @@ export class PaymentService implements OnModuleInit {
     private readonly billingService: BillingService,
     private readonly configService: ConfigService,
     private readonly moduleRef: ModuleRef,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   recordWebhookLog(logEntry: any) {
@@ -119,7 +123,7 @@ export class PaymentService implements OnModuleInit {
       const enterpriseContractService = this.moduleRef.get(EnterpriseContractService, { strict: false });
       if (enterpriseContractService && enterpriseContractService['invoicesCol']) {
         const pendingCount = await enterpriseContractService['invoicesCol'].countDocuments({
-          status: { $in: ['ISSUED', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] },
+          status: { $in: ['ISSUED', 'PARTIALLY_PAID', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] },
         });
         if (pendingCount === 0) {
           return { synced: 0, matched: 0, skipped: true, reason: 'NO_PENDING_INVOICES' };
@@ -158,6 +162,8 @@ export class PaymentService implements OnModuleInit {
             amount: r.amount,
             description: r.description,
             when: r.when,
+            accountNumber: r.accountNumber,
+            currency: r.currency,
             bank_sub_acc_id: r.bank_sub_acc_id,
             subAccId: r.subAccId,
             corresponsiveName: r.corresponsiveName,
@@ -229,18 +235,16 @@ export class PaymentService implements OnModuleInit {
   // ─── Casso Webhook Validation ─────────────────────────────
 
   validateCassoWebhook(authHeader?: string, secureToken?: string, _isTestCall = false): boolean {
-    const expectedKey = this.configService.get<string>('CASSO_API_KEY');
+    const expectedKey = this.configService.get<string>('CASSO_WEBHOOK_TOKEN') || this.configService.get<string>('CASSO_API_KEY');
     if (!expectedKey) return false; // dev mode default
 
     const candidate = (secureToken || authHeader || '').replace(/^Apikey\s+/i, '').trim();
     const cleanExpected = expectedKey.replace(/[\r\n\s]/g, '').trim();
     const cleanCandidate = candidate.replace(/[\r\n\s]/g, '').trim();
 
-    if (cleanCandidate && cleanCandidate === cleanExpected) {
-      return true;
-    }
-
-    return false;
+    const expected = Buffer.from(cleanExpected);
+    const received = Buffer.from(cleanCandidate);
+    return expected.length > 0 && received.length === expected.length && timingSafeEqual(expected, received);
   }
 
   // ─── VietQR Payment Order Creation ────────────────────────
@@ -253,6 +257,7 @@ export class PaymentService implements OnModuleInit {
     subscriptionId?: string,
     invoiceId?: string,
   ) {
+    await this.contractBilling?.assertLegacyInvoice(invoiceId);
     const randomSuffix = Math.floor(1000 + Math.random() * 9000);
     const referenceCode = `ALSM${randomSuffix}`;
 
@@ -330,7 +335,7 @@ export class PaymentService implements OnModuleInit {
     clientIp?: string,
     headers?: Record<string, string>,
   ) {
-    await this.requireApprovedBank();
+    const receivingBank = await this.requireApprovedBank();
     let matchedCount = 0;
     const matchedDetails: any[] = [];
     let processingError: string | undefined;
@@ -341,6 +346,20 @@ export class PaymentService implements OnModuleInit {
 
         const description = (tx.description || '').toUpperCase();
         const normalizedDesc = description.replace(/[^A-Z0-9]/g, '');
+        if (containsScheduledReference(description)) {
+          const result = await this.contractBilling?.reconcile(tx, receivingBank.accountNumber);
+          if (result?.matched) {
+            matchedCount++;
+            matchedDetails.push({ type: 'SCHEDULE_PAYMENT', txId: tx.id });
+            if (result.contractId) {
+              await this.contractBilling?.activateIfEligible(result.contractId).catch(() => {
+                this.logger.error('Scheduled payment recorded, but activation requires retry.');
+              });
+            }
+          }
+          continue;
+        }
+        if (await this.contractBilling?.hasRecordedTransaction(tx.id, receivingBank.accountNumber)) continue;
 
         // 1. Check pending individual payments in paymentRepo
         const pendingPayments = await this.paymentRepo.findPending();
@@ -420,7 +439,7 @@ export class PaymentService implements OnModuleInit {
               // 2.1 FIRST: Match against actual database pending invoices by normalized description
               if (enterpriseContractService['invoicesCol']) {
                 const pendingInvoices = await enterpriseContractService['invoicesCol']
-                  .find({ status: { $in: ['ISSUED', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] } })
+                  .find({ scheduleVersion: { $exists: false }, status: { $in: ['ISSUED', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] } })
                   .toArray();
 
                 for (const inv of pendingInvoices) {
@@ -470,8 +489,12 @@ export class PaymentService implements OnModuleInit {
             processingError = err.message;
           }
         }
+        if (!isTxMatched && !processingError) {
+          await this.contractBilling?.reconcile(tx, receivingBank.accountNumber, true);
+        }
       }
     } catch (e: any) {
+      if (this.contractBilling) throw e;
       processingError = e.message;
     }
 
@@ -482,7 +505,7 @@ export class PaymentService implements OnModuleInit {
       headers: headers ? { providerAuthenticated: true } : undefined,
       transactionsCount: transactions.length,
       matchedCount,
-      transactions: transactions.map((t) => ({ id: t.id, amount: t.amount, desc: t.description })),
+      transactions: transactions.map((t) => ({ id: t.id, amount: t.amount })),
       matchedDetails,
       error: processingError,
     };

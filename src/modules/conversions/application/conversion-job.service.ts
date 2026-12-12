@@ -1,3 +1,4 @@
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import {
   BadRequestException,
   ConflictException,
@@ -153,6 +154,7 @@ export class ConversionJobService {
     @Inject(SCREEN_REPOSITORY) private readonly screens: ScreenRepository,
     private readonly access: ConversionProjectAccessService,
     @Optional() @Inject(COBOL_BATCH_SOURCE) private readonly cobolSource?: CobolBatchSourcePort,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   async create(
@@ -168,6 +170,7 @@ export class ConversionJobService {
       OrganizationRole.MEMBER,
     ]);
     const project = await this.projects.getForOrganization(projectId, organization.id);
+    await this.contractBilling?.assertProjectAction(projectId, organization.id, 'CONVERSION_START');
     return this.createJobRecord(organization, project, userId, input);
   }
 
@@ -184,6 +187,7 @@ export class ConversionJobService {
       OrganizationRole.MEMBER,
     ]);
     const project = await this.projects.getForOrganization(projectId, organization.id);
+    await this.contractBilling?.assertProjectAction(projectId, organization.id, 'CONVERSION_START');
     if (
       project.conversionType === ConversionType.COBOL_TO_JAVA &&
       this.cobolSource?.batchSize() &&
@@ -442,6 +446,7 @@ export class ConversionJobService {
       OrganizationRole.MEMBER,
     ]);
     const project = await this.projects.getForOrganization(projectId, organization.id);
+    await this.contractBilling?.assertProjectAction(projectId, organization.id, 'CONVERSION_START');
     return { organization, project };
   }
 

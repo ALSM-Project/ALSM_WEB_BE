@@ -324,7 +324,7 @@ describe('ExportCodeService & ExportController', () => {
     );
     expect(response).toHaveProperty('fileTree');
     expect(response).toHaveProperty('metrics');
-    expect(organizationContext.resolve).toHaveBeenCalledWith('user-1', 'org-1');
+    expect(organizationContext.resolve).toHaveBeenCalledWith('user-1', 'org-1', 'proj-acme');
     expect(projects.getForOrganization).toHaveBeenCalledWith('proj-acme', 'org-1');
   });
 });

@@ -8,6 +8,8 @@ export type FrameworkTarget =
   | 'java-8';
 export type StylingOption = 'tailwind' | 'css-modules';
 
+export type ExportMode = 'source' | 'ready-to-run';
+
 export interface ExportFileItem {
   path: string;
   name: string;
@@ -15,6 +17,7 @@ export interface ExportFileItem {
   type: 'file' | 'dir';
   language?: 'typescript' | 'javascript' | 'json' | 'markdown' | 'html' | 'css' | 'java';
   content?: string;
+  binaryContent?: Buffer;
   children?: ExportFileItem[];
 }
 
@@ -30,6 +33,8 @@ export interface ExportConfiguration {
   includeDocumentation: boolean;
   includeMigratedData?: boolean;
   selectedScreenIds: string[];
+  exportMode?: ExportMode;
+  publicApiBaseUrl?: string;
 }
 
 export interface BundleMetrics {

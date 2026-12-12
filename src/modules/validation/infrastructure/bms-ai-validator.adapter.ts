@@ -177,7 +177,8 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
         : error instanceof AiValidatorError
           ? error.code
           : 'AI_PROVIDER_UNAVAILABLE';
-      this.logger.warn(`BMS AI Validation failed (${code}); using heuristic validation.`);
+      const detail = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`BMS AI Validation failed (${code}: ${detail}); using heuristic validation.`);
       return {
         provider: 'heuristic-fallback',
         model: 'heuristic-rules-v1',
@@ -209,12 +210,8 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
       contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
       generationConfig: {
         candidateCount: 1,
-        responseFormat: {
-          text: {
-            mimeType: 'APPLICATION_JSON',
-            schema: createGeminiValidationSchema(BMS_VALIDATION_JSON_SCHEMA),
-          },
-        },
+        responseMimeType: 'application/json',
+        responseSchema: createGeminiValidationSchema(BMS_VALIDATION_JSON_SCHEMA),
         temperature: 0.0,
       },
     });

@@ -751,7 +751,7 @@ export class AuthService {
   ) {
     if (!this.organizations) return null;
 
-    if (this.connection?.db && user.email) {
+    if (this.connection?.db && user.email && user.isEmailVerified === true) {
       try {
         const userEmail = user.email.trim().toLowerCase();
         const contractsCol = this.connection.db.collection('contracts');
@@ -761,6 +761,10 @@ export class AuthService {
               { 'customer.contactEmail': userEmail },
               { 'signingProcess.customerSigner.email': userEmail },
             ],
+            $and: [{ $or: [
+              { customerUserId: user.id, billingTerms: { $exists: false } },
+              { billingSignerUserId: user.id, activationStatus: 'COMPLETED' },
+            ] }],
             organizationId: { $exists: true, $ne: null },
           },
           {
@@ -780,17 +784,6 @@ export class AuthService {
                 userId: user.id,
                 role: OrganizationRole.OWNER,
               });
-            }
-            if (String(matchedContract.customerUserId ?? '') !== String(user.id)) {
-              await contractsCol.updateMany(
-                {
-                  $or: [
-                    { 'customer.contactEmail': userEmail },
-                    { 'signingProcess.customerSigner.email': userEmail },
-                  ],
-                },
-                { $set: { customerUserId: user.id } },
-              );
             }
             return contractOrg;
           }

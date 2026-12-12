@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import * as PDFDocModule from 'pdfkit';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolveUnicodePdfFonts } from '../../../shared/pdf/pdf-font-resolver';
+import { paymentScheduleDocument } from '../domain/contract-payment-schedule';
 import {
   buildContractDocumentData,
   FormattedDocumentData,
@@ -193,6 +194,16 @@ export class EnterpriseContractPdfService {
     // ─────────────────────────────────────────────────────────────────────────
     // 7. PHẦN KÝ KẾT CUỐI HỢP ĐỒNG (2 CỘT VĂN BẢN ĐƠN GIẢN, KHÔNG BORDER, KHÔNG CARD)
     // ─────────────────────────────────────────────────────────────────────────
+    const paymentSchedule = paymentScheduleDocument(contract.signedBillingTerms ?? contract.billingTerms);
+    if (paymentSchedule) {
+      this.checkPageBreak(doc, 120);
+      doc.font(fonts.bold).fontSize(11).text('Payment Schedule');
+      doc.font(fonts.regular).fontSize(9);
+      for (const paragraph of paymentSchedule.paragraphs) doc.text(paragraph);
+      doc.moveDown(0.4);
+      doc.table({ data: [paymentSchedule.headings, ...paymentSchedule.rows] });
+      doc.moveDown(0.6);
+    }
     this.checkPageBreak(doc, 170);
     doc.moveDown(0.6);
     doc.font(fonts.italic).fontSize(9.5).fillColor(secondaryColor).text(
