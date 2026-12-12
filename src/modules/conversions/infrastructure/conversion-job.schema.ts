@@ -35,4 +35,6 @@ export const ConversionJobSchema = SchemaFactory.createForClass(ConversionJob);
 ConversionJobSchema.index({ organizationId: 1, projectId: 1, createdAt: -1 });
 ConversionJobSchema.index({ organizationId: 1, projectId: 1, screenId: 1, createdAt: -1 });
 ConversionJobSchema.index({ status: 1, updatedAt: 1 });
+// Fair queueing: count an organization's deliveries still waiting for a worker.
+ConversionJobSchema.index({ organizationId: 1, status: 1, createdAt: 1 });
 ConversionJobSchema.index({ status: 1, processingLeaseExpiresAt: 1 });

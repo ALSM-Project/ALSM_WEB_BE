@@ -7,7 +7,10 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { ConversionJobService, OperationalServiceModel } from '../application/conversion-job.service';
+import {
+  ConversionJobService,
+  OperationalServiceModel,
+} from '../application/conversion-job.service';
 import { ConversionJobStatus } from '../domain/conversion-job.types';
 import { ConversionType } from '../../projects/domain/project.types';
 import { GetConversionResultService } from '../application/get-conversion-result.service';
@@ -184,6 +187,20 @@ export class ConversionsController {
     return this.conversions.getWorkerHealth(user.userId, organizationHeader);
   }
 
+  @Get('conversion-queue/live-order')
+  @UseGuards(PermissionsGuard)
+  @RequirePermissions('conversions.queue.view')
+  @ApiOperation({
+    summary:
+      'Live serving order of the shared conversion queue (fair queueing between organizations)',
+  })
+  async getLiveQueueOrder(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationHeader: string | undefined,
+  ) {
+    return this.conversions.getLiveQueueOrder(user.userId, organizationHeader);
+  }
+
   @Get('projects/:projectId/conversions')
   @ApiOperation({
     summary: 'List all conversion jobs for a project',
@@ -266,7 +283,8 @@ export class ConversionsController {
   @Post('projects/:projectId/screens/:screenId/ai-remediate')
   @ApiOperation({
     summary: 'Apply AI syntax patch to a failed COBOL program and re-run conversion',
-    description: 'Patches known parser blockers in the source code using AI rules and starts a fresh conversion job.',
+    description:
+      'Patches known parser blockers in the source code using AI rules and starts a fresh conversion job.',
   })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiParam({ name: 'screenId', description: 'Screen/Program ID' })

@@ -3,19 +3,46 @@ import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
 import {
   ConversionDelivery,
+  ConversionEnqueueOptions,
   ConversionPriority,
   ConversionQueueHealth,
   ConversionQueuePort,
+  LiveQueueDelivery,
 } from '../domain/conversion-job.types';
 
 export const CONVERSION_QUEUE_NAME = 'conversion';
 export const CONVERSION_QUEUE_READY_TIMEOUT_MS = 3000;
 export type ConversionQueuePayload = ConversionDelivery | { deliveries: ConversionDelivery[] };
+/**
+ * BullMQ serves the lowest priority number first and keeps FIFO order within one number.
+ * Each tier owns a band; the organization's fairness rank moves a delivery down inside its
+ * band, so every tenant's first waiting delivery runs before any tenant's second one.
+ * Bands never overlap (rank is capped), so HIGH always precedes NORMAL, NORMAL precedes LOW,
+ * and the largest value stays below BullMQ's 2^21 limit.
+ */
 export const BULLMQ_PRIORITY: Record<ConversionPriority, number> = {
   [ConversionPriority.HIGH]: 1,
-  [ConversionPriority.NORMAL]: 5,
-  [ConversionPriority.LOW]: 10,
+  [ConversionPriority.NORMAL]: 100_000,
+  [ConversionPriority.LOW]: 1_000_000,
 };
+export const MAX_FAIRNESS_RANK = 99_998;
+
+export function conversionQueuePriority(priority: ConversionPriority, fairnessRank = 0): number {
+  const rank = Math.min(MAX_FAIRNESS_RANK, Math.max(0, Math.trunc(fairnessRank) || 0));
+  return BULLMQ_PRIORITY[priority] + rank;
+}
+
+/** Inverse of conversionQueuePriority, for monitoring. */
+export function describeQueuePriority(value: number | undefined): {
+  tier: ConversionPriority | 'UNKNOWN';
+  fairnessRank: number;
+} {
+  if (!value) return { tier: 'UNKNOWN', fairnessRank: 0 };
+  const tiers = [ConversionPriority.LOW, ConversionPriority.NORMAL, ConversionPriority.HIGH];
+  const tier = tiers.find((candidate) => value >= BULLMQ_PRIORITY[candidate]);
+  if (!tier) return { tier: 'UNKNOWN', fairnessRank: 0 };
+  return { tier, fairnessRank: value - BULLMQ_PRIORITY[tier] };
+}
 
 @Injectable()
 export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestroy {
@@ -59,25 +86,30 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
     conversionJobId: string,
     priority: ConversionPriority,
     executionGeneration = 0,
+    options?: ConversionEnqueueOptions,
   ): Promise<void> {
-    return this.add(`${conversionJobId}-${executionGeneration}`, priority, {
-      conversionJobId,
-      executionGeneration,
-    });
+    return this.add(
+      `${conversionJobId}-${executionGeneration}`,
+      priority,
+      { conversionJobId, executionGeneration },
+      options,
+    );
   }
 
   async enqueueBatch(
     id: string,
     priority: ConversionPriority,
     deliveries: ConversionDelivery[],
+    options?: ConversionEnqueueOptions,
   ): Promise<void> {
-    return this.add(id, priority, { deliveries });
+    return this.add(id, priority, { deliveries }, options);
   }
 
   private async add(
     id: string,
     priority: ConversionPriority,
     payload: ConversionQueuePayload,
+    options?: ConversionEnqueueOptions,
   ): Promise<void> {
     if (!this.queue || !this.config.get<boolean>('CONVERSION_WORKER_ENABLED')) {
       throw new Error(
@@ -87,14 +119,20 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
     // Bound readiness separately: BullMQ awaits its first connection before it
     // issues a command, so commandTimeout alone cannot bound a cold start.
     await this.waitForReady(this.queue);
+    const queuePriority = conversionQueuePriority(priority, options?.fairnessRank);
     await this.queue.add('execute-conversion', payload, {
       jobId: id,
       attempts: 3,
       backoff: { type: 'exponential', delay: 1000 },
-      priority: BULLMQ_PRIORITY[priority],
+      priority: queuePriority,
       removeOnComplete: 1000,
       removeOnFail: 5000,
     });
+    const size = 'deliveries' in payload ? payload.deliveries.length : 1;
+    this.logger.log(
+      `[queue] ENQUEUED ${id} org=${options?.organizationId ?? '-'} programs=${size} ` +
+        `tier=${priority} rank=${options?.fairnessRank ?? 0} bullPriority=${queuePriority}`,
+    );
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -105,6 +143,47 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
         // Ignore shutdown error if Redis is down
       }
     }
+  }
+
+  async listLiveOrder(limit: number): Promise<LiveQueueDelivery[]> {
+    if (!this.queue) return [];
+    await this.waitForReady(this.queue);
+    const end = Math.max(0, limit - 1);
+    const active = await this.queue.getActive(0, end);
+    // Prioritized jobs come back in serving order (priority, then arrival); jobs without a
+    // priority sit in the plain wait list and are served before them.
+    const waiting = [
+      ...(await this.queue.getWaiting(0, end)),
+      ...(await this.queue.getPrioritized(0, end)),
+    ];
+    const toDelivery = (
+      job: (typeof active)[number],
+      state: LiveQueueDelivery['state'],
+    ): LiveQueueDelivery | null => {
+      if (!job?.id) return null;
+      const deliveries = this.deliveriesOf(job.data);
+      return {
+        deliveryId: job.id,
+        state,
+        conversionJobIds: deliveries.map(({ conversionJobId }) => conversionJobId),
+        ...describeQueuePriority(job.opts?.priority),
+        queuePriority: job.opts?.priority ?? 0,
+        enqueuedAt: job.timestamp ? new Date(job.timestamp).toISOString() : null,
+        startedAt: job.processedOn ? new Date(job.processedOn).toISOString() : null,
+      };
+    };
+    return [
+      ...active.map((job) => toDelivery(job, 'RUNNING')),
+      ...waiting.map((job) => toDelivery(job, 'WAITING')),
+    ]
+      .filter((delivery): delivery is LiveQueueDelivery => delivery !== null)
+      .slice(0, limit);
+  }
+
+  private deliveriesOf(payload: ConversionQueuePayload | undefined): ConversionDelivery[] {
+    if (!payload) return [];
+    const list = 'deliveries' in payload ? payload.deliveries : [payload];
+    return Array.isArray(list) ? list.filter((item) => item?.conversionJobId) : [];
   }
 
   async deliveryState(

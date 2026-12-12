@@ -53,6 +53,15 @@ export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
   isMandatory: a.isMandatory,
 }));
 
+/** Lifecycle states that are internal only: the contract has not been sent to the customer. */
+const CUSTOMER_HIDDEN_LIFECYCLES = [
+  'DRAFT',
+  'INTERNAL_REVIEW',
+  'CHANGES_REQUESTED',
+  'REJECTED',
+  'READY_FOR_SIGNATURE',
+];
+
 @Injectable()
 export class EnterpriseContractService {
   constructor(
@@ -484,12 +493,26 @@ export class EnterpriseContractService {
     return false;
   }
 
+  /**
+   * Customers only see a contract once it has been dispatched to them. Drafts, contracts in
+   * internal review and approved-but-unsent contracts stay internal, except a contract the
+   * customer generated themselves (self-service package checkout).
+   */
+  private isVisibleToCustomer(doc: any, user?: { userId?: string }): boolean {
+    if (!CUSTOMER_HIDDEN_LIFECYCLES.includes(doc?.lifecycleStatus)) return true;
+    const viewer = (user?.userId || '').toString();
+    return Boolean(viewer) && (doc?.createdByUserId || '').toString() === viewer;
+  }
+
   private async hasContractAccess(
     doc: any,
     user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
     invoice?: any,
   ): Promise<boolean> {
     if (!user) return false;
+    if (!this.isVisibleToCustomer(doc, user) && !(await this.isAuthorizedInternalActor(user))) {
+      return false;
+    }
     if (doc?.billingTerms && this.contractBilling) {
       try {
         await this.contractBilling.authorize(doc, user.userId ?? '');
@@ -614,7 +637,13 @@ export class EnterpriseContractService {
       }
 
       if (accessConditions.length > 0) {
-        filter.$or = accessConditions;
+        // Hide contracts that have not been dispatched yet, unless the viewer created them.
+        const ownCreated: any[] = [{ createdByUserId: params.userId }];
+        if (userObjId) ownCreated.push({ createdByUserId: userObjId });
+        filter.$and = [
+          { $or: accessConditions },
+          { $or: [{ lifecycleStatus: { $nin: CUSTOMER_HIDDEN_LIFECYCLES } }, ...ownCreated] },
+        ];
       } else {
         filter._id = new Types.ObjectId('000000000000000000000000');
       }
@@ -1113,6 +1142,18 @@ export class EnterpriseContractService {
       },
     );
 
+    // Platform Admins are the final approvers: their contracts skip the review queue and go
+    // straight to the customer. Sales-created contracts still wait for Legal/Admin review.
+    if (actor?.isPlatformAdmin) {
+      await this.reviewContract(
+        contractId,
+        { action: 'APPROVE', reason: 'Auto-approved: created by Platform Administrator.' } as any,
+        actorUserId,
+        actor,
+      );
+      await this.sendToCustomer(contractId, actorUserId, actor);
+    }
+
     return this.getContractDetail(contractId);
   }
 
@@ -1418,6 +1459,9 @@ export class EnterpriseContractService {
       const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
       if (!ownsContract) {
         throw new ForbiddenException('Bạn không có quyền ký hợp đồng này.');
+      }
+      if (!this.isVisibleToCustomer(contract, actor)) {
+        throw new BadRequestException('This contract has not been sent to you for signature yet.');
       }
     }
 

@@ -109,6 +109,9 @@ export interface ConversionJobRepository {
     counts: OperationalStatusCounts;
   }>;
   findLatestCompletedAt?(organizationIds?: string[], projectIds?: string[]): Promise<Date | null>;
+  findManyAnyOrganization?(ids: string[]): Promise<ConversionJobRecord[]>;
+  /** Queue deliveries (a batch counts once) of the organization still queued or running. */
+  countWaitingDeliveries?(organizationId: string, queuedAfter: Date): Promise<number>;
   /** FAILED/DEAD -> QUEUED with attempts reset; `priority` also moves it up the queue. */
   retry(
     id: string,
@@ -163,15 +166,39 @@ export interface ConversionQueuePort {
     conversionJobId: string,
     priority: ConversionPriority,
     executionGeneration?: number,
+    options?: ConversionEnqueueOptions,
   ): Promise<void>;
   enqueueBatch?(
     id: string,
     priority: ConversionPriority,
     deliveries: ConversionDelivery[],
+    options?: ConversionEnqueueOptions,
   ): Promise<void>;
   getHealth?(): Promise<ConversionQueueHealth>;
+  /** Running deliveries, then waiting ones in the exact order the queue will serve them. */
+  listLiveOrder?(limit: number): Promise<LiveQueueDelivery[]>;
+}
+export interface LiveQueueDelivery {
+  deliveryId: string;
+  state: 'RUNNING' | 'WAITING';
+  conversionJobIds: string[];
+  tier: ConversionPriority | 'UNKNOWN';
+  fairnessRank: number;
+  queuePriority: number;
+  enqueuedAt: string | null;
+  startedAt: string | null;
 }
 export const CONVERSION_QUEUE = Symbol('CONVERSION_QUEUE');
+/**
+ * fairnessRank: how many deliveries of the same organization are already waiting. Within a
+ * priority tier the queue serves rank 0 of every organization before anyone's rank 1, so a
+ * large submission cannot hold back other organizations (round-robin between tenants).
+ */
+export interface ConversionEnqueueOptions {
+  fairnessRank?: number;
+  /** Only used to label the queue log line. */
+  organizationId?: string;
+}
 export interface ConversionEngineInput {
   conversionJobId: string;
   organizationId: string;

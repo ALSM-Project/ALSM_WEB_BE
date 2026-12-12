@@ -22,6 +22,7 @@ import {
 } from '../../screens/domain/screen.types';
 import { CopybookDependencyBlockedError } from '../domain/copybook-dependency-blocked.error';
 import { NotificationsService } from '../../notifications/notifications.service';
+import { ReadyToRunPrebuildService } from '../application/ready-to-run-prebuild.service';
 
 @Injectable()
 export class ConversionWorkerRunner implements OnModuleDestroy {
@@ -39,6 +40,7 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
     @Inject(SCREEN_REPOSITORY) private readonly screens: ScreenRepository,
     @Inject(CONVERSION_QUEUE) private readonly queue: ConversionQueuePort,
     @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly prebuild?: ReadyToRunPrebuildService,
   ) {}
 
   /** Best-effort: a screen's status is a UI convenience derived from its latest job, never the source of truth (the job record is) — a failure here must never fail the job itself. */
@@ -182,6 +184,10 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
   private async processQueueJob(queueJob: Job<ConversionQueuePayload>): Promise<void> {
     const deliveries = this.deliveries(queueJob.data);
     if (!deliveries) throw new UnrecoverableError('Invalid conversion queue payload');
+    this.logger.log(
+      `[queue] STARTED ${queueJob.id} programs=${deliveries.length} ` +
+        `bullPriority=${queueJob.opts?.priority ?? '-'}`,
+    );
     if (!('deliveries' in queueJob.data)) {
       return this.processDelivery(queueJob, deliveries[0], (input) => this.engine.execute(input));
     }
@@ -306,6 +312,11 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
       const completed = await this.jobs.markCompleted(job.id, output, undefined, token);
       if (!completed) throw new Error('Conversion processing lease was lost');
       await this.syncScreenStatus(job, ScreenStatus.COMPLETED);
+      this.prebuild?.schedule({
+        projectId: job.projectId,
+        organizationId: job.organizationId,
+        createdBy: job.createdBy,
+      });
       if (this.notifications && job.createdBy) {
         await this.notifications
           .createForUsers({

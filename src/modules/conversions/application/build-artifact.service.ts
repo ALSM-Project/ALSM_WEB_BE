@@ -164,7 +164,6 @@ export class BuildArtifactService {
       stylingOption: config.stylingOption,
       includeTypeScriptStrict: config.includeTypeScriptStrict,
       includeUnitTests: config.includeUnitTests,
-      includeMigratedData: Boolean(config.includeMigratedData),
       conversionResultRefs: snapshot.conversionResultRefs,
       fileTree: snapshot.fileTree,
       toolchainVersion,

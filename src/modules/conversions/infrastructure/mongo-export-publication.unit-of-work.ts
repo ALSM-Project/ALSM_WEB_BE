@@ -50,7 +50,10 @@ export class MongoExportPublicationUnitOfWork implements ExportPublicationUnitOf
         .exec();
       if (project.matchedCount !== 1) {
         // Deleted between building the bundle and publishing it: nothing is committed.
-        throw new NotFoundException({ code: 'PROJECT_NOT_FOUND', message: 'Project was not found' });
+        throw new NotFoundException({
+          code: 'PROJECT_NOT_FOUND',
+          message: 'Project was not found',
+        });
       }
 
       const partner = await this.partners

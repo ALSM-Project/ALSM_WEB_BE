@@ -3,12 +3,7 @@ import { HydratedDocument, Schema as MongooseSchema, Types } from 'mongoose';
 import { ConversionType } from '../../projects/domain/project.types';
 
 export type UploadSessionStatus =
-  | 'INITIATED'
-  | 'UPLOADING'
-  | 'PROCESSING'
-  | 'FINALIZED'
-  | 'PARTIAL_FAILED'
-  | 'CANCELLED';
+  'INITIATED' | 'UPLOADING' | 'PROCESSING' | 'FINALIZED' | 'PARTIAL_FAILED' | 'CANCELLED';
 
 export type UploadSessionFileStatus =
   | 'QUEUED'

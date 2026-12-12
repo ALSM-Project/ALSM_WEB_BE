@@ -105,7 +105,12 @@ describe('ConversionJobService - convert on behalf of partner (UC-47)', () => {
           createdBy: 'staff-1',
         }),
       );
-      expect(queue.enqueue).toHaveBeenCalledWith(job.id, ConversionPriority.HIGH);
+      expect(queue.enqueue).toHaveBeenCalledWith(
+        job.id,
+        ConversionPriority.HIGH,
+        undefined,
+        expect.objectContaining({ fairnessRank: 0 }),
+      );
       expect(audit.append).toHaveBeenCalledWith(
         expect.objectContaining({
           actorUserId: 'staff-1',
