@@ -180,7 +180,16 @@ export class PlatformAdminController {
   @ApiOperation({ summary: 'Transfer resource ownership (3.14.3)' })
   async transferResource(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { projectId: string; newAssigneeId: string; reason?: string },
+    @Body()
+    body: {
+      projectId?: string;
+      newAssigneeId?: string;
+      resourceId?: string;
+      toUserId?: string;
+      fromUserId?: string;
+      resourceType?: string;
+      reason?: string;
+    },
   ) {
     return this.adminService.transferResource(user.userId, body);
   }

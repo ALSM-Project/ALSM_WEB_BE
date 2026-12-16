@@ -12,8 +12,10 @@ export class SmtpEmailAdapter implements EmailPort {
   async send(message: EmailMessage): Promise<EmailDeliveryStatus> {
     const host = this.config.get<string>('SMTP_HOST') || '';
     const user = this.config.get<string>('SMTP_USER') || '';
+    const from = this.config.get<string>('SMTP_FROM') || user;
+    const loopbackRelay = ['localhost', '127.0.0.1', '::1'].includes(host);
 
-    if (!host || !user) {
+    if (!host || !from || (!user && !loopbackRelay)) {
       this.logger.warn('SMTP not configured; email delivery was skipped.');
       return 'NOT_CONFIGURED';
     }
@@ -25,15 +27,12 @@ export class SmtpEmailAdapter implements EmailPort {
       connectionTimeout: 30_000,
       greetingTimeout: 30_000,
       socketTimeout: 60_000,
-      auth: {
-        user,
-        pass: this.config.get<string>('SMTP_PASS') || '',
-      },
+      ...(user ? { auth: { user, pass: this.config.get<string>('SMTP_PASS') || '' } } : {}),
     });
 
     try {
       await transport.sendMail({
-        from: this.config.get<string>('SMTP_FROM') || user,
+        from,
         to: message.to,
         subject: message.subject,
         html: message.html,

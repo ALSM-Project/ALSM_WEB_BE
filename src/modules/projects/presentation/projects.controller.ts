@@ -38,7 +38,7 @@ import {
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
-import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
+import { RequireAnyPermissions, RequirePermissions } from '../../../shared/security/require-permissions.decorator';
 import { PlatformAdminAuthorizationGuard } from '../../admin/presentation/platform-admin-authorization.guard';
 
 @ApiTags('Projects')
@@ -113,6 +113,14 @@ export class ProjectsController {
   }
 
   @Get(':id/assigned-members')
+  @UseGuards(PermissionsGuard)
+  @RequireAnyPermissions(
+    'teams.manage',
+    'resources.assignment.view',
+    'conversions.execute',
+    'meetings.create',
+    'meetings.view',
+  )
   @ApiOperation({
     summary: 'List staff and members assigned tasks for a project',
     description:
@@ -141,6 +149,8 @@ export class ProjectsController {
   }
 
   @Get(':id/allocation')
+  @UseGuards(PermissionsGuard)
+  @RequireAnyPermissions('teams.manage', 'resources.assignment.view', 'conversions.execute')
   @ApiOperation({
     summary: 'Get full project staff allocation overview',
     description: 'Retrieves current assigned staff, team lead, project scale, and capacity metrics.',
@@ -152,6 +162,8 @@ export class ProjectsController {
   }
 
   @Get(':id/eligible-staff')
+  @UseGuards(PermissionsGuard)
+  @RequireAnyPermissions('teams.manage', 'resources.assignment.view')
   @ApiOperation({
     summary: 'List eligible conversion staff with skills and capacity for this project',
   })
@@ -208,6 +220,8 @@ export class ProjectsController {
   }
 
   @Get(':id/allocation-history')
+  @UseGuards(PermissionsGuard)
+  @RequireAnyPermissions('teams.manage', 'resources.assignment.view', 'conversions.execute')
   @ApiOperation({
     summary: 'Get allocation and assignment audit history for a project',
   })
@@ -246,6 +260,8 @@ export class ProjectsController {
   }
 
   @Patch(':id/stage')
+  @UseGuards(PermissionsGuard)
+  @RequireAnyPermissions('teams.manage', 'partner_project.update', 'conversions.execute')
   @ApiOperation({
     summary: 'Advance project along the canonical 9 stages',
   })

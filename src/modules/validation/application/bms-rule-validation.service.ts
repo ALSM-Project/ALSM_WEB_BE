@@ -34,6 +34,7 @@ export interface TsxRawField {
   isDisabled: boolean;
   valueOrText?: string;
   line: number;
+  endLine?: number;
 }
 
 export interface RuleValidationResult {
@@ -64,61 +65,108 @@ export interface RuleValidationResult {
 export class BmsRuleValidationService {
   private readonly logger = new Logger(BmsRuleValidationService.name);
 
+  private parseNumberedLine(rawLine: string, fallbackLine: number): { lineNumber: number; text: string } {
+    const match = rawLine.match(/^(\d+)\s*\|\s?(.*)$/);
+    if (match) {
+      return {
+        lineNumber: parseInt(match[1], 10),
+        text: match[2],
+      };
+    }
+    return { lineNumber: fallbackLine, text: rawLine };
+  }
+
   /**
    * Bóc tách các trường từ mã nguồn BMS (IBM CICS 3270)
    */
   parseBmsFields(content: string): { fields: BmsRawField[]; pfKeys: string[] } {
-    const lines = content.split('\n');
+    const lines = content.split(/\r?\n/);
     const fields: BmsRawField[] = [];
     const pfKeys: string[] = [];
 
     let currentStatement = '';
     let startLine = 1;
+    let joinWithoutSpace = false;
+
+    const extractPfKeys = (text: string): void => {
+      const pfRegex = /\b(ENTER|PF\d{1,2}|F\d{1,2})\s*=\s*([^',*]+)/gi;
+      let pfMatch: RegExpExecArray | null;
+      while ((pfMatch = pfRegex.exec(text)) !== null) {
+        const keyName = pfMatch[1].toUpperCase();
+        const normalizedKey = keyName.startsWith('PF') ? keyName.replace('PF', 'F') : keyName;
+        if (!pfKeys.includes(normalizedKey)) {
+          pfKeys.push(normalizedKey);
+        }
+      }
+    };
+
+    const flushStatement = (): void => {
+      if (!currentStatement) return;
+      if (/\bDFHMDF\b/i.test(currentStatement)) {
+        const parsed = this.parseSingleBmsDfhmdf(currentStatement, startLine);
+        if (parsed) {
+          fields.push(parsed);
+          if (!parsed.isDark) {
+            extractPfKeys(currentStatement);
+          }
+        }
+      } else {
+        extractPfKeys(currentStatement);
+      }
+      currentStatement = '';
+      joinWithoutSpace = false;
+    };
 
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const trimmed = line.trim();
+      const { lineNumber, text } = this.parseNumberedLine(lines[i], i + 1);
+      const trimmed = text.trim();
 
-      if (trimmed.startsWith('*') && !trimmed.includes('DFHM')) {
+      if (!trimmed || (trimmed.startsWith('*') && !trimmed.includes('DFHM'))) {
         continue;
       }
 
       if (currentStatement === '') {
-        startLine = i + 1;
+        startLine = lineNumber;
       }
 
-      currentStatement += ' ' + trimmed;
+      const trimmedRight = text.trimEnd();
+      const hasFixedCol72Cont = text.length >= 72 && text[71] !== ' ';
+      const hasShortXCont = !hasFixedCol72Cont && /,\s+X$/i.test(trimmedRight);
+      const endsWithStarOrDash = trimmed.endsWith('*') || trimmed.endsWith('-');
+      const isContinuation = hasFixedCol72Cont || hasShortXCont || endsWithStarOrDash;
 
-      const isContinuation = trimmed.endsWith('*') || trimmed.endsWith('-');
-      if (!isContinuation) {
-        if (currentStatement.includes('DFHMDF')) {
-          const parsed = this.parseSingleBmsDfhmdf(currentStatement, startLine);
-          if (parsed) {
-            fields.push(parsed);
-          }
+      let chunk: string;
+      let nextJoinWithoutSpace = false;
+      if (hasFixedCol72Cont) {
+        chunk = text.slice(0, 71).trimEnd();
+        nextJoinWithoutSpace = chunk.endsWith('-');
+        if (nextJoinWithoutSpace) {
+          chunk = chunk.slice(0, -1);
         }
-        currentStatement = '';
+      } else if (hasShortXCont) {
+        chunk = trimmedRight.replace(/\s+X$/i, '').trimEnd();
+      } else if (endsWithStarOrDash) {
+        nextJoinWithoutSpace = trimmed.endsWith('-');
+        chunk = trimmed.slice(0, -1);
       } else {
-        currentStatement = currentStatement.slice(0, -1).trim();
+        chunk = trimmedRight;
+      }
+
+      if (currentStatement === '') {
+        currentStatement = chunk.trimStart();
+      } else if (joinWithoutSpace) {
+        currentStatement += chunk.trimStart();
+      } else {
+        currentStatement += ' ' + chunk.trim();
+      }
+      joinWithoutSpace = nextJoinWithoutSpace;
+
+      if (!isContinuation) {
+        flushStatement();
       }
     }
 
-    if (currentStatement.includes('DFHMDF')) {
-      const parsed = this.parseSingleBmsDfhmdf(currentStatement, startLine);
-      if (parsed) {
-        fields.push(parsed);
-      }
-    }
-
-    const pfRegex = /\b(ENTER|PF\d{1,2}|F\d{1,2})\s*=\s*([^',*]+)/gi;
-    let pfMatch: RegExpExecArray | null;
-    while ((pfMatch = pfRegex.exec(content)) !== null) {
-      const keyName = pfMatch[1].toUpperCase();
-      const normalizedKey = keyName.startsWith('PF') ? keyName.replace('PF', 'F') : keyName;
-      if (!pfKeys.includes(normalizedKey)) {
-        pfKeys.push(normalizedKey);
-      }
-    }
+    flushStatement();
 
     return { fields, pfKeys };
   }
@@ -148,8 +196,8 @@ export class BmsRuleValidationService {
     const isProtected = attrbTokens.includes('PROT') || attrbTokens.includes('ASKIP');
     const isUnprotected = attrbTokens.includes('UNPROT');
 
-    const initialMatch = trimmedStatement.match(/INITIAL=\s*'([^']*)'/i);
-    const initial = initialMatch ? initialMatch[1] : undefined;
+    const initialMatch = trimmedStatement.match(/INITIAL=\s*'((?:[^']|'')*)'/i);
+    const initial = initialMatch ? initialMatch[1].replace(/''/g, "'") : undefined;
 
     return {
       name: name || `LABEL_${row}_${col}`,
@@ -195,7 +243,8 @@ export class BmsRuleValidationService {
     let lastField: BmsRawField | null = null;
 
     for (let i = 0; i < lines.length; i++) {
-      const rawLine = lines[i];
+      const parsedLine = this.parseNumberedLine(lines[i], i + 1);
+      const rawLine = parsedLine.text;
       const trimmed = rawLine.trim();
 
       // Bỏ qua dòng trống hoặc comment (A* hoặc * ở cột 7)
@@ -250,7 +299,7 @@ export class BmsRuleValidationService {
           isProtected,
           isUnprotected,
           rawStatement: trimmed,
-          line: i + 1,
+          line: parsedLine.lineNumber,
         };
         fields.push(newField);
         lastField = newField;
@@ -280,7 +329,7 @@ export class BmsRuleValidationService {
           isProtected: true,
           isUnprotected: false,
           rawStatement: trimmed,
-          line: i + 1,
+          line: parsedLine.lineNumber,
         };
         fields.push(newField);
         lastField = newField;
@@ -295,7 +344,8 @@ export class BmsRuleValidationService {
    * Bóc tách các thẻ và thuộc tính từ file React TSX (hỗ trợ cả output từ bms2react và dspf2react)
    */
   parseTsxFields(content: string): { fields: TsxRawField[]; pfKeys: string[] } {
-    const lines = content.split('\n');
+    const rawLines = content.split(/\r?\n/);
+    const parsedLines = rawLines.map((raw, idx) => this.parseNumberedLine(raw, idx + 1));
     const fields: TsxRawField[] = [];
     const pfKeys: string[] = [];
 
@@ -313,8 +363,8 @@ export class BmsRuleValidationService {
     let currentGridRow: number | undefined;
     let currentGridCol: number | undefined;
 
-    for (let i = 0; i < lines.length; i++) {
-      const lineStr = lines[i];
+    for (let i = 0; i < parsedLines.length; i++) {
+      const { lineNumber, text: lineStr } = parsedLines[i];
 
       // Track thẻ bao <GridItem col={col} row={row}> (từ dspf2react.py)
       const gridItemMatch =
@@ -334,9 +384,9 @@ export class BmsRuleValidationService {
       if (/<input\b|<Input\b/i.test(lineStr)) {
         let elementStr = lineStr;
         let endIdx = i;
-        while (!elementStr.includes('/>') && !elementStr.includes('>') && endIdx < lines.length - 1) {
+        while (!elementStr.includes('/>') && !elementStr.includes('>') && endIdx < parsedLines.length - 1) {
           endIdx++;
-          elementStr += ' ' + lines[endIdx];
+          elementStr += ' ' + parsedLines[endIdx].text;
         }
 
         const idMatch = elementStr.match(/\bid=["']([^"']+)["']/i);
@@ -367,26 +417,45 @@ export class BmsRuleValidationService {
           inputMode: inputModeMatch ? inputModeMatch[1].toLowerCase() : undefined,
           isReadOnly,
           isDisabled,
-          line: i + 1,
+          line: lineNumber,
+          endLine: parsedLines[endIdx].lineNumber,
         });
       } else if (/<span\b|<p\b|<label\b/i.test(lineStr)) {
-        const gridRowMatch = lineStr.match(/gridRow:\s*(\d+)/i);
-        const gridColMatch = lineStr.match(/gridColumn:\s*['"]?(\d+)(?:\s*\/\s*span\s*(\d+))?['"]?/i);
+        let elementStr = lineStr;
+        let endIdx = i;
+        const closeTag = /<span\b/i.test(lineStr)
+          ? '</span>'
+          : /<label\b/i.test(lineStr)
+            ? '</label>'
+            : '</p>';
+        while (
+          !elementStr.includes(closeTag) &&
+          !elementStr.includes('/>') &&
+          endIdx < parsedLines.length - 1 &&
+          endIdx - i < 8
+        ) {
+          endIdx++;
+          elementStr += ' ' + parsedLines[endIdx].text;
+        }
+
+        const gridRowMatch = elementStr.match(/gridRow:\s*(\d+)/i);
+        const gridColMatch = elementStr.match(/gridColumn:\s*['"]?(\d+)(?:\s*\/\s*span\s*(\d+))?['"]?/i);
         const row = gridRowMatch ? parseInt(gridRowMatch[1], 10) : currentGridRow;
         const col = gridColMatch ? parseInt(gridColMatch[1], 10) : currentGridCol;
 
-        const idMatch = lineStr.match(/\bid=["']([^"']+)["']/i);
+        const idMatch = elementStr.match(/\bid=["']([^"']+)["']/i);
 
         fields.push({
           id: idMatch ? idMatch[1] : undefined,
-          tag: lineStr.includes('<span') ? 'span' : lineStr.includes('<label') ? 'label' : 'p',
+          tag: /<span\b/i.test(lineStr) ? 'span' : /<label\b/i.test(lineStr) ? 'label' : 'p',
           gridRow: row,
           gridCol: col,
           colSpan: gridColMatch && gridColMatch[2] ? parseInt(gridColMatch[2], 10) : undefined,
           isReadOnly: true,
           isDisabled: false,
-          valueOrText: lineStr.trim(),
-          line: i + 1,
+          valueOrText: elementStr.trim(),
+          line: lineNumber,
+          endLine: parsedLines[endIdx].lineNumber,
         });
       }
     }
@@ -415,6 +484,7 @@ export class BmsRuleValidationService {
 
     const tsx = this.parseTsxFields(targetFile.content);
     const tsxInputs = tsx.fields.filter((f) => f.tag === 'input');
+    const jsxBody = this.extractJsxBody(targetFile.content);
     const techLabel = isDspf ? 'DSPF' : 'BMS';
 
     // 1. Kiểm tra từng trường legacy
@@ -432,7 +502,8 @@ export class BmsRuleValidationService {
 
       // RULE 1: MISSING_FIELD (Nếu là trường input tương tác nhưng không tìm thấy trong TSX)
       if (legacyField.isUnprotected && !legacyField.name.startsWith('LABEL_')) {
-        if (!matchingInput) {
+        if (!matchingInput && !this.isRenderedInTable(legacyField.name, jsxBody)) {
+          const insertionLine = this.findJsxInsertionLine(tsx.fields, legacyField.row);
           findings.push({
             category: BmsValidationCategory.MISSING_FIELD,
             severity: ValidationFindingSeverity.CRITICAL,
@@ -444,13 +515,59 @@ export class BmsRuleValidationService {
             },
             targetLocation: {
               file: targetFile.path,
-              startLine: 1,
-              endLine: 1,
+              startLine: insertionLine,
+              endLine: insertionLine,
             },
             explanation: `Legacy ${techLabel} field '${legacyField.name}' (row=${legacyField.row}, col=${legacyField.col}, length=${legacyField.length}) is an interactive input but was omitted in React component.`,
             suggestion: `<input style={{ gridRow: ${legacyField.row}, gridColumn: '${legacyField.col} / span ${legacyField.length}' }} id="${legacyField.name.toLowerCase()}" name="${legacyField.name.toLowerCase()}" type="${legacyField.isDark ? 'password' : 'text'}" ${legacyField.isNumeric ? 'inputMode="numeric" ' : ''}maxLength={${legacyField.length}} />`,
             expectedBehavior: `Interactive input field '${legacyField.name}' rendered at row ${legacyField.row}, col ${legacyField.col}.`,
             actualBehavior: 'Field is completely missing from React TSX output.',
+            confidence: 1.0,
+          });
+          continue;
+        }
+      }
+
+      // RULE 1B: MISSING_FIELD cho các thẻ <span> / <label> hiển thị hữu hình trong BMS bị xóa
+      if (
+        !isDspf &&
+        !legacyField.isDark &&
+        !legacyField.isUnprotected &&
+        !matchingInput &&
+        !this.isDecorativeBmsLiteral(legacyField.initial) &&
+        !(
+          legacyField.name.startsWith('LABEL_') &&
+          this.isPfKeyLegendCovered(legacyField.initial, tsx.pfKeys)
+        )
+      ) {
+        const rendered = this.isBmsDisplayFieldRendered(legacyField, tsx.fields, jsxBody);
+        if (!rendered) {
+          const insertionLine = this.findJsxInsertionLine(tsx.fields, legacyField.row);
+          const escapedLiteral = (legacyField.initial ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          const innerExpr =
+            legacyField.initial !== undefined
+              ? `{'${escapedLiteral}'}`
+              : `{receivedData.${legacyField.name.toLowerCase()} ?? ''}`;
+          const desc =
+            legacyField.initial !== undefined ? `'${legacyField.initial}'` : legacyField.name;
+          findings.push({
+            category: BmsValidationCategory.MISSING_FIELD,
+            severity: ValidationFindingSeverity.HIGH,
+            fieldName: legacyField.name,
+            sourceLocation: {
+              file: sourceFile.path,
+              startLine: legacyField.line,
+              endLine: legacyField.line,
+            },
+            targetLocation: {
+              file: targetFile.path,
+              startLine: insertionLine,
+              endLine: insertionLine,
+            },
+            explanation: `Legacy BMS display element ${desc} (row=${legacyField.row}, col=${legacyField.col}, length=${legacyField.length}) was omitted or deleted from React JSX.`,
+            suggestion: `\`<span style={{ gridRow: ${legacyField.row}, gridColumn: '${legacyField.col} / span ${legacyField.length}' }} className="whitespace-pre text-slate-200">${innerExpr}</span>\``,
+            expectedBehavior: `Display element ${desc} rendered at row ${legacyField.row}, col ${legacyField.col}.`,
+            actualBehavior: 'Matching <span>/<label> element is missing from React JSX.',
             confidence: 1.0,
           });
           continue;
@@ -613,5 +730,75 @@ export class BmsRuleValidationService {
     }
 
     return { findings, ambiguousItems };
+  }
+
+  private extractJsxBody(content: string): string {
+    const clean = content
+      .split(/\r?\n/)
+      .map((line, idx) => this.parseNumberedLine(line, idx + 1).text)
+      .join('\n');
+    const returnMatch = clean.match(/\breturn\s*\(/);
+    return returnMatch && returnMatch.index !== undefined
+      ? clean.slice(returnMatch.index)
+      : clean;
+  }
+
+  private isDecorativeBmsLiteral(initial?: string): boolean {
+    if (initial === undefined) return false;
+    return /^[\s*\-_=.]+$/.test(initial);
+  }
+
+  private isPfKeyLegendCovered(initial: string | undefined, tsxPfKeys: string[]): boolean {
+    if (!initial) return false;
+    const keys: string[] = [];
+    const pfRegex = /\b(ENTER|PF\d{1,2}|F\d{1,2})\s*=/gi;
+    let m: RegExpExecArray | null;
+    while ((m = pfRegex.exec(initial)) !== null) {
+      const k = m[1].toUpperCase();
+      keys.push(k.startsWith('PF') ? k.replace('PF', 'F') : k);
+    }
+    return keys.length > 0 && keys.every((k) => tsxPfKeys.includes(k));
+  }
+
+  private isBmsDisplayFieldRendered(
+    field: BmsRawField,
+    tsxFields: TsxRawField[],
+    jsxBody: string,
+  ): boolean {
+    if (tsxFields.some((t) => t.gridRow === field.row && t.gridCol === field.col)) {
+      return true;
+    }
+    if (!field.name.startsWith('LABEL_')) {
+      const lower = field.name.toLowerCase();
+      if (tsxFields.some((t) => t.id?.toLowerCase() === lower)) {
+        return true;
+      }
+      if (
+        new RegExp(`\\breceivedData\\.${lower}\\b|\\b${lower}Rows\\b`, 'i').test(jsxBody)
+      ) {
+        return true;
+      }
+      if (/<table\b/i.test(jsxBody)) {
+        const stem = lower.replace(/\d+$/, '');
+        if (stem.length >= 2 && new RegExp(`\\b${stem}\\b`, 'i').test(jsxBody)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private isRenderedInTable(fieldName: string, jsxBody: string): boolean {
+    if (!/<table\b/i.test(jsxBody)) return false;
+    const stem = fieldName.toLowerCase().replace(/\d+$/, '');
+    return stem.length >= 2 && new RegExp(`\\b${stem}(?:rows)?\\b`, 'i').test(jsxBody);
+  }
+
+  private findJsxInsertionLine(tsxFields: TsxRawField[], targetRow: number): number {
+    const positioned = tsxFields.filter((f) => f.gridRow !== undefined);
+    const before = positioned.filter((f) => (f.gridRow ?? 0) <= targetRow);
+    const anchor = before.length > 0 ? before[before.length - 1] : positioned[0] ?? tsxFields[0];
+    if (!anchor) return 1;
+    return anchor.endLine ?? anchor.line;
   }
 }

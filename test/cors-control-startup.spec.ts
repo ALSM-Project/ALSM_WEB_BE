@@ -31,7 +31,10 @@ function startup(name: string, mode = 'joi'): Startup {
       env: environment,
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 30000,
+      // Each child boots Nest through ts-node with full type-checking (Mongoose needs the
+      // decorator metadata it emits). Alone that takes ~10s, but under the full --runInBand
+      // suite it exceeded 30s, so allow generous headroom.
+      timeout: 120000,
     },
   );
   const marker = output.split(/\r?\n/).find((line) => line.startsWith('CORS_STARTUP_RESULT '));
@@ -40,7 +43,7 @@ function startup(name: string, mode = 'joi'): Startup {
 }
 
 describe('CORS control validation before production bootstrap listen (real Nest child processes)', () => {
-  jest.setTimeout(40000);
+  jest.setTimeout(150000);
   it('starts a real loopback HTTP server for valid whitespace/case/default-port/IDN configuration', () => {
     const result = startup('valid');
     expect(result).toMatchObject({

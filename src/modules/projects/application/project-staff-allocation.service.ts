@@ -1,9 +1,10 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { RbacService } from '../../rbac/application/rbac.service';
 import { MailService } from '../../../shared/mail/mail.service';
 import { WorkforceService } from '../../workforce/application/workforce.service';
 import { PROJECT_REPOSITORY, ProjectRecord, ProjectRepository } from '../domain/project.types';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export const PROJECT_STAFF_ALLOCATED = 'PROJECT_STAFF_ALLOCATED';
 export const PROJECT_STAFF_REMOVED = 'PROJECT_STAFF_REMOVED';
@@ -91,6 +92,7 @@ export class ProjectStaffAllocationService {
     private readonly rbac: RbacService,
     private readonly mail: MailService,
     private readonly workforce: WorkforceService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   private getSkillsForUser(userId: string, index: number): string[] {
@@ -330,6 +332,24 @@ export class ProjectStaffAllocationService {
     } catch {
       // Notification failure must not corrupt the completed transfer
     }
+    if (this.notifications) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [staff.id],
+          type: 'PROJECT_MEMBER_ADDED',
+          category: 'PROJECT',
+          organizationId: updated.organizationId,
+          actorId: actorUserId,
+          title: 'Assigned to Modernization Project',
+          message: `You were assigned to project "${updated.name}" by ${actorName}.`,
+          resourceType: 'PROJECT',
+          resourceId: updated.id,
+          actionUrl: `/partners/projects/${updated.id}/workspace`,
+          eventKey: `project-staff-add-${updated.id}-${staff.id}-${Date.now()}`,
+          metadata: { projectName: updated.name },
+        })
+        .catch(() => {});
+    }
     return updated;
   }
 
@@ -376,6 +396,25 @@ export class ProjectStaffAllocationService {
         ...(cleanReason ? { reason: cleanReason } : {}),
       },
     });
+
+    if (this.notifications && (previousStaffId || staffId)) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [previousStaffId || staffId],
+          type: 'PROJECT_MEMBER_REMOVED',
+          category: 'PROJECT',
+          organizationId: updated.organizationId,
+          actorId: actorUserId,
+          title: 'Removed from Project Allocation',
+          message: `You were removed from project "${updated.name}".${cleanReason ? ` Reason: ${cleanReason}` : ''}`,
+          resourceType: 'PROJECT',
+          resourceId: updated.id,
+          actionUrl: '/partners/projects',
+          eventKey: `project-staff-remove-${updated.id}-${previousStaffId || staffId}-${Date.now()}`,
+          metadata: { projectName: updated.name },
+        })
+        .catch(() => {});
+    }
 
     return updated;
   }

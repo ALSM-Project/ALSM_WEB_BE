@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   RESOURCE_TRANSFER_REQUEST_REPOSITORY,
@@ -27,6 +28,7 @@ import {
   CreateTransferRequestDto,
   RejectTransferRequestDto,
 } from '../presentation/resource-transfer-request.dto';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export const RESOURCE_TRANSFER_APPROVED = 'RESOURCE_TRANSFER_APPROVED';
 export const RESOURCE_TRANSFER_REJECTED = 'RESOURCE_TRANSFER_REJECTED';
@@ -42,6 +44,8 @@ export class ResourceTransferApprovalService {
     private readonly rbac: RbacService,
     @Inject(AUDIT_REPOSITORY)
     private readonly audit: AuditRepository,
+    @Optional()
+    private readonly notifications?: NotificationsService,
   ) {}
 
   /**
@@ -80,10 +84,10 @@ export class ResourceTransferApprovalService {
         message: 'The selected target staff member does not exist',
       });
     }
-    if (targetStaff.isLocked) {
+    if (targetStaff.isLocked || (targetStaff as { isActive?: boolean }).isActive === false) {
       throw new BadRequestException({
         code: 'STAFF_NOT_ACTIVE',
-        message: 'A locked staff member cannot be assigned a project',
+        message: 'A locked or inactive staff member cannot be assigned a project',
       });
     }
     if (!this.isConversionStaff(targetStaff.roles)) {
@@ -228,8 +232,8 @@ export class ResourceTransferApprovalService {
     if (!targetStaff) {
       validationErrors.push('The proposed target staff member no longer exists');
     } else {
-      if (targetStaff.isLocked) {
-        validationErrors.push('The proposed target staff member is locked');
+      if (targetStaff.isLocked || (targetStaff as { isActive?: boolean }).isActive === false) {
+        validationErrors.push('The proposed target staff member is locked or deactivated');
       }
       if (!this.isConversionStaff(targetStaff.roles)) {
         validationErrors.push('The proposed target staff member no longer has the Conversion Staff role');
@@ -318,10 +322,27 @@ export class ResourceTransferApprovalService {
         message: 'The proposed target staff member no longer exists',
       });
     }
-    if (targetStaff.isLocked) {
+    if (targetStaff.isLocked || (targetStaff as { isActive?: boolean }).isActive === false) {
       throw new BadRequestException({
         code: 'STAFF_NOT_ACTIVE',
-        message: 'The proposed target staff member is locked',
+        message: 'The proposed target staff member is locked or deactivated',
+      });
+    }
+    const liveProject = await this.findProject(request.projectId);
+    if (!liveProject) {
+      throw new NotFoundException({
+        code: 'PROJECT_NOT_FOUND',
+        message: 'The associated project no longer exists',
+      });
+    }
+    if (
+      request.currentAssigneeId &&
+      liveProject.assignedStaffId &&
+      liveProject.assignedStaffId !== request.currentAssigneeId
+    ) {
+      throw new BadRequestException({
+        code: 'PROJECT_ASSIGNEE_CHANGED',
+        message: 'Project ownership has changed since this transfer request was created',
       });
     }
     if (!this.isConversionStaff(targetStaff.roles)) {
@@ -376,6 +397,25 @@ export class ResourceTransferApprovalService {
         reviewNote,
       },
     });
+
+    if (this.notifications && request.requestedById) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [request.requestedById],
+          type: 'RESOURCE_TRANSFER_APPROVED',
+          category: 'PROJECT',
+          organizationId: request.organizationId,
+          actorId: actorUserId,
+          title: 'Project Transfer Approved',
+          message: `Your transfer request for project "${updatedProject.name}" was approved by ${approverName}.`,
+          resourceType: 'PROJECT',
+          resourceId: request.projectId,
+          actionUrl: `/partners/projects/${request.projectId}/workspace`,
+          eventKey: `transfer-approved-${request.id}`,
+          metadata: { projectName: updatedProject.name, requestId: request.id },
+        })
+        .catch(() => {});
+    }
 
     return {
       success: true,
@@ -457,6 +497,25 @@ export class ResourceTransferApprovalService {
         rejectionReason,
       },
     });
+
+    if (this.notifications && request.requestedById) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [request.requestedById],
+          type: 'RESOURCE_TRANSFER_REJECTED',
+          category: 'PROJECT',
+          organizationId: request.organizationId,
+          actorId: actorUserId,
+          title: 'Project Transfer Rejected',
+          message: `Your transfer request was declined by ${approverName}: ${rejectionReason}`,
+          resourceType: 'PROJECT',
+          resourceId: request.projectId,
+          actionUrl: '/team-lead/projects',
+          eventKey: `transfer-rejected-${request.id}`,
+          metadata: { requestId: request.id },
+        })
+        .catch(() => {});
+    }
 
     return {
       success: true,

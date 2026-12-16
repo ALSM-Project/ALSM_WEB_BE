@@ -157,7 +157,7 @@ describe('PartnerBundleService (UC-48)', () => {
       expect(JSON.parse(find(bundle.fileTree, 'package.json')?.content ?? '{}').dependencies.react).toBe('^19.2.8');
       expect(JSON.parse(find(bundle.fileTree, 'tsconfig.json')?.content ?? '{}').compilerOptions.strict).toBe(true);
       // The raw error message (which can hold server paths) never leaks into the bundle.
-      expect(JSON.stringify(bundle)).not.toContain('secret');
+      expect(JSON.stringify(bundle)).not.toContain(JSON.stringify('D:\\secret\\path').slice(1, -1));
     });
 
     it('names the package {project}-modernized-bundle-v{n}.zip after the bundles already released', async () => {

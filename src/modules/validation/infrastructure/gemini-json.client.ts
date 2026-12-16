@@ -1,8 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { withAiResponseMetadata } from '../domain/ai-response-metadata';
 import { AiProviderDiagnostics } from '../domain/ai-provider-diagnostics';
 import { AiValidatorError } from '../domain/ai-validator.error';
+import { AiOutboundAccountingService, captureAiUsage, isAiOutboundControlError } from './ai-outbound-accounting.service';
 import {
   geminiBackoffMs,
   geminiRateLimitScope,
@@ -33,7 +34,10 @@ interface RetryableFailure {
 export class GeminiJsonClient {
   private startQueue: Promise<void> = Promise.resolve();
   private lastStartedAt: number | undefined;
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    @Optional() private readonly accounting?: AiOutboundAccountingService,
+  ) {}
   async generateJson<T = unknown>(
     model: string,
     body: Record<string, unknown>,
@@ -95,6 +99,7 @@ export class GeminiJsonClient {
       try {
         return { ...(await this.pacedRequest(model, body)), attempts: attempt + 1 };
       } catch (error) {
+        if (isAiOutboundControlError(error)) throw error;
         const failure = this.classifyFailure(error);
         lastFailure = failure;
         const wait = failure.retryAfterMs ?? geminiBackoffMs(attempt);
@@ -136,7 +141,7 @@ export class GeminiJsonClient {
       body: JSON.stringify(body),
     };
     const timeoutMs = this.config.getOrThrow<number>('AI_TIMEOUT_MS');
-    if (interval === 0) return this.requestOnce(endpoint, init, timeoutMs, false);
+    if (interval === 0) return this.requestOnce(model, endpoint, init, timeoutMs, false);
     // Serialize starts, not responses. Record the actual start after waiting, so an
     // event-loop stall cannot collapse reserved future slots into a burst.
     const start = this.startQueue.then(async () => {
@@ -147,7 +152,7 @@ export class GeminiJsonClient {
           wait = interval - (performance.now() - this.lastStartedAt);
         }
       }
-      return { response: this.requestOnce(endpoint, init, timeoutMs, true) };
+      return { response: this.requestOnce(model, endpoint, init, timeoutMs, true) };
     });
     this.startQueue = start.then(
       () => undefined,
@@ -157,6 +162,7 @@ export class GeminiJsonClient {
   }
 
   private async requestOnce(
+    model: string,
     endpoint: string,
     init: RequestInit,
     timeoutMs: number,
@@ -171,7 +177,10 @@ export class GeminiJsonClient {
     try {
       // Preparation is complete: no await or serialization between timestamp and fetch.
       if (paced) this.lastStartedAt = performance.now();
-      const response = await fetch(endpoint, init);
+      const response = this.accounting
+        ? await this.accounting.send('gemini', model, init, async (approved, capture) =>
+          captureAiUsage(await fetch(endpoint, approved), capture))
+        : await fetch(endpoint, init);
       httpStatus = response.status;
       if (!response.ok) {
         const failure = this.httpFailure(response.status);
@@ -210,6 +219,7 @@ export class GeminiJsonClient {
         } satisfies RetryableFailure;
       }
     } catch (error) {
+      if (isAiOutboundControlError(error)) throw error;
       if (controller.signal.aborted) {
         throw {
           error: new AiValidatorError('AI_PROVIDER_TIMEOUT', 'AI provider request timed out'),

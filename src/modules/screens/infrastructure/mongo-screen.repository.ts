@@ -3,6 +3,8 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Screen, ScreenDocument } from './screen.schema';
 import {
+  BulkScreenUpsertInput,
+  BulkScreenUpsertResult,
   ScreenDependencyDiagnostics,
   ScreenRecord,
   ScreenRepository,
@@ -14,9 +16,11 @@ export class MongoScreenRepository implements ScreenRepository {
   constructor(@InjectModel(Screen.name) private readonly model: Model<Screen>) {}
 
   async create(input: Omit<ScreenRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<ScreenRecord> {
+    const normalizedName = input.normalizedName || input.name.trim().toLowerCase();
     return this.map(
       await this.model.create({
         ...input,
+        normalizedName,
         organizationId: new Types.ObjectId(input.organizationId),
         projectId: new Types.ObjectId(input.projectId),
         createdBy: new Types.ObjectId(input.createdBy),
@@ -24,9 +28,95 @@ export class MongoScreenRepository implements ScreenRepository {
     );
   }
 
+  async bulkUpsertForUpload(inputs: BulkScreenUpsertInput[]): Promise<BulkScreenUpsertResult> {
+    if (inputs.length === 0) {
+      return { screens: [], createdCount: 0, failedNames: [] };
+    }
+    const projectId = new Types.ObjectId(inputs[0].projectId);
+    const organizationId = new Types.ObjectId(inputs[0].organizationId);
+    const normalizedNames = inputs.map((i) => i.name.trim().toLowerCase());
+
+    const ops = inputs.map((item) => {
+      const norm = item.name.trim().toLowerCase();
+      return {
+        updateOne: {
+          filter: {
+            projectId: new Types.ObjectId(item.projectId),
+            normalizedName: norm,
+          },
+          update: {
+            $setOnInsert: {
+              organizationId: new Types.ObjectId(item.organizationId),
+              projectId: new Types.ObjectId(item.projectId),
+              name: item.name,
+              normalizedName: norm,
+              sourceType: item.sourceType,
+              status: ScreenStatus.READY,
+              inputReference: item.inputReference,
+              sizeBytes: item.sizeBytes,
+              createdBy: new Types.ObjectId(item.createdBy),
+              ...(item.clientFileId ? { clientFileId: item.clientFileId } : {}),
+              ...(item.uploadSessionId ? { uploadSessionId: item.uploadSessionId } : {}),
+            },
+          },
+          upsert: true,
+        },
+      };
+    });
+
+    let createdCount = 0;
+    const failedNames: { name: string; reason: string }[] = [];
+    try {
+      const result = await this.model.bulkWrite(ops, { ordered: false });
+      createdCount = result.upsertedCount ?? 0;
+    } catch (error: any) {
+      createdCount = error?.result?.nUpserted ?? error?.result?.upsertedCount ?? 0;
+      const writeErrors = Array.isArray(error?.writeErrors) ? error.writeErrors : [];
+      for (const we of writeErrors) {
+        const idx = typeof we?.index === 'number' ? we.index : -1;
+        const failedItem = idx >= 0 ? inputs[idx] : undefined;
+        // Duplicate key (11000) under concurrent upload means the record already exists; ignore it.
+        if (we?.code !== 11000 && failedItem) {
+          failedNames.push({
+            name: failedItem.name,
+            reason: we?.errmsg || 'Database write failed',
+          });
+        }
+      }
+      if (writeErrors.length === 0) {
+        throw error;
+      }
+    }
+
+    const docs = await this.model
+      .find({
+        projectId,
+        organizationId,
+        normalizedName: { $in: normalizedNames },
+      })
+      .exec();
+
+    return {
+      screens: docs.map((doc) => this.map(doc)),
+      createdCount,
+      failedNames,
+    };
+  }
+
   async findById(id: string, organizationId?: string): Promise<ScreenRecord | null> {
     const filter: any = { _id: id }; if (organizationId) filter.organizationId = organizationId; const doc = await this.model.findOne(filter).exec();
     return doc ? this.map(doc) : null;
+  }
+
+  async findByProjectIds(
+    ids: string[],
+    projectId: string,
+    organizationId: string,
+  ): Promise<ScreenRecord[]> {
+    const valid = ids.filter((id) => /^[a-f\d]{24}$/i.test(id));
+    if (!valid.length) return [];
+    const docs = await this.model.find({ _id: { $in: valid }, projectId, organizationId }).exec();
+    return docs.map((doc) => this.map(doc));
   }
 
   async listByProject(projectId: string, organizationId: string): Promise<ScreenRecord[]> {
@@ -69,6 +159,25 @@ export class MongoScreenRepository implements ScreenRepository {
         },
       )
       .exec();
+  }
+
+  async bulkUpdateDependencyDiagnostics(
+    updates: Array<{ id: string; organizationId: string; diagnostics: ScreenDependencyDiagnostics }>,
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    const ops = updates.map((item) => ({
+      updateOne: {
+        filter: { _id: item.id, organizationId: item.organizationId },
+        update: {
+          $set: {
+            dependencyStatus: item.diagnostics.status,
+            dependencies: item.diagnostics.dependencies,
+            dependencyAnalyzedAt: item.diagnostics.analyzedAt,
+          },
+        },
+      },
+    }));
+    await this.model.bulkWrite(ops, { ordered: false });
   }
 
   async delete(id: string): Promise<void> {

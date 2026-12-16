@@ -9,9 +9,12 @@ import {
 } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { timingSafeEqual } from 'node:crypto';
 import { ModuleRef } from '@nestjs/core';
 import { generateCleanBankQrDataUrl } from '../../../shared/utils/bank-qr.helper';
 import { EnterpriseContractService } from '../../crm/application/enterprise-contract.service';
+import { ContractBillingService, containsScheduledReference } from '../../crm/application/contract-billing.service';
+import { NotificationsService } from '../../notifications/notifications.service';
 import { ConfigService } from '@nestjs/config';
 import { CassoTransaction, PaymentStatus, PlanTier } from '../domain/billing.types';
 import { BillingService } from './billing.service';
@@ -55,8 +58,8 @@ export class PaymentService implements OnModuleInit {
     private readonly billingService: BillingService,
     private readonly configService: ConfigService,
     private readonly moduleRef: ModuleRef,
-    @Optional()
-    private readonly bankAccounts?: BankAccountService,
+    @Optional() private readonly contractBilling?: ContractBillingService,
+    @Optional() private readonly bankAccounts?: BankAccountService,
   ) {}
 
   recordWebhookLog(logEntry: any) {
@@ -88,14 +91,16 @@ export class PaymentService implements OnModuleInit {
 
   async onModuleInit() {
 
-    // ─── START AUTOMATIC CASSO BANK TRANSACTION SYNC (Every 1 minute = 60000ms) ───
+    // ─── START AUTOMATIC CASSO BANK TRANSACTION SYNC ───
     const cassoKey = this.configService.get<string>('CASSO_API_KEY');
     if (cassoKey) {
       setTimeout(() => this.syncCassoTransactions().catch(() => {}), 1000);
 
+      // Each tick only calls Casso while an invoice awaits payment (otherwise just a cheap
+      // Mongo count), so a short period keeps QR payments fast without idle API traffic.
       this.syncIntervalTimer = setInterval(() => {
         this.syncCassoTransactions().catch(() => {});
-      }, 60000);
+      }, this.cassoSyncIntervalMs());
     } else {
       this.logger.warn('CASSO_API_KEY not configured. Background auto-sync is disabled.');
     }
@@ -112,9 +117,9 @@ export class PaymentService implements OnModuleInit {
       return { synced: 0, matched: 0, reason: 'BANK_CONFIRMATION_REQUIRED' };
     }
 
-    // Throttle calls to minimum 15 seconds unless forced
+    // Throttle Casso API calls (checkout pages poll every few seconds) unless forced
     const now = Date.now();
-    if (!force && now - this.lastSyncTimestamp < 15000) {
+    if (!force && now - this.lastSyncTimestamp < this.cassoSyncMinGapMs()) {
       return { synced: 0, matched: 0, throttled: true };
     }
 
@@ -123,7 +128,7 @@ export class PaymentService implements OnModuleInit {
       const enterpriseContractService = this.moduleRef.get(EnterpriseContractService, { strict: false });
       if (enterpriseContractService && enterpriseContractService['invoicesCol']) {
         const pendingCount = await enterpriseContractService['invoicesCol'].countDocuments({
-          status: { $in: ['ISSUED', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] },
+          status: { $in: ['ISSUED', 'PARTIALLY_PAID', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] },
         });
         if (pendingCount === 0) {
           return { synced: 0, matched: 0, skipped: true, reason: 'NO_PENDING_INVOICES' };
@@ -162,6 +167,8 @@ export class PaymentService implements OnModuleInit {
             amount: r.amount,
             description: r.description,
             when: r.when,
+            accountNumber: r.accountNumber,
+            currency: r.currency,
             bank_sub_acc_id: r.bank_sub_acc_id,
             subAccId: r.subAccId,
             corresponsiveName: r.corresponsiveName,
@@ -188,6 +195,16 @@ export class PaymentService implements OnModuleInit {
   }
 
   // ─── Bank Config Get / Update ─────────────────────────────
+
+  /** Background sync period (default 5s). */
+  private cassoSyncIntervalMs(): number {
+    return Number(this.configService.get('CASSO_SYNC_INTERVAL_MS')) || 5000;
+  }
+
+  /** Minimum gap between two Casso API calls (default 3s). */
+  private cassoSyncMinGapMs(): number {
+    return Number(this.configService.get('CASSO_SYNC_MIN_GAP_MS')) || 3000;
+  }
 
   private async requireApprovedBank() { // 72 hours expiry (bỏ giới hạn 15 phút)
     const bank = await resolveApprovedBankConfig(this.bankConfigRepo, this.bankAccounts);
@@ -229,18 +246,16 @@ export class PaymentService implements OnModuleInit {
   // ─── Casso Webhook Validation ─────────────────────────────
 
   validateCassoWebhook(authHeader?: string, secureToken?: string, _isTestCall = false): boolean {
-    const expectedKey = this.configService.get<string>('CASSO_API_KEY');
+    const expectedKey = this.configService.get<string>('CASSO_WEBHOOK_TOKEN') || this.configService.get<string>('CASSO_API_KEY');
     if (!expectedKey) return false; // dev mode default
 
     const candidate = (secureToken || authHeader || '').replace(/^Apikey\s+/i, '').trim();
     const cleanExpected = expectedKey.replace(/[\r\n\s]/g, '').trim();
     const cleanCandidate = candidate.replace(/[\r\n\s]/g, '').trim();
 
-    if (cleanCandidate && cleanCandidate === cleanExpected) {
-      return true;
-    }
-
-    return false;
+    const expected = Buffer.from(cleanExpected);
+    const received = Buffer.from(cleanCandidate);
+    return expected.length > 0 && received.length === expected.length && timingSafeEqual(expected, received);
   }
 
   // ─── VietQR Payment Order Creation ────────────────────────
@@ -253,6 +268,7 @@ export class PaymentService implements OnModuleInit {
     subscriptionId?: string,
     invoiceId?: string,
   ) {
+    await this.contractBilling?.assertLegacyInvoice(invoiceId);
     const randomSuffix = Math.floor(1000 + Math.random() * 9000);
     const referenceCode = `ALSM${randomSuffix}`;
 
@@ -304,9 +320,12 @@ export class PaymentService implements OnModuleInit {
 
   // ─── Check Payment Status (Polling Endpoint) ──────────────
 
-  async getPaymentStatus(paymentId: string) {
+  async getPaymentStatus(paymentId: string, actorUserId?: string, isPlatformAdmin = false) {
     const payment = await this.paymentRepo.findById(paymentId);
     if (!payment) throw new NotFoundException('Payment not found');
+    if (actorUserId && !isPlatformAdmin && String(payment.userId) !== actorUserId) {
+      throw new ForbiddenException('You are not authorized to inspect this payment');
+    }
 
     if (payment.status === PaymentStatus.PENDING && new Date() > payment.expiresAt) {
       await this.paymentRepo.updateStatus(paymentId, PaymentStatus.EXPIRED);
@@ -327,7 +346,7 @@ export class PaymentService implements OnModuleInit {
     clientIp?: string,
     headers?: Record<string, string>,
   ) {
-    await this.requireApprovedBank();
+    const receivingBank = await this.requireApprovedBank();
     let matchedCount = 0;
     const matchedDetails: any[] = [];
     let processingError: string | undefined;
@@ -338,6 +357,20 @@ export class PaymentService implements OnModuleInit {
 
         const description = (tx.description || '').toUpperCase();
         const normalizedDesc = description.replace(/[^A-Z0-9]/g, '');
+        if (containsScheduledReference(description)) {
+          const result = await this.contractBilling?.reconcile(tx, receivingBank.accountNumber);
+          if (result?.matched) {
+            matchedCount++;
+            matchedDetails.push({ type: 'SCHEDULE_PAYMENT', txId: tx.id });
+            if (result.contractId) {
+              await this.contractBilling?.activateIfEligible(result.contractId).catch(() => {
+                this.logger.error('Scheduled payment recorded, but activation requires retry.');
+              });
+            }
+          }
+          continue;
+        }
+        if (await this.contractBilling?.hasRecordedTransaction(tx.id, receivingBank.accountNumber)) continue;
 
         // 1. Check pending individual payments in paymentRepo
         const pendingPayments = await this.paymentRepo.findPending();
@@ -362,6 +395,31 @@ export class PaymentService implements OnModuleInit {
 
             if (payment.invoiceId) {
               await this.billingService.markInvoicePaid(payment.invoiceId, 'QR Bank Transfer');
+            }
+
+            try {
+              const notifications = this.moduleRef.get(NotificationsService, { strict: false });
+              if (notifications && payment.userId) {
+                await notifications.createForUsers({
+                  recipientUserIds: [String(payment.userId)],
+                  type: 'PAYMENT_SUCCEEDED',
+                  category: 'CONTRACT_BILLING',
+                  organizationId: payment.organizationId ? String(payment.organizationId) : undefined,
+                  title: 'Payment Confirmed',
+                  message: `Your payment (${payment.referenceCode}) of ${payment.amountVnd.toLocaleString()} VND has been confirmed and your plan is now active.`,
+                  resourceType: 'INVOICE',
+                  resourceId: payment.invoiceId ? String(payment.invoiceId) : payment.id,
+                  actionUrl: '/billing/invoices',
+                  eventKey: `payment-succeeded-${payment.id}-${String(tx.id)}`,
+                  metadata: {
+                    referenceCode: payment.referenceCode,
+                    amountVnd: payment.amountVnd,
+                    invoiceId: payment.invoiceId,
+                  },
+                });
+              }
+            } catch {
+              // Non-blocking notification failure
             }
 
             matchedCount++;
@@ -392,7 +450,7 @@ export class PaymentService implements OnModuleInit {
               // 2.1 FIRST: Match against actual database pending invoices by normalized description
               if (enterpriseContractService['invoicesCol']) {
                 const pendingInvoices = await enterpriseContractService['invoicesCol']
-                  .find({ status: { $in: ['ISSUED', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] } })
+                  .find({ scheduleVersion: { $exists: false }, status: { $in: ['ISSUED', 'PENDING', 'PAYMENT_SUBMITTED', 'PROCESSING', 'Pending Payment', 'Payment Verification'] } })
                   .toArray();
 
                 for (const inv of pendingInvoices) {
@@ -442,8 +500,12 @@ export class PaymentService implements OnModuleInit {
             processingError = err.message;
           }
         }
+        if (!isTxMatched && !processingError) {
+          await this.contractBilling?.reconcile(tx, receivingBank.accountNumber, true);
+        }
       }
     } catch (e: any) {
+      if (this.contractBilling) throw e;
       processingError = e.message;
     }
 
@@ -454,7 +516,7 @@ export class PaymentService implements OnModuleInit {
       headers: headers ? { providerAuthenticated: true } : undefined,
       transactionsCount: transactions.length,
       matchedCount,
-      transactions: transactions.map((t) => ({ id: t.id, amount: t.amount, desc: t.description })),
+      transactions: transactions.map((t) => ({ id: t.id, amount: t.amount })),
       matchedDetails,
       error: processingError,
     };

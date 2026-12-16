@@ -1,8 +1,15 @@
-import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common';
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
+import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
+import type JSZipType from 'jszip';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const JSZip = require('jszip') as typeof JSZipType;
 import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
+import { DataMigrationService, SUPPORTED_DATA_EXTENSIONS } from '../../data-migration/application/data-migration.service';
+import type { DataMigrationDatasetRecord } from '../../data-migration/domain/data-migration.types';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
@@ -13,6 +20,8 @@ import { ScreenService } from '../../screens/application/screen.service';
 import { ScreenRecord, ScreenSourceType } from '../../screens/domain/screen.types';
 import { analyzeBundle } from '../domain/copybook-dependency-resolver';
 import { expandZipArchives } from './source-archive.util';
+import { UploadSessionService } from './upload-session.service';
+import { getConversionUploadLimits } from '../../../config/conversion-limits';
 
 export interface UploadedSourceFile {
   originalname: string;
@@ -26,12 +35,11 @@ export interface UploadConversionSourceResult {
   screens: ScreenRecord[];
   /** ZIP entries skipped because they are not source files for this project's conversion type. */
   ignoredEntries: string[];
+  /** Optional legacy data files extracted/classified when classifyDataFiles=true for COBOL projects. */
+  dataDatasets?: DataMigrationDatasetRecord[];
+  /** Non-blocking notice of legacy data files seen in the uploaded bundle. */
+  detectedDataEntries?: string[];
 }
-
-const MAX_FILE_BYTES = Number(process.env.MAX_UPLOAD_FILE_SIZE_MB || 50) * 1024 * 1024;
-const MAX_FILES_PER_UPLOAD = Number(process.env.MAX_UPLOAD_FILES_PER_REQUEST || 1000);
-/** Upper bound for everything a single upload may expand to (guards against zip bombs). */
-const MAX_TOTAL_BYTES = MAX_FILE_BYTES * 4;
 
 const ALLOWED_EXTENSIONS: Record<ConversionType, string[]> = {
   [ConversionType.BMS_DSPF_TO_REACT]: ['.bms', '.dspf'],
@@ -63,6 +71,10 @@ export class UploadConversionSourceService {
     private readonly screenService: ScreenService,
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
     private readonly effectivePermissions: EffectivePermissionsService,
+    @Optional() private readonly dataMigration?: DataMigrationService,
+    @Optional() private readonly uploadSessions?: UploadSessionService,
+    @Optional() private readonly contractBilling?: ContractBillingService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   async execute(
@@ -70,6 +82,13 @@ export class UploadConversionSourceService {
     organizationHeader: string | undefined,
     projectId: string,
     uploads: UploadedSourceFile[],
+    options?: {
+      classifyDataFiles?: boolean;
+      sessionId?: string;
+      batchId?: string;
+      idempotencyKey?: string;
+      deferDependencyAnalysis?: boolean;
+    },
   ): Promise<UploadConversionSourceResult> {
     if (!uploads || uploads.length === 0) {
       throw new BadRequestException({
@@ -77,14 +96,16 @@ export class UploadConversionSourceService {
         message: 'At least one file is required',
       });
     }
-    const maxFilesAllowed = Number(process.env.MAX_UPLOAD_FILES_PER_REQUEST || 300);
-    if (uploads.length > maxFilesAllowed) {
+    const { maxFilesPerRequest, maxFileBytes } = getConversionUploadLimits(this.config);
+    if (uploads.length > maxFilesPerRequest) {
       throw new BadRequestException({
         code: 'MAX_FILES_EXCEEDED',
-        message: `Số lượng file tải lên (${uploads.length}) vượt quá giới hạn tối đa cho phép (${maxFilesAllowed} file). Vui lòng chọn chính xác thư mục chứa mã nguồn hoặc nén thành file .zip.`,
+        message: `Upload up to ${maxFilesPerRequest} files per request. You selected ${uploads.length}.`,
+        details: { maxFiles: maxFilesPerRequest },
       });
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    await this.contractBilling?.assertProjectAction(projectId, organization.id, 'SOURCE_UPLOAD');
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
@@ -93,12 +114,86 @@ export class UploadConversionSourceService {
     const project = await this.projects.getForOrganization(projectId, organization.id);
     const allowedExtensions = ALLOWED_EXTENSIONS[project.conversionType];
 
+    if (options?.sessionId && options?.idempotencyKey && this.uploadSessions) {
+      const existingBatchResult = await this.uploadSessions.findBatchResponse<UploadConversionSourceResult>(
+        options.sessionId,
+        project.id,
+        options.idempotencyKey,
+      );
+      if (existingBatchResult) {
+        return existingBatchResult;
+      }
+    }
+
+    // If caller opted into mixed-bundle classification on COBOL_TO_JAVA projects, separate
+    // optional legacy datasets (.txt/.dat/.csv) from source uploads without blocking source conversion.
+    let sourceUploads = uploads;
+    const dataCandidateUploads: UploadedSourceFile[] = [];
+    if (options?.classifyDataFiles && project.conversionType === ConversionType.COBOL_TO_JAVA) {
+      const filteredSources: UploadedSourceFile[] = [];
+      for (const upload of uploads) {
+        const ext = path.extname(upload.originalname).toLowerCase();
+        if (SUPPORTED_DATA_EXTENSIONS.includes(ext)) {
+          dataCandidateUploads.push(upload);
+          continue;
+        }
+        if (ext === '.zip') {
+          try {
+            const archive = await JSZip.loadAsync(upload.buffer);
+            const entries = Object.values(archive.files).filter((e) => !e.dir);
+            const hasSourceEntry = entries.some((e) =>
+              allowedExtensions.includes(path.extname(e.name).toLowerCase()),
+            );
+            const dataZipEntries = entries.filter((e) => {
+              const b = path.posix.basename(e.name.replace(/\\/g, '/'));
+              return !e.name.includes('__MACOSX/') && !b.startsWith('.') && SUPPORTED_DATA_EXTENSIONS.includes(path.extname(b).toLowerCase());
+            });
+            for (const dEntry of dataZipEntries) {
+              const buf = await dEntry.async('nodebuffer');
+              if (buf.length > 0) {
+                dataCandidateUploads.push({
+                  originalname: path.posix.basename(dEntry.name.replace(/\\/g, '/')),
+                  buffer: buf,
+                  size: buf.length,
+                });
+              }
+            }
+            if (hasSourceEntry || dataZipEntries.length === 0) {
+              filteredSources.push(upload);
+            }
+            continue;
+          } catch {
+            // Let expandZipArchives surface INVALID_ARCHIVE consistently
+          }
+        }
+        filteredSources.push(upload);
+      }
+      sourceUploads = filteredSources;
+    }
+
+    if (sourceUploads.length === 0 && dataCandidateUploads.length > 0 && this.dataMigration) {
+      const dataResult = await this.dataMigration.uploadDatasets(
+        userId,
+        organizationHeader,
+        projectId,
+        dataCandidateUploads,
+      );
+      return {
+        inputReference: `data-migration/${project.id}/raw`,
+        files: [],
+        screens: [],
+        ignoredEntries: dataResult.ignoredEntries,
+        dataDatasets: dataResult.datasets,
+        detectedDataEntries: dataResult.datasets.map((d) => d.fileName),
+      };
+    }
+
     // A .zip is replaced by the supported source files inside it before any other check, so
     // archives get exactly the same per-file validation as individually selected files.
-    const { files, ignored } = await expandZipArchives(uploads, allowedExtensions, {
-      maxEntries: MAX_FILES_PER_UPLOAD,
-      maxFileBytes: MAX_FILE_BYTES,
-      maxTotalBytes: MAX_TOTAL_BYTES,
+    const { files, ignored } = await expandZipArchives(sourceUploads, allowedExtensions, {
+      maxEntries: maxFilesPerRequest,
+      maxFileBytes,
+      maxTotalBytes: maxFileBytes * 4,
     });
     for (const file of files) {
       if (file.size === 0 || file.buffer.length === 0) {
@@ -129,7 +224,7 @@ export class UploadConversionSourceService {
       if (namesSeen.has(key)) {
         throw new BadRequestException({
           code: 'DUPLICATE_FILE_NAME',
-          message: `Phát hiện hai file trùng tên "${file.originalname}" trong danh sách tải lên (thường do nằm ở các thư mục con khác nhau). ALSM lưu trữ mã nguồn theo tên file để phân tích liên kết. Vui lòng chọn trực tiếp thư mục mã nguồn (ví dụ: app/cbl, app/cpy hoặc app/bms) hoặc loại bỏ file trùng lặp.`,
+          message: `Duplicate file name "${file.originalname}" detected in the upload list (typically from different subdirectories). ALSM stores source files by name for dependency analysis. Please select the source directory directly (e.g., app/cbl, app/cpy, or app/bms) or remove duplicate files.`,
         });
       }
       namesSeen.set(key, file.originalname);
@@ -156,6 +251,16 @@ export class UploadConversionSourceService {
     // their own, but they do share this same inputReference bundle so the COBOL
     // adapter can still resolve COPY statements against them later.
     const screens: ScreenRecord[] = [];
+    const bulkInputs: Array<{
+      organizationId: string;
+      projectId: string;
+      name: string;
+      sourceType: ScreenSourceType;
+      inputReference: string;
+      sizeBytes: number;
+      createdBy: string;
+      uploadSessionId?: string;
+    }> = [];
     for (const file of finalFiles) {
       const ext = path.extname(file.originalname).toLowerCase();
       const sourceType = SCREEN_SOURCE_TYPE_BY_EXTENSION[ext];
@@ -164,20 +269,41 @@ export class UploadConversionSourceService {
       if (existing) {
         screens.push(existing);
       } else {
-        screens.push(
-          await this.screenService.create(organization.id, project.id, userId, {
-            name: file.originalname,
-            sourceType,
-            inputReference,
-            sizeBytes: file.size,
-          }),
-        );
+        bulkInputs.push({
+          organizationId: organization.id,
+          projectId: project.id,
+          name: file.originalname,
+          sourceType,
+          inputReference,
+          sizeBytes: file.size,
+          createdBy: userId,
+          ...(options?.sessionId ? { uploadSessionId: options.sessionId } : {}),
+        });
+      }
+    }
+
+    if (bulkInputs.length > 0) {
+      if (typeof this.screenService.bulkUpsertForUpload === 'function') {
+        const bulkResult = await this.screenService.bulkUpsertForUpload(bulkInputs);
+        screens.push(...bulkResult.screens);
+      } else {
+        for (const item of bulkInputs) {
+          screens.push(
+            await this.screenService.create(item.organizationId, item.projectId, item.createdBy, {
+              name: item.name,
+              sourceType: item.sourceType,
+              inputReference: item.inputReference,
+              sizeBytes: item.sizeBytes,
+            }),
+          );
+        }
       }
     }
 
     // Copybook Dependency Resolver: analyze all project files (across all upload batches)
-    // so programs and copybooks uploaded in separate folders/batches still resolve one another.
-    if (project.conversionType === ConversionType.COBOL_TO_JAVA) {
+    // unless deferred to session finalization so intermediate batches don't produce false
+    // MISSING_DEPENDENCY diagnostics before copybooks arrive.
+    if (project.conversionType === ConversionType.COBOL_TO_JAVA && !options?.deferDependencyAnalysis) {
       const allProjectFiles: { name: string; content: string }[] = [];
       const projectSourcesDir = this.storage.resolvePath(`sources/${project.id}`);
       if (fs.existsSync(projectSourcesDir)) {
@@ -214,13 +340,22 @@ export class UploadConversionSourceService {
       } catch {
         allScreens = screens;
       }
+      const diagnosticUpdates: Array<{
+        id: string;
+        organizationId: string;
+        diagnostics: { status: any; dependencies: any; analyzedAt: Date };
+      }> = [];
       for (const sc of allScreens) {
         const programAnalysis = analysis.get(sc.name);
         if (!programAnalysis) continue;
-        await this.screenService.recordDependencyDiagnostics(organization.id, sc.id, {
-          status: programAnalysis.status,
-          dependencies: programAnalysis.dependencies,
-          analyzedAt,
+        diagnosticUpdates.push({
+          id: sc.id,
+          organizationId: organization.id,
+          diagnostics: {
+            status: programAnalysis.status,
+            dependencies: programAnalysis.dependencies,
+            analyzedAt,
+          },
         });
         const matched = screens.find((s) => s.id === sc.id);
         if (matched) {
@@ -229,16 +364,75 @@ export class UploadConversionSourceService {
           matched.dependencyAnalyzedAt = analyzedAt;
         }
       }
+      if (diagnosticUpdates.length > 0) {
+        if (typeof this.screenService.bulkRecordDependencyDiagnostics === 'function') {
+          await this.screenService.bulkRecordDependencyDiagnostics(diagnosticUpdates);
+        } else {
+          for (const u of diagnosticUpdates) {
+            await this.screenService.recordDependencyDiagnostics(
+              u.organizationId,
+              u.id,
+              u.diagnostics,
+            );
+          }
+        }
+      }
     }
 
     await this.recordUploadAudit(userId, organization.id, project.id, finalFiles.length, screens.length);
 
-    return {
+    let dataDatasets: DataMigrationDatasetRecord[] | undefined;
+    if (dataCandidateUploads.length > 0 && this.dataMigration) {
+      const ingested = await this.dataMigration.uploadDatasets(
+        userId,
+        organizationHeader,
+        project.id,
+        dataCandidateUploads,
+      );
+      dataDatasets = ingested.datasets;
+    }
+
+    const detectedDataEntries =
+      project.conversionType === ConversionType.COBOL_TO_JAVA
+        ? [
+            ...(dataDatasets?.map((d) => d.fileName) ?? []),
+            ...ignored.filter((entry) => SUPPORTED_DATA_EXTENSIONS.includes(path.extname(entry).toLowerCase())),
+          ]
+        : [];
+
+    const responsePayload: UploadConversionSourceResult = {
       inputReference,
       files: finalFiles.map((file) => ({ name: file.originalname, sizeBytes: file.size })),
       screens,
       ignoredEntries: ignored,
+      ...(dataDatasets ? { dataDatasets } : {}),
+      ...(detectedDataEntries.length > 0 ? { detectedDataEntries } : {}),
     };
+
+    if (options?.sessionId && options?.idempotencyKey && this.uploadSessions) {
+      const screenIdByName = new Map(screens.map((s) => [s.name.toLowerCase(), s.id]));
+      await this.uploadSessions
+        .recordBatchSuccess(
+          options.sessionId,
+          project.id,
+          {
+            batchId: options.batchId || options.idempotencyKey,
+            idempotencyKey: options.idempotencyKey,
+            status: 'COMPLETED',
+            inputReference,
+            fileNames: finalFiles.map((f) => f.originalname),
+            receivedAt: new Date(),
+            responseSnapshot: responsePayload,
+          },
+          screenIdByName,
+          options.deferDependencyAnalysis ? 'UPLOADED' : 'COMPLETED',
+        )
+        .catch((err) => {
+          this.logger.warn(`Failed to record upload session batch: ${String(err)}`);
+        });
+    }
+
+    return responsePayload;
   }
 
   /**

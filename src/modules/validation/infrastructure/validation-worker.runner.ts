@@ -1,26 +1,33 @@
-import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Job, Worker } from 'bullmq';
+import { DelayedError, Job, Worker } from 'bullmq';
+import { AiRateLimitExceededError } from '../application/ai-rate-limit.error';
 import { ExecuteAiValidationService } from '../application/execute-ai-validation.service';
 import { ValidationExecutionError } from '../domain/validation-execution.error';
-import { ValidationQueueJob } from '../domain/validation-queue.port';
+import { VALIDATION_QUEUE, ValidationQueueJob } from '../domain/validation-queue.port';
 import {
   VALIDATION_RUN_REPOSITORY,
   ValidationRunRepository,
 } from '../domain/validation-run.repository';
 import { ValidationRunRecord, ValidationRunStatus } from '../domain/validation-run.types';
-import { VALIDATION_QUEUE_NAME } from './bullmq-validation.queue';
+import { BullMqValidationQueue, VALIDATION_QUEUE_NAME } from './bullmq-validation.queue';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 @Injectable()
 export class ValidationWorkerRunner implements OnModuleDestroy {
   private readonly logger = new Logger(ValidationWorkerRunner.name);
   private worker?: Worker<ValidationQueueJob>;
+  private dispatchTimer?: NodeJS.Timeout;
+  private dispatchSweep?: Promise<void>;
+  private queueStarted = false;
 
   constructor(
     private readonly config: ConfigService,
     @Inject(VALIDATION_RUN_REPOSITORY)
     private readonly validationRuns: ValidationRunRepository,
     private readonly executeAiValidation: ExecuteAiValidationService,
+    @Optional() private readonly notifications?: NotificationsService,
+    @Optional() @Inject(VALIDATION_QUEUE) private readonly queue?: BullMqValidationQueue,
   ) {}
 
   start(): void {
@@ -32,7 +39,7 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
 
     this.worker = new Worker<ValidationQueueJob>(
       VALIDATION_QUEUE_NAME,
-      async (job) => this.process(job),
+      async (job, token) => this.process(job, token),
       {
         connection: {
           host: this.config.getOrThrow<string>('REDIS_HOST'),
@@ -40,18 +47,51 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
           password: this.config.get<string>('REDIS_PASSWORD') || undefined,
         },
         concurrency: this.config.getOrThrow<number>('VALIDATION_WORKER_CONCURRENCY'),
+        autorun: !this.queue,
       },
     );
+    this.worker.on('error', () => this.logger.warn('AI validation worker connection unavailable'));
+    if (this.queue) {
+      const tick = () => {
+        if (this.dispatchSweep) return;
+        this.dispatchSweep = this.startQueueAndRecover()
+          .catch(() => this.logger.warn('AI dispatch reconciliation could not complete'))
+          .finally(() => { this.dispatchSweep = undefined; });
+      };
+      tick();
+      this.dispatchTimer = setInterval(tick, 3000);
+      this.dispatchTimer.unref();
+    }
     this.logger.log('AI validation worker started.');
   }
 
+  private async startQueueAndRecover(): Promise<void> {
+    if (!this.queueStarted) {
+      try {
+        await this.queue?.setGlobalConcurrency();
+        this.queueStarted = true;
+        void this.worker?.run().catch(() => {
+          this.queueStarted = false;
+          this.logger.warn('AI validation delivery loop stopped');
+        });
+      } catch {
+        this.logger.warn('AI global worker concurrency could not be verified');
+      }
+    }
+    await this.recoverDispatches();
+  }
+
   async onModuleDestroy(): Promise<void> {
+    clearInterval(this.dispatchTimer);
+    await this.dispatchSweep;
     await this.worker?.close();
   }
 
-  private async process(job: Job<ValidationQueueJob>): Promise<void> {
+  private async process(job: Job<ValidationQueueJob>, token?: string): Promise<void> {
     const payload = job.data;
     let run: ValidationRunRecord | null = null;
+    let releaseSlot: (() => Promise<void>) | undefined;
+    let delayed = false;
     try {
       run = await this.validationRuns.findById(
         payload.validationRunId,
@@ -73,6 +113,24 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
         return;
       }
       if (this.isTerminal(run)) return;
+      const maxAge = this.queue?.maxJobAgeMs();
+      if (maxAge && Date.now() - run.createdAt.getTime() >= maxAge) {
+        await this.failRun(run, 'VALIDATION_JOB_EXPIRED', 'AI validation exceeded its maximum queue age');
+        return;
+      }
+
+      if (this.queue) {
+        releaseSlot = await this.queue.acquireTenantSlot(payload.organizationId);
+        if (!releaseSlot && token) {
+          const retryAt = Date.now() + 1000 + Math.floor(Math.random() * 1000);
+          await this.validationRuns.markQueuedBeforeProviderExecution(
+            run.id, run.projectId, run.organizationId, 'TENANT_CAPACITY', new Date(retryAt),
+          );
+          await job.moveToDelayed(retryAt, token);
+          delayed = true;
+          throw new DelayedError();
+        }
+      }
 
       if (run.status === ValidationRunStatus.QUEUED) {
         const claimed = await this.validationRuns.markProcessing(
@@ -92,7 +150,74 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
 
       await this.executeAiValidation.execute(payload);
     } catch (error) {
+      if (error instanceof DelayedError) throw error;
+      if (error instanceof AiRateLimitExceededError && token) {
+        try {
+          await this.validationRuns.markQueuedBeforeProviderExecution(
+            payload.validationRunId,
+            payload.projectId,
+            payload.organizationId,
+            'AI_QUOTA',
+            new Date(error.retryAt),
+          );
+          await job.moveToDelayed(Math.max(error.retryAt, Date.now() + 1) + Math.floor(Math.random() * 75), token);
+          delayed = true;
+        } catch (delayError) {
+          await this.handleFailure(job, run, delayError);
+          return;
+        }
+        throw new DelayedError();
+      }
       await this.handleFailure(job, run, error);
+    } finally {
+      await releaseSlot?.().catch(() => undefined);
+      if (this.queue && !delayed) {
+        const latest = await this.validationRuns.findById(
+          payload.validationRunId, payload.projectId, payload.organizationId,
+        ).catch(() => undefined);
+        if (latest === null || (latest && this.isTerminal(latest))) {
+          await this.queue.completeAdmission(payload).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  private async recoverDispatches(): Promise<void> {
+    if (!this.queue || !this.validationRuns.leaseDispatchCheck) return;
+    for (let index = 0; index < 24; index++) {
+      const pending = await this.validationRuns.leaseDispatchCheck();
+      if (!pending) return;
+      const { run, providerStarted, failures } = pending;
+      const job = { validationRunId: run.id, organizationId: run.organizationId,
+        projectId: run.projectId, conversionJobId: run.conversionJobId };
+      const age = Date.now() - run.createdAt.getTime();
+      try {
+        const state = await this.queue.getDelivery(job, age);
+        if (state === 'active') {
+          await this.validationRuns.scheduleDispatchCheck?.(run, false);
+          continue;
+        }
+        if (age >= this.queue.maxJobAgeMs() || failures >= 8 || state === 'failed' ||
+            state === 'completed' || (state === 'missing' && providerStarted && !run.resultsPersistedAt)) {
+          await this.failRun(run,
+            providerStarted ? 'VALIDATION_PROVIDER_EXECUTION_UNCONFIRMED' : 'VALIDATION_JOB_EXPIRED',
+            providerStarted ? 'Prior AI execution could not be confirmed' : 'AI validation delivery could not be recovered',
+          );
+          await this.queue.completeAdmission(job);
+          continue;
+        }
+        if (state === 'missing') await this.queue.enqueue(job);
+        await this.validationRuns.confirmDispatch?.(run);
+      } catch (error) {
+        if (age >= this.queue.maxJobAgeMs() || (!providerStarted && failures >= 8)) {
+          await this.failRun(run,
+            providerStarted ? 'VALIDATION_PROVIDER_EXECUTION_UNCONFIRMED' : 'VALIDATION_JOB_EXPIRED',
+            'AI validation delivery could not be confirmed before its recovery deadline',
+          );
+        } else {
+          await this.validationRuns.scheduleDispatchCheck?.(run, true);
+        }
+      }
     }
   }
 
@@ -141,6 +266,27 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
       selectedFileCount: run.selectedFileCount,
       inputCharacterCount: run.inputCharacterCount,
     });
+    if (this.notifications && run.organizationId) {
+      await this.notifications
+        .createForOrganizationMembers({
+          organizationId: run.organizationId,
+          roles: ['OWNER', 'ADMIN', 'MEMBER'],
+          type: 'VALIDATION_FAILED',
+          category: 'MODERNIZATION',
+          title: 'AI Validation Failed',
+          message: `AI validation failed: ${message}`,
+          resourceType: 'VALIDATION_RUN',
+          resourceId: run.id,
+          actionUrl: `/projects/${run.projectId}/screens/${run.screenId || ''}/review`,
+          eventKey: `validation-failed-${run.id}`,
+          metadata: {
+            projectId: run.projectId,
+            screenId: run.screenId,
+            failureCode: code,
+          },
+        })
+        .catch(() => {});
+    }
   }
 
   private classify(error: unknown): ValidationExecutionError {

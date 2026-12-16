@@ -259,6 +259,8 @@ export class WorkforceService implements OnModuleInit {
             domain: matchedPartner?.primaryDomain || 'partner.network',
             contactEmail: email,
             status: 'ACTIVE',
+            serviceMode: 'ALSM_MANAGED',
+            engagementType: matchedPartner?.engagementType || 'Managed Partner',
             members: [{ userId: user._id, role: 'OWNER' as unknown as any }],
           });
           partnerOrgId = createdOrg._id;

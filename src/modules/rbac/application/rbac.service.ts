@@ -13,7 +13,9 @@ import {
   IRole,
   IPermission,
 } from '../domain/rbac.repository.interface';
+import { ModuleRef } from '@nestjs/core';
 import { AUDIT_REPOSITORY, AuditRepository, AuditResourceType } from '../../audit/domain/audit.repository';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface IRoleResponse extends IRole {
   key: string;
@@ -28,6 +30,8 @@ export class RbacService {
     @Optional()
     @Inject(AUDIT_REPOSITORY)
     private readonly audit?: AuditRepository,
+    @Optional()
+    private readonly moduleRef?: ModuleRef,
   ) {}
 
   async getRoles(): Promise<IRoleResponse[]> {
@@ -153,6 +157,13 @@ export class RbacService {
       throw new NotFoundException({ code: 'ROLE_NOT_FOUND', message: `Role '${id}' not found` });
     }
     const resolvedRoleId = role.id;
+    const protectedCoreAdminRoles = new Set(['ADMIN', 'SYSTEM_ADMIN', 'PLATFORM_ADMIN']);
+    if (protectedCoreAdminRoles.has(resolvedRoleId.toUpperCase())) {
+      throw new ForbiddenException({
+        code: 'CANNOT_DELETE_SYSTEM_ROLE',
+        message: `Core system administrator role '${resolvedRoleId}' cannot be deleted`,
+      });
+    }
     if (!force) {
       if (role.isSystem) {
         throw new ForbiddenException({
@@ -303,6 +314,16 @@ export class RbacService {
     const resolvedRoleId = role.id;
 
     const uniqueKeys = Array.from(new Set(permissionKeys));
+    if (['ADMIN', 'SYSTEM_ADMIN', 'PLATFORM_ADMIN'].includes(resolvedRoleId.toUpperCase())) {
+      const requiredAdminRecoveryPerms = ['roles.view', 'roles.manage', 'permissions.view', 'users.view', 'users.manage'];
+      const missingCorePerms = requiredAdminRecoveryPerms.filter((key) => !uniqueKeys.includes(key));
+      if (missingCorePerms.length > 0) {
+        throw new ForbiddenException({
+          code: 'CANNOT_STRIP_CORE_ADMIN_PERMISSIONS',
+          message: `Cannot remove core administrative permissions from '${resolvedRoleId}': ${missingCorePerms.join(', ')}`,
+        });
+      }
+    }
 
     if (uniqueKeys.length > 0) {
       const validPerms = await this.rbacRepo.findValidPermissions(uniqueKeys);
@@ -362,6 +383,25 @@ export class RbacService {
           roles: validRoleIds.join(','),
         },
       });
+    }
+
+    const notifications = this.moduleRef?.get(NotificationsService, { strict: false });
+    if (notifications) {
+      await notifications
+        .createForUsers({
+          recipientUserIds: [userId],
+          type: 'USER_ROLES_UPDATED',
+          category: 'TEAM_MANAGEMENT',
+          actorId,
+          title: 'Account Roles Updated',
+          message: `Your system roles have been updated to: ${validRoleIds.join(', ') || 'None'}.`,
+          resourceType: 'USER',
+          resourceId: userId,
+          actionUrl: '/settings/roles',
+          eventKey: `user-roles-${userId}-${[...validRoleIds].sort().join('-')}-${Date.now()}`,
+          metadata: { roles: validRoleIds },
+        })
+        .catch(() => {});
     }
 
     return updated;

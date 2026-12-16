@@ -104,8 +104,8 @@ export class ContractSigningReconciliationJob {
               await notifications.create({
                 recipientUserIds: [String(doc.customerUserId), String(doc.createdByUserId)],
                 type: 'CONTRACT_SIGNING_COMPLETED',
-                title: 'Hợp đồng đã hoàn thành đối soát ký',
-                message: `Hợp đồng ${doc.contractNumber} đã được ký hoàn tất (xác nhận qua đối soát).`,
+                title: 'Contract signing reconciliation completed',
+                message: `Contract ${doc.contractNumber} has been fully signed (confirmed via reconciliation).`,
                 eventKey: `contract-reconcile-complete:${doc._id}`,
                 resourceType: 'CONTRACT',
                 resourceId: String(doc._id),

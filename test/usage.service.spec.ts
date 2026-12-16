@@ -224,4 +224,34 @@ describe('UC-35: View Service Usage — UsageService', () => {
 
     expect(result.monthlyConversions).toEqual([]);
   });
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // Case 11: Active Enterprise Contract bound via userId/email overrides TRIAL org fallback
+  // ─────────────────────────────────────────────────────────────────────────────
+  it('Case 11: passes userId to findOrganizationQuota and returns ENTERPRISE contract quota', async () => {
+    usageRepo.findOrganizationQuota = jest.fn().mockResolvedValue({
+      organizationId: ORG_ID,
+      planTier: 'ENTERPRISE',
+      planName: 'Enterprise Core Modernization',
+      contractNumber: 'ALSM-CTR-2026-03C0',
+      maxScreens: 1000,
+      maxPrograms: 1000,
+      maxProjects: 20,
+      maxStorageGb: 50,
+      isTrial: false,
+    });
+    usageRepo.countProjectsByOrganization.mockResolvedValue(2);
+    usageRepo.countProgramsByOrganization = jest.fn().mockResolvedValue(34);
+    usageRepo.countConversionsByOrganizationSince.mockResolvedValue(12);
+    usageRepo.getMonthlyConversions.mockResolvedValue([]);
+
+    const result = await service.getUsageStats(USER_ID, ORG_ID);
+
+    expect(usageRepo.findOrganizationQuota).toHaveBeenCalledWith(ORG_ID, USER_ID);
+    expect(result.plan.tier).toBe('ENTERPRISE');
+    expect(result.plan.contractNumber).toBe('ALSM-CTR-2026-03C0');
+    expect(result.plan.isContractPlan).toBe(true);
+    expect(result.screens.max).toBe(1000);
+    expect(result.programs.max).toBe(1000);
+  });
 });

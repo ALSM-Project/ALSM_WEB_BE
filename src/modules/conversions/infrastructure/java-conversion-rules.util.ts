@@ -32,7 +32,9 @@ function digitsOf(format: string): number {
 
 function listNames(names: string[]): string {
   const shown = names.slice(0, MAX_LISTED_NAMES).join(', ');
-  return names.length > MAX_LISTED_NAMES ? `${shown} and ${names.length - MAX_LISTED_NAMES} more` : shown;
+  return names.length > MAX_LISTED_NAMES
+    ? `${shown} and ${names.length - MAX_LISTED_NAMES} more`
+    : shown;
 }
 
 /** Rule 1: COMP-1 / COMP-2 floating point, and COMP items too wide for a Java int. */
@@ -49,7 +51,8 @@ export function checkDataTypes(files: JavaSourceFile[]): JavaRuleFinding[] {
           severity: FindingSeverity.MEDIUM,
           sourceLocation: `${field} (${usage})`,
           targetLocation: file.relativePath,
-          expectedBehavior: 'Exact decimal arithmetic (BigDecimal) for values that must match the mainframe result',
+          expectedBehavior:
+            'Exact decimal arithmetic (BigDecimal) for values that must match the mainframe result',
           actualBehavior: `${usage} is a floating point item, so results can differ in the last digits`,
           explanation: `${field} is ${usage}. COBOL floating point and Java float/double round differently, which can change totals.`,
           suggestion:
@@ -77,7 +80,9 @@ export function checkNamingConventions(files: JavaSourceFile[]): JavaRuleFinding
   const findings: JavaRuleFinding[] = [];
   for (const file of files) {
     if (!file.relativePath.toLowerCase().endsWith('.java')) continue;
-    const badClasses = detectAllClassNames(file.content).filter((n) => !/^[A-Z][A-Za-z0-9]*$/.test(n));
+    const badClasses = detectAllClassNames(file.content).filter(
+      (n) => !/^[A-Z][A-Za-z0-9]*$/.test(n),
+    );
     const badMethods = detectJavaMembers([file])
       .filter((m) => m.kind === 'METHOD' && !/^[a-z][A-Za-z0-9]*$/.test(m.name))
       .map((m) => m.name);
@@ -91,7 +96,8 @@ export function checkNamingConventions(files: JavaSourceFile[]): JavaRuleFinding
       expectedBehavior: 'Classes in UpperCamelCase, methods in lowerCamelCase',
       actualBehavior: `${violations.length} name(s) break the Java naming convention`,
       explanation: `The generated names ${listNames(violations)} contain underscores or start in the wrong case.`,
-      suggestion: 'Rename them in the Method Mapping editor and save; the renames are applied to the generated code.',
+      suggestion:
+        'Rename them in the Method Mapping editor and save; the renames are applied to the generated code.',
     });
   }
   return findings;
@@ -125,7 +131,8 @@ export function checkUnsupportedConstructs(files: JavaSourceFile[]): JavaRuleFin
         expectedBehavior: `${rule.name} translated to equivalent Java control flow`,
         actualBehavior: `${rule.name} remains in the output and is not executable Java`,
         explanation: rule.why,
-        suggestion: 'Rewrite this part of the COBOL program with structured PERFORM / EVALUATE, then convert again.',
+        suggestion:
+          'Rewrite this part of the COBOL program with structured PERFORM / EVALUATE, then convert again.',
       });
     }
     if (/\bEXEC\s+SQL\b/i.test(file.content) && !usesRepository) {
@@ -136,8 +143,10 @@ export function checkUnsupportedConstructs(files: JavaSourceFile[]): JavaRuleFin
         targetLocation: file.relativePath,
         expectedBehavior: 'Embedded SQL mapped to a repository call',
         actualBehavior: 'No repository is used anywhere in the generated Java',
-        explanation: 'The program contains EXEC SQL but the generated code has no repository to run it.',
-        suggestion: 'Add the repository for the tables this program uses, or move the SQL into a mapped data-access class.',
+        explanation:
+          'The program contains EXEC SQL but the generated code has no repository to run it.',
+        suggestion:
+          'Add the repository for the tables this program uses, or move the SQL into a mapped data-access class.',
       });
     }
   }
@@ -145,5 +154,9 @@ export function checkUnsupportedConstructs(files: JavaSourceFile[]): JavaRuleFin
 }
 
 export function validateGeneratedJava(files: JavaSourceFile[]): JavaRuleFinding[] {
-  return [...checkDataTypes(files), ...checkNamingConventions(files), ...checkUnsupportedConstructs(files)];
+  return [
+    ...checkDataTypes(files),
+    ...checkNamingConventions(files),
+    ...checkUnsupportedConstructs(files),
+  ];
 }

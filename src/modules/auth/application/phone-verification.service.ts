@@ -113,7 +113,7 @@ export class PhoneVerificationService {
       await this.smsPort.sendOtp({
         phone,
         code,
-        purpose: 'xác minh số điện thoại',
+        purpose: 'phone number verification',
       });
     } catch (error) {
       this.logger.error(

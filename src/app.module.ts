@@ -4,6 +4,8 @@ import { CustomerMeetingsService } from './modules/meetings/application/customer
 import { MeetingRequestController } from './modules/meetings/presentation/meeting-request.controller';
 import { TaxLookupController } from './modules/organizations/presentation/tax-lookup.controller';
 import { OrganizationMembersController } from './modules/organizations/presentation/organization-members.controller';
+import { OrganizationAiPolicyController } from './modules/organizations/presentation/organization-ai-policy.controller';
+import { OrganizationAiPolicyService } from './modules/organizations/application/organization-ai-policy.service';
 import { OrganizationLegalProfileService } from './modules/organizations/application/organization-legal-profile.service';
 import { OrganizationMembersService } from './modules/organizations/application/organization-members.service';
 import {
@@ -47,6 +49,8 @@ import { ContractAggregateService } from './modules/crm/application/contract-agg
 import { ContractAggregateController } from './modules/crm/presentation/contract-aggregate.controller';
 import { EnterpriseContractService } from './modules/crm/application/enterprise-contract.service';
 import { ContractPaymentReminderJob } from './modules/crm/application/contract-payment-reminder.job';
+import { ContractBillingService } from './modules/crm/application/contract-billing.service';
+import { ContractBillingController } from './modules/crm/presentation/contract-billing.controller';
 import { EnterpriseContractPdfService } from './modules/crm/application/enterprise-contract-pdf.service';
 import { EnterpriseContractController } from './modules/crm/presentation/enterprise-contract.controller';
 import { ContractSigningOrchestrationService } from './modules/crm/application/contract-signing-orchestration.service';
@@ -72,6 +76,14 @@ import { VnptEContractClient } from './modules/crm/infrastructure/vnpt-econtract
 import { DemoContractSigningProviderAdapter } from './modules/crm/infrastructure/demo-contract-signing-provider.adapter';
 import { VnptContractSigningProviderAdapter } from './modules/crm/infrastructure/vnpt-contract-signing-provider.adapter';
 import { ConfigService } from '@nestjs/config';
+import { UploadSession, UploadSessionSchema } from './modules/conversions/infrastructure/upload-session.schema';
+import { UPLOAD_PROCESSING_DISPATCHER, UploadSessionService } from './modules/conversions/application/upload-session.service';
+import { UploadProcessingWorker } from './modules/conversions/infrastructure/upload-processing.worker';
+import { BuildArtifact, BuildArtifactSchema } from './modules/conversions/infrastructure/build-artifact.schema';
+import { ArtifactBuilderService } from './modules/conversions/application/artifact-builder.service';
+import { BUILD_ARTIFACT_DISPATCHER, BuildArtifactService } from './modules/conversions/application/build-artifact.service';
+import { ReadyToRunPrebuildService } from './modules/conversions/application/ready-to-run-prebuild.service';
+import { BuildArtifactWorker } from './modules/conversions/infrastructure/build-artifact.worker';
 import { CONTRACT_INVITATION_UNIT_OF_WORK } from './modules/crm/application/contract-invitation-unit-of-work.port';
 import { MongoContractInvitationUnitOfWork } from './modules/crm/infrastructure/mongo-contract-invitation.unit-of-work';
 import { SALES_PERFORMANCE_SOURCE } from './modules/crm/domain/sales-performance-source.port';
@@ -231,6 +243,10 @@ import {
   ValidationFindingSchema,
 } from './modules/validation/infrastructure/validation-finding.schema';
 import {
+  AiFixSuggestion,
+  AiFixSuggestionSchema,
+} from './modules/validation/infrastructure/ai-fix-suggestion.schema';
+import {
   ScreenDocument,
   ScreenSchema as ConversionScreenSchema,
 } from './modules/conversions/infrastructure/screen.schema';
@@ -245,6 +261,7 @@ import { MongoErrorLogRepository } from './modules/conversions/infrastructure/mo
 import { ErrorLogService } from './modules/conversions/application/error-log.service';
 import { ErrorLogController } from './modules/conversions/presentation/error-log.controller';
 import { ValidationController } from './modules/validation/presentation/validation.controller';
+import { AiValidationOperationsService } from './modules/validation/application/ai-validation-operations.service';
 import { ERROR_LOG_REPOSITORY } from './modules/conversions/domain/error-log.types';
 import { VALIDATION_RUN_REPOSITORY } from './modules/validation/domain/validation-run.repository';
 import { VALIDATION_FINDING_REPOSITORY } from './modules/validation/domain/validation-finding.repository';
@@ -260,9 +277,10 @@ import { ValidationReadService } from './modules/validation/application/validati
 import { ExecuteAiValidationService } from './modules/validation/application/execute-ai-validation.service';
 import { PrepareAiValidationContextService } from './modules/validation/application/prepare-ai-validation-context.service';
 import { ValidationSecretRedactorService } from './modules/validation/application/validation-secret-redactor.service';
-import { FakeAiValidatorAdapter } from './modules/validation/infrastructure/fake-ai-validator.adapter';
 import { OpenAiValidatorAdapter } from './modules/validation/infrastructure/openai-ai-validator.adapter';
 import { GeminiJsonClient } from './modules/validation/infrastructure/gemini-json.client';
+import { AiOutboundAccountingService } from './modules/validation/infrastructure/ai-outbound-accounting.service';
+import { AiArtifactMutationService } from './modules/validation/infrastructure/ai-artifact-mutation.service';
 import { GeminiAiValidatorAdapter } from './modules/validation/infrastructure/gemini-ai-validator.adapter';
 import { aiValidatorProvider, bmsAiValidatorProvider } from './modules/validation/infrastructure/ai-validator.provider';
 import { AiValidationRuntimeGuard } from './modules/validation/application/ai-validation-runtime.guard';
@@ -270,6 +288,14 @@ import { TriggerAiValidationService } from './modules/validation/application/tri
 import { ReconcileValidationRunService } from './modules/validation/application/reconcile-validation-run.service';
 import { ReviewValidationFindingService } from './modules/validation/application/review-validation-finding.service';
 import { ApplyAiFixService } from './modules/validation/application/apply-ai-fix.service';
+import { AiSuggestedFixService } from './modules/validation/application/ai-suggested-fix.service';
+import { AiSecurityGatewayService } from './modules/validation/application/ai-security-gateway.service';
+import { AiProjectAuthorizationService } from './modules/validation/application/ai-project-authorization.service';
+import { ContextMinimizationService } from './modules/validation/application/context-minimization.service';
+import { UniversalAiSanitizerService } from './modules/validation/application/universal-ai-sanitizer.service';
+import { OpenAiResponsesClient } from './modules/validation/infrastructure/openai-responses.client';
+import { AI_FIX_SUGGESTION_REPOSITORY } from './modules/validation/domain/ai-fix-suggestion.repository';
+import { MongoAiFixSuggestionRepository } from './modules/validation/infrastructure/mongo-ai-fix-suggestion.repository';
 import { VALIDATION_QUEUE } from './modules/validation/domain/validation-queue.port';
 import { BullMqValidationQueue } from './modules/validation/infrastructure/bullmq-validation.queue';
 import { ValidationWorkerRunner } from './modules/validation/infrastructure/validation-worker.runner';
@@ -285,6 +311,7 @@ import { PROJECT_REPOSITORY } from './modules/projects/domain/project.types';
 import { MongoProjectRepository } from './modules/projects/infrastructure/mongo-project.repository';
 import {
   CONVERSION_ENGINE,
+  COBOL_BATCH_SOURCE,
   CONVERSION_JOB_REPOSITORY,
   CONVERSION_QUEUE,
 } from './modules/conversions/domain/conversion-job.types';
@@ -294,6 +321,7 @@ import { STORAGE_PORT } from './shared/storage/storage.port';
 import { LocalDiskStorageAdapter } from './shared/storage/local-disk-storage.adapter';
 import { BmsDspfConversionAdapter } from './modules/conversions/infrastructure/bms-dspf-conversion.adapter';
 import { CobolJavaConversionAdapter } from './modules/conversions/infrastructure/cobol-java-conversion.adapter';
+import { CobolSourceSnapshot } from './modules/conversions/infrastructure/cobol-source-snapshot';
 import { ConversionEngineRouter } from './modules/conversions/infrastructure/conversion-engine.router';
 import { UploadConversionSourceService } from './modules/conversions/application/upload-conversion-source.service';
 import { ConversionSourceController } from './modules/conversions/presentation/conversion-source.controller';
@@ -458,11 +486,37 @@ import { PendingPaymentCheckJob } from './modules/billing/application/pending-pa
 import { SystemNotification, SystemNotificationSchema } from './modules/notifications/notification.schema';
 import { NotificationsController } from './modules/notifications/notifications.controller';
 import { NotificationsService } from './modules/notifications/notifications.service';
+import {
+  BullMqDataMigrationQueue,
+  CobolCopybookParserService,
+  DATA_MIGRATION_DATASET_REPOSITORY,
+  DATA_MIGRATION_JOB_REPOSITORY,
+  DATA_MIGRATION_QUEUE,
+  DataMigrationController,
+  DataMigrationDatasetDocument,
+  DataMigrationDatasetSchema,
+  DataMigrationJobDocument,
+  DataMigrationJobSchema,
+  DataMigrationProjectStateDocument,
+  DataMigrationProjectStateSchema,
+  DataMigrationService,
+  DataMigrationTransformerService,
+  DataMigrationWorkerRunner,
+  MongoDataMigrationDatasetRepository,
+  MongoDataMigrationJobRepository,
+  PostgresImportReconcileService,
+  RecordParserValidatorService,
+  TargetSchemaIntrospectorService,
+} from './modules/data-migration';
 
 @Module({
   imports: [
     ScheduleModule.forRoot(),
-    ConfigModule.forRoot({ isGlobal: true, validationSchema: environmentValidationSchema }),
+    ConfigModule.forRoot({
+      isGlobal: true,
+      envFilePath: process.env.ALSM_RUNTIME_ENV_FILE || '.env',
+      validationSchema: environmentValidationSchema,
+    }),
     JwtModule.register({ global: true }),
     MongooseModule.forRootAsync({ useFactory: () => ({ uri: process.env.MONGODB_URI }) }),
     SessionAssuranceModule,
@@ -509,8 +563,11 @@ import { NotificationsService } from './modules/notifications/notifications.serv
       { name: ErrorLog.name, schema: ErrorLogSchema },
       { name: ScreenDocument.name, schema: ConversionScreenSchema },
       { name: Screen.name, schema: ScreenSchema },
+      { name: UploadSession.name, schema: UploadSessionSchema },
+      { name: BuildArtifact.name, schema: BuildArtifactSchema },
       { name: ValidationRun.name, schema: ValidationRunSchema },
       { name: ValidationFinding.name, schema: ValidationFindingSchema },
+      { name: AiFixSuggestion.name, schema: AiFixSuggestionSchema },
       { name: LegacyValidationRun.name, schema: LegacyValidationRunSchema },
       { name: LegacyValidationFinding.name, schema: LegacyValidationFindingSchema },
       { name: QuoteRequest.name, schema: QuoteRequestSchema },
@@ -519,6 +576,9 @@ import { NotificationsService } from './modules/notifications/notifications.serv
       { name: SupportPatch.name, schema: SupportPatchSchema },
       { name: SystemNotification.name, schema: SystemNotificationSchema },
       { name: OffboardingRequest.name, schema: OffboardingRequestSchema },
+      { name: DataMigrationDatasetDocument.name, schema: DataMigrationDatasetSchema },
+      { name: DataMigrationJobDocument.name, schema: DataMigrationJobSchema },
+      { name: DataMigrationProjectStateDocument.name, schema: DataMigrationProjectStateSchema },
     ]),
     RbacModule,
     MenuModule,
@@ -535,6 +595,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     ProspectInvitationsController,
     ContractAggregateController,
     EnterpriseContractController,
+    ContractBillingController,
     ContractSigningWebhookController,
     ContractTemplateController,
     TeamsController,
@@ -558,6 +619,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     MeetingRequestController,
     TaxLookupController,
     OrganizationMembersController,
+    OrganizationAiPolicyController,
     OrganizationUsageController,
     LeadController,
     PartnerController,
@@ -573,6 +635,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     HealthController,
     BillingController,
     PaymentController,
+    DataMigrationController,
   ],
   providers: [
     { provide: LEAD_REPOSITORY, useClass: MongoLeadRepository },
@@ -598,6 +661,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     EnterpriseContractPdfService,
     EnterpriseContractService,
     ContractPaymentReminderJob,
+    ContractBillingService,
     ContractSigningOrchestrationService,
     ContractSigningWebhookService,
     ContractEvidencePipelineService,
@@ -723,6 +787,14 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     ConversionJobService,
     ConversionProjectAccessService,
     UploadConversionSourceService,
+    UploadSessionService,
+    UploadProcessingWorker,
+    { provide: UPLOAD_PROCESSING_DISPATCHER, useExisting: UploadProcessingWorker },
+    ArtifactBuilderService,
+    BuildArtifactService,
+    ReadyToRunPrebuildService,
+    BuildArtifactWorker,
+    { provide: BUILD_ARTIFACT_DISPATCHER, useExisting: BuildArtifactWorker },
     GetConversionResultService,
     GetConversionQualityReviewService,
     SubmitConversionQualityReviewService,
@@ -782,10 +854,20 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     ReconcileValidationRunService,
     ReviewValidationFindingService,
     ApplyAiFixService,
+    UniversalAiSanitizerService,
+    ContextMinimizationService,
+    OpenAiResponsesClient,
+    AiSecurityGatewayService,
+    AiProjectAuthorizationService,
+    AiSuggestedFixService,
+    MongoAiFixSuggestionRepository,
+    { provide: AI_FIX_SUGGESTION_REPOSITORY, useExisting: MongoAiFixSuggestionRepository },
     ValidationWorkerRunner,
-    FakeAiValidatorAdapter,
     OpenAiValidatorAdapter,
     GeminiJsonClient,
+    AiOutboundAccountingService,
+    AiArtifactMutationService,
+    AiValidationOperationsService,
     GeminiAiValidatorAdapter,
     BmsSanitizerService,
     BmsRuleValidationService,
@@ -809,6 +891,8 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     LocalDiskStorageAdapter,
     BmsDspfConversionAdapter,
     CobolJavaConversionAdapter,
+    CobolSourceSnapshot,
+    { provide: COBOL_BATCH_SOURCE, useExisting: CobolSourceSnapshot },
     { provide: MFA_SECURITY, useExisting: MfaSecurityService },
     { provide: USER_REPOSITORY, useClass: MongoUserRepository },
     { provide: ORGANIZATION_REPOSITORY, useClass: MongoOrganizationRepository },
@@ -847,6 +931,7 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     { provide: TAX_LOOKUP_PROVIDER, useClass: TaxIdLookupAdapter },
     OrganizationLegalProfileService,
     OrganizationMembersService,
+    OrganizationAiPolicyService,
     { provide: UC58_LEAD_REPOSITORY, useClass: MongoUc58LeadRepository },
     {
       provide: SEND_QUOTE_UNIT_OF_WORK,
@@ -885,8 +970,20 @@ import { NotificationsService } from './modules/notifications/notifications.serv
     PhoneVerificationService,
     MongoQuoteRequestRepository,
     { provide: QUOTE_REQUEST_REPOSITORY, useClass: MongoQuoteRequestRepository },
+    CobolCopybookParserService,
+    TargetSchemaIntrospectorService,
+    RecordParserValidatorService,
+    DataMigrationTransformerService,
+    PostgresImportReconcileService,
+    DataMigrationService,
+    DataMigrationWorkerRunner,
+    MongoDataMigrationDatasetRepository,
+    MongoDataMigrationJobRepository,
+    { provide: DATA_MIGRATION_DATASET_REPOSITORY, useExisting: MongoDataMigrationDatasetRepository },
+    { provide: DATA_MIGRATION_JOB_REPOSITORY, useExisting: MongoDataMigrationJobRepository },
+    { provide: DATA_MIGRATION_QUEUE, useClass: BullMqDataMigrationQueue },
   ],
-  exports: [ConversionWorkerRunner, ValidationWorkerRunner],
+  exports: [ConversionWorkerRunner, ValidationWorkerRunner, DataMigrationWorkerRunner],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {

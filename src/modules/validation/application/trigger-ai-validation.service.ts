@@ -3,8 +3,11 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
+import { AiSecurityGatewayService } from './ai-security-gateway.service';
 import {
   CONVERSION_JOB_REPOSITORY,
   ConversionJobRepository,
@@ -22,6 +25,9 @@ import {
 } from '../domain/validation-run.repository';
 import { ValidationRunRecord, ValidationRunStatus } from '../domain/validation-run.types';
 import { AiValidationRuntimeGuard } from './ai-validation-runtime.guard';
+import { validationArtifactFingerprint } from '../domain/validation-artifact-fingerprint';
+import { ValidationQueueCapacityError } from '../domain/validation-queue.port';
+import { AiProjectAuthorizationService } from './ai-project-authorization.service';
 
 export interface TriggerAiValidationResult {
   run: ValidationRunRecord;
@@ -40,21 +46,29 @@ export class TriggerAiValidationService {
     private readonly authorization: OrganizationAuthorizationService,
     private readonly projects: ProjectService,
     private readonly runtimeGuard: AiValidationRuntimeGuard,
+    @Optional() private readonly projectAccess?: ConversionProjectAccessService,
+    @Optional() private readonly gateway?: AiSecurityGatewayService,
+    @Optional() private readonly aiAccess?: AiProjectAuthorizationService,
   ) {}
+
+  async checkReadiness(userId: string, organizationHeader: string | undefined, projectId: string): Promise<{ ready: true }> {
+    const { organization, project } = await this.resolveProject(userId, organizationHeader, projectId);
+    this.runtimeGuard.assertAvailable(project.conversionType, {
+      operation: this.operationFor(project.conversionType),
+      organization,
+      requireOrganizationPolicy: true,
+    });
+    return { ready: true };
+  }
 
   async execute(
     userId: string,
     organizationHeader: string | undefined,
     projectId: string,
     conversionJobId: string,
+    rawTargetFilePath?: string,
   ): Promise<TriggerAiValidationResult> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
-    this.authorization.require(organization, userId, [
-      OrganizationRole.OWNER,
-      OrganizationRole.ADMIN,
-      OrganizationRole.MEMBER,
-    ]);
-    await this.projects.getForOrganization(projectId, organization.id);
+    const { organization } = await this.resolveProject(userId, organizationHeader, projectId);
 
     const conversion = await this.conversionJobs.findById(conversionJobId, organization.id);
     if (!conversion || conversion.projectId !== projectId) {
@@ -69,24 +83,40 @@ export class TriggerAiValidationService {
         message: 'Conversion job must be completed before AI validation',
       });
     }
-    if (
-      conversion.conversionType !== ConversionType.COBOL_TO_JAVA &&
-      conversion.conversionType !== ConversionType.BMS_DSPF_TO_FRONTEND &&
-      conversion.conversionType !== ConversionType.BMS_DSPF_TO_REACT
-    ) {
-      throw new BadRequestException({
-        code: 'VALIDATION_UNSUPPORTED_CONVERSION_TYPE',
-        message: 'AI semantic validation supports COBOL_TO_JAVA and BMS_DSPF_TO_REACT',
-      });
-    }
+    const operation = this.operationFor(conversion.conversionType);
+    const metadata = this.gateway
+      ? await this.gateway.assertPolicy({
+          actorUserId: userId,
+          organizationId: organization.id,
+          organization,
+          projectId,
+          conversionJobId,
+          conversionType: conversion.conversionType,
+          operation,
+        })
+      : this.runtimeGuard.assertAvailable(conversion.conversionType, {
+          operation,
+          organization,
+          requireOrganizationPolicy: true,
+        });
 
-    const metadata = this.runtimeGuard.assertAvailable(conversion.conversionType);
+    const targetFilePath = this.normalizeTargetFilePath(rawTargetFilePath);
+
+    try {
+      await this.queue.assertAdmissionAvailable?.();
+    } catch {
+      throw new ServiceUnavailableException({ code: 'VALIDATION_QUEUE_UNAVAILABLE',
+        message: 'AI validation queue is temporarily unavailable' });
+    }
 
     const claim = await this.validationRuns.createOrGetActiveAiRun({
       organizationId: organization.id,
       projectId,
       conversionJobId,
+      requestedBy: userId,
+      artifactFingerprint: validationArtifactFingerprint(conversion),
       screenId: conversion.screenId,
+      ...(targetFilePath ? { targetFilePath } : {}),
       status: ValidationRunStatus.QUEUED,
       ruleValidationEnabled: false,
       aiValidationEnabled: true,
@@ -105,15 +135,64 @@ export class TriggerAiValidationService {
         projectId,
         conversionJobId,
       });
-    } catch {
-      await this.failEnqueue(claim.run);
-      throw new ServiceUnavailableException({
-        code: 'VALIDATION_QUEUE_ENQUEUE_FAILED',
-        message: 'AI validation could not be queued',
-      });
+    } catch (error) {
+      if (error instanceof ValidationQueueCapacityError || !this.validationRuns.confirmDispatch) {
+        await this.failEnqueue(claim.run);
+        if (error instanceof ValidationQueueCapacityError) throw error;
+        throw new ServiceUnavailableException({
+          code: 'VALIDATION_QUEUE_ENQUEUE_FAILED',
+          message: 'AI validation could not be queued',
+        });
+      }
+      // Redis may have accepted the delivery. The durable intent will repair or
+      // confirm it without making the caller submit a second execution.
+      return claim;
     }
 
+    await this.validationRuns.confirmDispatch?.(claim.run).catch(() => undefined);
     return claim;
+  }
+
+  private async resolveProject(userId: string, organizationHeader: string | undefined, projectId: string) {
+    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId, {
+      provisionWorkspace: false,
+    });
+    this.authorization.require(organization, userId, [
+      OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.MEMBER,
+    ]);
+    await this.projectAccess?.requireAssignment(userId, organization.id, projectId);
+    const project = await this.projects.getForOrganization(projectId, organization.id);
+    await this.aiAccess?.require(userId, organization.id, projectId, false);
+    return { organization, project };
+  }
+
+  private operationFor(conversionType: ConversionType): 'COBOL_VALIDATION' | 'BMS_VALIDATION' {
+    switch (conversionType) {
+      case ConversionType.COBOL_TO_JAVA:
+        return 'COBOL_VALIDATION';
+      case ConversionType.BMS_DSPF_TO_FRONTEND:
+      case ConversionType.BMS_DSPF_TO_REACT:
+        return 'BMS_VALIDATION';
+      default:
+        throw new BadRequestException({
+          code: 'VALIDATION_UNSUPPORTED_CONVERSION_TYPE',
+          message: 'AI semantic validation supports COBOL_TO_JAVA and BMS_DSPF_TO_REACT',
+        });
+    }
+  }
+
+  private normalizeTargetFilePath(raw?: string): string | undefined {
+    const trimmed = raw?.trim().replace(/\\/g, '/');
+    if (!trimmed) return undefined;
+    const segments = trimmed.split('/');
+    if (
+      trimmed.startsWith('/') ||
+      trimmed.includes(':') ||
+      segments.some((s) => !s || s === '.' || s === '..')
+    ) {
+      return undefined;
+    }
+    return trimmed;
   }
 
   private async failEnqueue(run: ValidationRunRecord): Promise<void> {

@@ -55,10 +55,13 @@ describe('Spring Boot scaffold build profile', () => {
     expect(pom).toContain('<lombok.version>1.18.38</lombok.version>');
     // JDK 23+ only runs annotation processors it is told about.
     expect(pom).toMatch(/<annotationProcessorPaths>[\s\S]*<artifactId>lombok<\/artifactId>/);
-    // The runtime is bundled as source, so no external library dependency is needed - only JPA.
+    // The runtime is bundled as source, so no external library dependency is needed - only JPA (declared once).
     expect(pom).not.toContain('<groupId>C2J</groupId>');
-    expect(pom).toContain('spring-boot-starter-data-jpa');
-    expect(find(legacy, 'application.yml')?.content).toMatch(/^ {4}jdbc:\n {6}initialize-schema: always/m);
+    expect(pom.match(/<artifactId>spring-boot-starter-data-jpa<\/artifactId>/g)).toHaveLength(1);
+    expect(pom).toContain('<artifactId>flyway-core</artifactId>');
+    expect(pom).toContain('<artifactId>postgresql</artifactId>');
+    expect(find(legacy, 'application.yml')?.content).toMatch(/^ {4}jdbc:\n[\s\S]*?initialize-schema: never/m);
+    expect(find(legacy, 'application.yml')?.content).toContain('ddl-auto: validate');
     expect(find(legacy, 'README.md')?.content).toContain('Spring Boot 2.7 (Java 17)');
     // One executable jar with a predictable name.
     expect(pom).toContain('<finalName>acme</finalName>');
@@ -76,14 +79,15 @@ describe('Spring Boot scaffold build profile', () => {
     expect(find(legacy, 'ModernizedApplication.java')).toBeUndefined();
   });
 
-  it('runs the named job via CLI, lists the jobs for a wrong name, or starts the web app when no job is named', () => {
+  it('runs the named job via CLI without HTTP server, or starts the web app when no job is named', () => {
     const app = find(legacy, 'BatchApplication.java')?.content ?? '';
     expect(app).toContain('@EnableBatchProcessing');
     expect(app).toContain('implements CommandLineRunner, ExitCodeGenerator');
     expect(app).toContain('context.getBeansOfType(Job.class)');
     expect(app).toContain('Jobs you can run: " + jobs.keySet()');
     expect(app).toContain('equalsIgnoreCase(requested)');
-    expect(app).toContain('SpringApplication.run(BatchApplication.class, args)');
+    expect(app).toContain('WebApplicationType.NONE');
+    expect(app).toContain('System.exit(SpringApplication.exit(ctx))');
   });
 
   it('writes Config.properties at the project root, packs it into the jar and lets a local copy override it', () => {

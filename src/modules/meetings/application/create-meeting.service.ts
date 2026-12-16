@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { MEETING_REPOSITORY, MeetingRecord, MeetingRepository } from '../domain/meeting.types';
@@ -15,18 +16,6 @@ import { GoogleCalendarService } from '../../../shared/google/google-calendar.se
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { RbacService } from '../../rbac/application/rbac.service';
 import { NotificationsService } from '../../notifications/notifications.service';
-
-// Google Meet code format: 3-4-3 lowercase letters (e.g. abc-defg-hij)
-const MEET_CODE_PART_CHARS = 'abcdefghijklmnopqrstuvwxyz';
-
-function generateMeetCode(): string {
-  const rand = (len: number): string =>
-    Array.from(
-      { length: len },
-      () => MEET_CODE_PART_CHARS[Math.floor(Math.random() * MEET_CODE_PART_CHARS.length)],
-    ).join('');
-  return `${rand(3)}-${rand(4)}-${rand(3)}`;
-}
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -201,13 +190,10 @@ export class CreateMeetingService {
         `Real Google Meet created via Calendar API: ${meetingUrl} | Project: ${projectName}`,
       );
     } else {
-      // Fallback: random code (for dev/demo only — links won't be joinable)
-      this.logger.warn(
-        'GOOGLE_SERVICE_ACCOUNT_JSON not configured — generating a placeholder Meet URL. ' +
-          'Set up Google Calendar integration for real Meet links.',
-      );
-      meetingCode = generateMeetCode();
-      meetingUrl = `https://meet.google.com/${meetingCode}`;
+      throw new ServiceUnavailableException({
+        code: 'GOOGLE_CALENDAR_UNAVAILABLE',
+        message: 'Automatic meeting links are unavailable. Enter an existing Google Meet link.',
+      });
     }
 
     const meeting = await this.meetings.create({

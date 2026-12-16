@@ -53,6 +53,7 @@ describe('OrganizationUsageService (Cross-Organization Quota Monitoring)', () =>
 
   const conversionJobModel = {
     countDocuments: jest.fn().mockResolvedValue(5),
+    aggregate: jest.fn().mockResolvedValue([{ _id: 'BMS_DSPF_TO_REACT', units: 25 }, { _id: 'COBOL_TO_JAVA', units: 900 }]),
     findOne: jest.fn().mockReturnValue({
       sort: jest.fn().mockReturnThis(),
       select: jest.fn().mockReturnThis(),
@@ -142,12 +143,12 @@ describe('OrganizationUsageService (Cross-Organization Quota Monitoring)', () =>
 
   it('correctly flags NEAR_LIMIT and EXCEEDED statuses when screen usage crosses thresholds', async () => {
     // 85% used -> NEAR_LIMIT
-    (screenModel.countDocuments as jest.Mock).mockResolvedValueOnce(85);
+    (conversionJobModel.aggregate as jest.Mock).mockResolvedValueOnce([{ _id: 'BMS_DSPF_TO_REACT', units: 85 }]);
     const nearRes = await service.listOrganizationUsage({ limit: 10 });
     expect(nearRes.items[0].health).toBe(UsageHealthStatus.NEAR_LIMIT);
 
     // 100% used -> EXCEEDED
-    (screenModel.countDocuments as jest.Mock).mockResolvedValueOnce(105);
+    (conversionJobModel.aggregate as jest.Mock).mockResolvedValueOnce([{ _id: 'BMS_DSPF_TO_REACT', units: 105 }]);
     const exceededRes = await service.listOrganizationUsage({ limit: 10 });
     expect(exceededRes.items[0].health).toBe(UsageHealthStatus.EXCEEDED);
   });

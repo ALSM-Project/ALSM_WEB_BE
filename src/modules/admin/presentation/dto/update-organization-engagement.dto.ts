@@ -38,6 +38,10 @@ export class OrganizationEngagementLimitsDto {
   aiValidationEnabled?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  aiSuggestedFixEnabled?: boolean;
+
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(1_000_000)
@@ -70,6 +74,10 @@ export class UpdateOrganizationEngagementDto {
   @IsOptional()
   @IsDateString()
   trialExpiresAt?: string;
+
+  @IsOptional()
+  @IsIn(['RULE_BASED_ONLY', 'EXTERNAL_AI_ALLOWED'])
+  aiPrivacyPolicy?: 'RULE_BASED_ONLY' | 'EXTERNAL_AI_ALLOWED';
 
   @IsOptional()
   @IsObject()

@@ -34,7 +34,7 @@ describe('Enterprise Quotes and Service Usage', () => {
   } as unknown as Model<Project>;
 
   const conversionJobModel = {
-    countDocuments: jest.fn().mockResolvedValue(15),
+    countDocuments: jest.fn().mockResolvedValue(15), aggregate: jest.fn().mockResolvedValue([{ _id: 'BMS_DSPF_TO_REACT', units: 15 }]),
   } as unknown as Model<ConversionJob>;
 
   let service: SalesCrmService;

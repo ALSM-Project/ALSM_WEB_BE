@@ -35,9 +35,59 @@ export interface ConversionJobRecord {
   startedAt?: Date;
   completedAt?: Date;
 }
+export interface ConversionExecutionRecord extends ConversionJobRecord {
+  deliveryBatchId?: string;
+  sourceSnapshotReference?: string;
+}
+
+export interface ConversionDelivery {
+  conversionJobId: string;
+  executionGeneration?: number;
+}
+
+export const COBOL_BATCH_SOURCE = Symbol('COBOL_BATCH_SOURCE');
+export interface CobolBatchSourcePort {
+  batchSize(): number | undefined;
+  capture(organizationId: string, projectId: string): Promise<string | undefined>;
+}
+export interface OperationalJobQuery {
+  organizationIds?: string[];
+  projectIds?: string[];
+  status?: ConversionJobStatus;
+  conversionType?: ConversionType;
+  from?: Date;
+  to?: Date;
+  search?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface OperationalStatusCounts {
+  total: number;
+  queued: number;
+  processing: number;
+  completed: number;
+  failed: number;
+  dead: number;
+  cancelled: number;
+}
+
+export interface ConversionQueueHealth {
+  workerEnabled: boolean;
+  queueConnected: boolean;
+  workerAvailable: boolean;
+  workerCount: number;
+  waiting: number;
+  active: number;
+  completed: number;
+  failed: number;
+  delayed: number;
+  checkedAt: string;
+}
+
 export interface ConversionJobRepository {
   create(
-    input: Omit<ConversionJobRecord, 'id' | 'createdAt' | 'updatedAt'>,
+    input: Omit<ConversionExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<ConversionJobRecord>;
   findById(id: string, organizationId: string): Promise<ConversionJobRecord | null>;
   findByIdAnyOrganization(id: string): Promise<ConversionJobRecord | null>;
@@ -47,6 +97,21 @@ export interface ConversionJobRepository {
     screenId: string,
     organizationId: string,
   ): Promise<ConversionJobRecord[]>;
+  findActiveScreens?(
+    projectId: string,
+    organizationId: string,
+    screenIds: string[],
+    updatedAfter: Date,
+  ): Promise<Set<string>>;
+  queryOperationalJobs?(query: OperationalJobQuery): Promise<{
+    items: ConversionJobRecord[];
+    total: number;
+    counts: OperationalStatusCounts;
+  }>;
+  findLatestCompletedAt?(organizationIds?: string[], projectIds?: string[]): Promise<Date | null>;
+  findManyAnyOrganization?(ids: string[]): Promise<ConversionJobRecord[]>;
+  /** Queue deliveries (a batch counts once) of the organization still queued or running. */
+  countWaitingDeliveries?(organizationId: string, queuedAfter: Date): Promise<number>;
   /** FAILED/DEAD -> QUEUED with attempts reset; `priority` also moves it up the queue. */
   retry(
     id: string,
@@ -58,14 +123,15 @@ export interface ConversionJobRepository {
     token: string,
     leaseExpiresAt: Date,
     executionGeneration: number,
-  ): Promise<ConversionJobRecord | null>;
+    deliveryBatchId?: string,
+  ): Promise<ConversionExecutionRecord | null>;
   renewProcessingLease(id: string, token: string, leaseExpiresAt: Date): Promise<boolean>;
   releaseProcessingForRetry(id: string, token: string): Promise<boolean>;
   markAbandonedFailed(id: string, executionGeneration: number): Promise<boolean>;
   listDeliveryRecoveryCandidates(
     queuedBefore: Date,
     afterId?: string,
-  ): Promise<ConversionJobRecord[]>;
+  ): Promise<ConversionExecutionRecord[]>;
   markUndeliveredFailed(
     id: string,
     executionGeneration: number,
@@ -94,20 +160,52 @@ export interface ConversionQueuePort {
   deliveryState(
     conversionJobId: string,
     executionGeneration: number,
+    deliveryBatchId?: string,
   ): Promise<'pending' | 'terminal' | 'missing'>;
   enqueue(
     conversionJobId: string,
     priority: ConversionPriority,
     executionGeneration?: number,
+    options?: ConversionEnqueueOptions,
   ): Promise<void>;
+  enqueueBatch?(
+    id: string,
+    priority: ConversionPriority,
+    deliveries: ConversionDelivery[],
+    options?: ConversionEnqueueOptions,
+  ): Promise<void>;
+  getHealth?(): Promise<ConversionQueueHealth>;
+  /** Running deliveries, then waiting ones in the exact order the queue will serve them. */
+  listLiveOrder?(limit: number): Promise<LiveQueueDelivery[]>;
+}
+export interface LiveQueueDelivery {
+  deliveryId: string;
+  state: 'RUNNING' | 'WAITING';
+  conversionJobIds: string[];
+  tier: ConversionPriority | 'UNKNOWN';
+  fairnessRank: number;
+  queuePriority: number;
+  enqueuedAt: string | null;
+  startedAt: string | null;
 }
 export const CONVERSION_QUEUE = Symbol('CONVERSION_QUEUE');
+/**
+ * fairnessRank: how many deliveries of the same organization are already waiting. Within a
+ * priority tier the queue serves rank 0 of every organization before anyone's rank 1, so a
+ * large submission cannot hold back other organizations (round-robin between tenants).
+ */
+export interface ConversionEnqueueOptions {
+  fairnessRank?: number;
+  /** Only used to label the queue log line. */
+  organizationId?: string;
+}
 export interface ConversionEngineInput {
   conversionJobId: string;
   organizationId: string;
   projectId: string;
   screenId?: string;
   inputReference?: string;
+  sourceSnapshotReference?: string;
   conversionType: ConversionType;
 }
 export interface ConversionEngineOutput {
@@ -116,5 +214,8 @@ export interface ConversionEngineOutput {
 }
 export interface ConversionEnginePort {
   execute(input: ConversionEngineInput): Promise<ConversionEngineOutput>;
+  executeBatch?(
+    inputs: ConversionEngineInput[],
+  ): Promise<Map<string, ConversionEngineOutput | Error>>;
 }
 export const CONVERSION_ENGINE = Symbol('CONVERSION_ENGINE');

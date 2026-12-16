@@ -48,6 +48,11 @@ export class ExportConfigurationDto {
   @IsBoolean()
   includeDocumentation!: boolean;
 
+  @ApiProperty({ example: false, required: false })
+  @IsOptional()
+  @IsBoolean()
+  includeMigratedData?: boolean;
+
   @ApiProperty({ example: ['scr-login', 'scr-dashboard'], type: [String] })
   @IsArray()
   @IsString({ each: true })
@@ -57,6 +62,17 @@ export class ExportConfigurationDto {
   @IsOptional()
   @IsString()
   projectName?: string;
+
+  @ApiProperty({ example: 'source', enum: ['source', 'ready-to-run'], required: false })
+  @IsOptional()
+  @IsEnum(['source', 'ready-to-run'])
+  exportMode?: 'source' | 'ready-to-run';
+
+  @ApiProperty({ example: 'http://localhost:3000/api/v1', required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  publicApiBaseUrl?: string;
 }
 
 export const CUSTOM_NOTES_MAX_LENGTH = 2000;
@@ -84,6 +100,11 @@ export class PartnerExportOptionsDto {
   @ApiProperty({ example: true, description: 'README, setup guide and release notes' })
   @IsBoolean()
   includeDocumentation!: boolean;
+
+  @ApiProperty({ example: false, required: false, description: 'Include prepared VSAM-to-PostgreSQL CSV datasets and import scripts' })
+  @IsOptional()
+  @IsBoolean()
+  includeMigratedData?: boolean;
 
   @ApiProperty({ example: 'Core Banking Screens', required: false })
   @IsOptional()

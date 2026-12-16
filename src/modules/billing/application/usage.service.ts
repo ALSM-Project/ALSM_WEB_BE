@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Inject, Injectable, Logger } from '@nestjs/common';
 import {
   BILLING_USAGE_REPOSITORY,
   IBillingUsageRepository,
@@ -14,12 +14,27 @@ export class UsageService {
     private readonly usageRepo: IBillingUsageRepository,
   ) {}
 
+  /** Usage for the signed-in user; a workspace they do not belong to is never reported. */
+  async getMemberUsageStats(userId: string, requestedId?: string, defaultId?: string) {
+    if (!this.usageRepo.findMemberOrganizationId) {
+      return this.getUsageStats(userId, requestedId || defaultId || userId);
+    }
+    const organizationId = await this.usageRepo.findMemberOrganizationId(userId, requestedId || defaultId);
+    if (requestedId && organizationId !== requestedId) {
+      throw new ForbiddenException({
+        code: 'ORGANIZATION_ACCESS_DENIED',
+        message: 'You do not have access to this organization',
+      });
+    }
+    return this.getUsageStats(userId, organizationId ?? userId);
+  }
+
   async getUsageStats(userId: string, organizationId: string) {
     let targetOrgId = organizationId;
 
     // Check organization quota & contract first for enterprise organizations
     const orgQuota = this.usageRepo.findOrganizationQuota
-      ? await this.usageRepo.findOrganizationQuota(organizationId)
+      ? await this.usageRepo.findOrganizationQuota(organizationId, userId)
       : null;
 
     let planTier: string = 'STARTER';
@@ -87,15 +102,22 @@ export class UsageService {
     }
 
     const projectCount = await this.usageRepo.countProjectsByOrganization(targetOrgId);
-    const programCount = this.usageRepo.countProgramsByOrganization
-      ? await this.usageRepo.countProgramsByOrganization(targetOrgId)
+    const storageUsedGb = this.usageRepo.calculateStorageUsageGb
+      ? await this.usageRepo.calculateStorageUsageGb(targetOrgId)
       : 0;
 
-    const periodStart = subscription?.currentPeriodStart || new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-    const conversionCount = await this.usageRepo.countConversionsByOrganizationSince(
-      targetOrgId,
-      periodStart,
-    );
+    const now = new Date();
+    const contractStart = isContractPlan ? orgQuota?.quotaPeriodStart : undefined;
+    const periodStart =
+      contractStart || subscription?.currentPeriodStart || new Date(now.getFullYear(), now.getMonth(), 1);
+    const converted = this.usageRepo.countConvertedUnits
+      ? await this.usageRepo.countConvertedUnits(targetOrgId, periodStart)
+      : {
+          screens: await this.usageRepo.countConversionsByOrganizationSince(targetOrgId, periodStart),
+          programs: this.usageRepo.countProgramsByOrganization
+            ? await this.usageRepo.countProgramsByOrganization(targetOrgId)
+            : 0,
+        };
 
     const sixMonthsAgo = new Date();
     sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
@@ -111,13 +133,15 @@ export class UsageService {
         name: planName,
         contractNumber,
         isContractPlan,
+        contractStatus: orgQuota?.contractStatus,
       },
+      period: { start: periodStart, basis: contractStart ? ('CONTRACT' as const) : ('MONTH' as const) },
       screens: {
-        used: conversionCount,
+        used: converted.screens,
         max: maxScreens,
       },
       programs: {
-        used: programCount,
+        used: converted.programs,
         max: maxPrograms,
       },
       projects: {
@@ -125,7 +149,7 @@ export class UsageService {
         max: maxProjects,
       },
       storage: {
-        usedGb: 0,
+        usedGb: storageUsedGb,
         maxGb: maxStorageGb,
       },
       monthlyConversions: formattedMonthly,

@@ -3,6 +3,25 @@ import { ValidationRunSchema } from '../src/modules/validation/infrastructure/va
 import { ValidationExecutionOutcome } from '../src/modules/validation/domain/validation-execution-metadata';
 
 describe('MongoValidationRunRepository query isolation', () => {
+  it('requeues only scoped processing runs that have never claimed provider execution', async () => {
+    const updateOne = jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ modifiedCount: 1 }) });
+    const repository = new MongoValidationRunRepository({ updateOne } as never);
+
+    await repository.markQueuedBeforeProviderExecution('run', 'project', 'org');
+
+    expect(updateOne).toHaveBeenCalledWith(
+      {
+        _id: 'run',
+        projectId: 'project',
+        organizationId: 'org',
+        status: { $in: ['QUEUED', 'PROCESSING'] },
+        providerExecutionStartedAt: { $exists: false },
+        resultsPersistedAt: { $exists: false },
+      },
+      { $set: { status: 'QUEUED', waitReason: undefined, eligibleAt: undefined }, $unset: { startedAt: 1 } },
+    );
+  });
+
   it('claims provider execution atomically with tenant isolation and durable acknowledgment', async () => {
     const exec = jest.fn().mockResolvedValue({ modifiedCount: 1 });
     const updateOne = jest.fn().mockReturnValue({ exec });
@@ -127,7 +146,7 @@ describe('MongoValidationRunRepository query isolation', () => {
       },
       expect.objectContaining({
         $set: expect.objectContaining({ status: 'COMPLETED', findingCount: 2 }),
-        $unset: { activeExecutionKey: 1 },
+        $unset: { activeExecutionKey: 1, dispatchCheckAt: 1, waitReason: 1, eligibleAt: 1 },
       }),
     );
   });
@@ -154,7 +173,7 @@ describe('MongoValidationRunRepository query isolation', () => {
           status: 'FAILED',
           failureCode: 'AI_PROVIDER_TIMEOUT',
         }),
-        $unset: { activeExecutionKey: 1 },
+        $unset: { activeExecutionKey: 1, dispatchCheckAt: 1, waitReason: 1, eligibleAt: 1 },
       }),
     );
   });

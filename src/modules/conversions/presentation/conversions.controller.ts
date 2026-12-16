@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Query, UseGuards } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiHeader,
@@ -7,7 +7,12 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { ConversionJobService } from '../application/conversion-job.service';
+import {
+  ConversionJobService,
+  OperationalServiceModel,
+} from '../application/conversion-job.service';
+import { ConversionJobStatus } from '../domain/conversion-job.types';
+import { ConversionType } from '../../projects/domain/project.types';
 import { GetConversionResultService } from '../application/get-conversion-result.service';
 import {
   BulkCreateConversionJobDto,
@@ -20,6 +25,7 @@ import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { PermissionsGuard } from '../../../shared/security/permissions.guard';
 import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
+import { ManagedWorkGuard } from './managed-work.guard';
 
 @ApiTags('Conversion Jobs')
 @ApiBearerAuth()
@@ -37,6 +43,7 @@ export class ConversionsController {
   ) {}
 
   @Post('projects/:projectId/conversions')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Submit single screen conversion job',
     description: 'Enqueues legacy screen source code for conversion.',
@@ -95,6 +102,7 @@ export class ConversionsController {
   }
 
   @Post('projects/:projectId/conversions/bulk')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Submit bulk screen conversion jobs',
     description: 'Enqueues multiple screens for batch processing.',
@@ -119,6 +127,81 @@ export class ConversionsController {
     @Headers('x-organization-id') organizationId: string | undefined,
   ) {
     return this.conversions.listQueueProjects(user.userId, organizationId);
+  }
+
+  @Get('conversion-queue/jobs')
+  @UseGuards(PermissionsGuard)
+  @RequirePermissions('conversions.queue.view')
+  @ApiOperation({
+    summary: 'Operational monitoring list and metrics across authorized scope',
+  })
+  async listOperationalJobs(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationHeader: string | undefined,
+    @Query('organizationId') organizationId?: string,
+    @Query('projectId') projectId?: string,
+    @Query('serviceMode') serviceMode?: OperationalServiceModel,
+    @Query('status') status?: ConversionJobStatus,
+    @Query('conversionType') conversionType?: ConversionType,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.conversions.listOperationalJobs(user.userId, organizationHeader, {
+      organizationId,
+      projectId,
+      serviceMode,
+      status,
+      conversionType,
+      from,
+      to,
+      search,
+      page: page ? Number(page) : undefined,
+      limit: limit ? Number(limit) : undefined,
+    });
+  }
+
+  @Get('conversion-queue/jobs/:id')
+  @UseGuards(PermissionsGuard)
+  @RequirePermissions('conversions.queue.view')
+  @ApiOperation({
+    summary: 'Get sanitized operational job details within authorized monitoring scope',
+  })
+  async getOperationalJobDetail(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationHeader: string | undefined,
+    @Param('id') id: string,
+  ) {
+    return this.conversions.getOperationalJobDetail(user.userId, organizationHeader, id);
+  }
+
+  @Get('conversion-queue/worker-health')
+  @UseGuards(PermissionsGuard)
+  @RequirePermissions('conversions.queue.view')
+  @ApiOperation({
+    summary: 'Get live BullMQ conversion queue and worker health metrics',
+  })
+  async getWorkerHealth(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationHeader: string | undefined,
+  ) {
+    return this.conversions.getWorkerHealth(user.userId, organizationHeader);
+  }
+
+  @Get('conversion-queue/live-order')
+  @UseGuards(PermissionsGuard)
+  @RequirePermissions('conversions.queue.view')
+  @ApiOperation({
+    summary:
+      'Live serving order of the shared conversion queue (fair queueing between organizations)',
+  })
+  async getLiveQueueOrder(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationHeader: string | undefined,
+  ) {
+    return this.conversions.getLiveQueueOrder(user.userId, organizationHeader);
   }
 
   @Get('projects/:projectId/conversions')
@@ -185,6 +268,7 @@ export class ConversionsController {
   }
 
   @Post('conversions/:id/retry')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Retry a failed conversion job',
     description: 'Re-enqueues failed conversion job.',
@@ -195,14 +279,17 @@ export class ConversionsController {
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationId: string | undefined,
     @Param('id') id: string,
+    @Body() body?: { reason?: string },
   ) {
-    return this.conversions.retry(user.userId, organizationId, id);
+    return this.conversions.retry(user.userId, organizationId, id, body?.reason);
   }
 
   @Post('projects/:projectId/screens/:screenId/ai-remediate')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Apply AI syntax patch to a failed COBOL program and re-run conversion',
-    description: 'Patches known parser blockers in the source code using AI rules and starts a fresh conversion job.',
+    description:
+      'Patches known parser blockers in the source code using AI rules and starts a fresh conversion job.',
   })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiParam({ name: 'screenId', description: 'Screen/Program ID' })

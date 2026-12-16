@@ -669,9 +669,37 @@ export class BankAccountService {
       return null;
     }
 
-    const doc = docs[0];
-    const approvedBy = doc.updatedBy?.toString() || doc.createdBy?.toString();
-    const approvedAt = doc.updatedAt || doc.createdAt;
+    return this.buildReceivingConfig(docs[0], false);
+  }
+
+  /**
+   * Resolves the active receiving bank account (preferring the default VND account)
+   * with decrypted account number for VietQR / payment instruction generation.
+   */
+  async getActiveReceivingConfig(
+    currency = 'VND',
+  ): Promise<ApprovedReceivingBankConfig | null> {
+    const doc = await this.bankAccountModel
+      .findOne({ status: 'active', currency: currency.trim().toUpperCase() })
+      .sort({ isDefault: -1, updatedAt: -1 })
+      .exec();
+
+    if (!doc) {
+      return null;
+    }
+
+    return this.buildReceivingConfig(doc, true);
+  }
+
+  private buildReceivingConfig(
+    doc: BankAccountDocument,
+    allowFallbackApprover: boolean,
+  ): ApprovedReceivingBankConfig | null {
+    const approvedBy =
+      doc.updatedBy?.toString() ||
+      doc.createdBy?.toString() ||
+      (allowFallbackApprover ? 'PLATFORM_ADMIN' : '');
+    const approvedAt = doc.updatedAt || doc.createdAt || (allowFallbackApprover ? new Date() : undefined);
     const bankId = (doc.bin || '').trim();
     const bankName = (doc.bankName || '').trim();
     const accountName = (doc.accountHolderName || '').trim();
@@ -706,9 +734,9 @@ export class BankAccountService {
         approvedBy,
         approvedAt,
       };
-    } catch (error) {
+    } catch (err) {
       this.logger.warn(
-        `Unable to decrypt default ${normalizedCurrency} receiving bank account ${doc._id.toString()}`,
+        `Failed to decrypt active bank account ${doc._id.toString()}: ${(err as Error)?.message || err}`,
       );
       return null;
     }

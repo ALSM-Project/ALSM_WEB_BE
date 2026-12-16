@@ -68,6 +68,7 @@ export interface SendQuoteDto {
 
 import { renderEnterpriseCrmEmailHtml } from './crm-email-template.helper';
 import { NotificationsService } from '../../notifications/notifications.service';
+import { countConvertedUnits, usagePeriodStart } from '../../billing/infrastructure/persistence/converted-units';
 
 @Injectable()
 export class SalesCrmService {
@@ -387,7 +388,7 @@ export class SalesCrmService {
         deliveryStatus = 'FAILED';
         throw new BadRequestException({
           code: 'EMAIL_SEND_FAILED',
-          message: `Lỗi gửi email SMTP: ${err.message}`,
+          message: `SMTP email delivery error: ${err.message}`,
         });
       }
     }
@@ -399,7 +400,7 @@ export class SalesCrmService {
       summary: dto.subject,
       durationMinutes: 5,
       outcome: deliveryStatus,
-      actionItems: 'Chờ khách hàng phản hồi thông tin pháp nhân doanh nghiệp',
+      actionItems: 'Awaiting customer legal entity details',
       notes: dto.content,
       performedBy: userId,
       createdAt: new Date(),
@@ -619,8 +620,6 @@ export class SalesCrmService {
 
   async scheduleDemo(userId: string, leadId: string, dto: ScheduleDemoDto) {
     const doc = await this.findLeadById(leadId);
-    const meetCode = `${randomBytes(3).toString('hex')}-${randomBytes(4).toString('hex')}-${randomBytes(3).toString('hex')}`;
-    const meetLink = `https://meet.google.com/${meetCode}`;
 
     const title = dto.topic?.trim() || dto.title?.trim() || 'Product Demo';
     const description = dto.description?.trim() || [dto.agenda, dto.notes].filter(Boolean).join('\n') || undefined;
@@ -632,7 +631,7 @@ export class SalesCrmService {
       title,
       scheduledAt: new Date(dto.scheduledAt),
       description,
-      meetLink,
+      meetLink: '',
       durationMinutes,
       attendees,
       status: 'SCHEDULED' as const,
@@ -653,7 +652,7 @@ export class SalesCrmService {
       action: 'LEAD_DEMO_SCHEDULED',
       resourceType: 'LEAD',
       resourceId: doc.id,
-      metadata: { title, meetLink },
+      metadata: { title },
     });
 
     if (this.notificationsService) {
@@ -1514,9 +1513,16 @@ export class SalesCrmService {
     const items: any[] = [];
     for (const org of orgs) {
       let convCount = 0;
+      let programCount = 0;
       let projCount = 0;
       if (this.conversionJobModel) {
-        convCount = await this.conversionJobModel.countDocuments({ organizationId: org._id });
+        const units = await countConvertedUnits(
+          this.conversionJobModel,
+          String(org._id),
+          await usagePeriodStart(this.conversionJobModel, org),
+        );
+        convCount = units.screens;
+        programCount = units.programs;
       }
       if (this.projectModel) {
         projCount = await this.projectModel.countDocuments({ organizationId: org._id, deletedAt: null });
@@ -1551,7 +1557,7 @@ export class SalesCrmService {
         },
         programCapacity: {
           allocated: org.limits?.maxPrograms || org.contractCapacity?.programCapacity || 25,
-          used: Math.round(convCount * 0.4),
+          used: programCount,
         },
         projectCapacity: {
           allocated: org.limits?.maxProjects || org.contractCapacity?.projectCapacity || 10,

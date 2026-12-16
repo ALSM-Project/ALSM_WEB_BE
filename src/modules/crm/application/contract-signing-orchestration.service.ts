@@ -155,7 +155,7 @@ export class ContractSigningOrchestrationService {
         {
           signerId: `alsm-${contract.contract.createdByUserId}`,
           party: 'ALSM',
-          fullName: 'Đại diện ALSM',
+          fullName: 'ALSM Representative',
           email: input.actor.email,
           sequence: 1,
         },
@@ -207,8 +207,8 @@ export class ContractSigningOrchestrationService {
       await notifications.create({
         recipientUserIds: [customerUser.id],
         type: 'CONTRACT_SIGNING_READY',
-        title: 'Hợp đồng sẵn sàng để ký điện tử',
-        message: `Hợp đồng ${contract.contract.contractNumber} đã được gửi ký trực tuyến qua ${readiness.providerKey}.`,
+        title: 'Contract ready for electronic signing',
+        message: `Contract ${contract.contract.contractNumber} has been sent for online signing via ${readiness.providerKey}.`,
         eventKey,
         resourceType: 'CONTRACT',
         resourceId: contract.contract.id,

@@ -815,7 +815,10 @@ function normalizeSyntaxQuirks(lines: string[], changes: NormalizationChange[]):
 
     // Intrinsic functions unsupported by tool2java: TEST-NUMVAL-C, NUMVAL-C, TRIM, INTEGER-OF-DATE
     if (/FUNCTION\s+TEST-NUMVAL(-C)?\s*\([^)]+\)\s*=\s*0/i.test(line)) {
-      lines[i] = line.replace(/FUNCTION\s+TEST-NUMVAL(-C)?\s*\(([^)]+)\)\s*=\s*0/gi, '$2 IS NUMERIC');
+      lines[i] = line.replace(
+        /FUNCTION\s+TEST-NUMVAL(-C)?\s*\(([^)]+)\)\s*=\s*0/gi,
+        '$2 IS NUMERIC',
+      );
       changes.push({
         kind: 'DEFAULT_MADE_EXPLICIT',
         line: i + 1,
@@ -823,7 +826,10 @@ function normalizeSyntaxQuirks(lines: string[], changes: NormalizationChange[]):
       });
     }
     if (/FUNCTION\s+(NUMVAL-C|NUMVAL|TRIM|INTEGER-OF-DATE)\s*\([^)]+\)/i.test(line)) {
-      lines[i] = line.replace(/FUNCTION\s+(NUMVAL-C|NUMVAL|TRIM|INTEGER-OF-DATE)\s*\(([^)]+)\)/gi, '$2');
+      lines[i] = line.replace(
+        /FUNCTION\s+(NUMVAL-C|NUMVAL|TRIM|INTEGER-OF-DATE)\s*\(([^)]+)\)/gi,
+        '$2',
+      );
       changes.push({
         kind: 'DEFAULT_MADE_EXPLICIT',
         line: i + 1,
@@ -842,17 +848,19 @@ export function normalizeCicsSource(source: string): NormalizationResult {
         const testVar = p1.trim();
         const scrnVar = p2.trim();
         const mapName = p3.trim();
-        return `           IF (FLG-${testVar}-NOT-OK\r\n` +
-               `           OR  FLG-${testVar}-BLANK)\r\n` +
-               `           AND CDEMO-PGM-REENTER\r\n` +
-               `               MOVE DFHRED             TO\r\n` +
-               `                    ${scrnVar}C OF ${mapName}O\r\n` +
-               `               IF  FLG-${testVar}-BLANK\r\n` +
-               `                   MOVE '*'\r\n` +
-               `                               TO  ${scrnVar}O OF ${mapName}O\r\n` +
-               `               END-IF\r\n` +
-               `           END-IF.`;
-      }
+        return (
+          `           IF (FLG-${testVar}-NOT-OK\r\n` +
+          `           OR  FLG-${testVar}-BLANK)\r\n` +
+          `           AND CDEMO-PGM-REENTER\r\n` +
+          `               MOVE DFHRED             TO\r\n` +
+          `                    ${scrnVar}C OF ${mapName}O\r\n` +
+          `               IF  FLG-${testVar}-BLANK\r\n` +
+          `                   MOVE '*'\r\n` +
+          `                               TO  ${scrnVar}O OF ${mapName}O\r\n` +
+          `               END-IF\r\n` +
+          `           END-IF.`
+        );
+      },
     );
   }
   const eol = source.includes('\r\n') ? '\r\n' : '\n';

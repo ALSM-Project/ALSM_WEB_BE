@@ -2,6 +2,8 @@ import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { ProjectService } from '../../projects/application/project.service';
 import {
+  BulkScreenUpsertInput,
+  BulkScreenUpsertResult,
   SCREEN_REPOSITORY,
   ScreenDependencyDiagnostics,
   ScreenRecord,
@@ -43,6 +45,33 @@ export class ScreenService {
     });
   }
 
+  async bulkUpsertForUpload(inputs: BulkScreenUpsertInput[]): Promise<BulkScreenUpsertResult> {
+    if (this.screens.bulkUpsertForUpload) {
+      return this.screens.bulkUpsertForUpload(inputs);
+    }
+    const screens: ScreenRecord[] = [];
+    const failedNames: { name: string; reason: string }[] = [];
+    const concurrency = 4;
+    for (let i = 0; i < inputs.length; i += concurrency) {
+      const slice = inputs.slice(i, i + concurrency);
+      const settled = await Promise.allSettled(
+        slice.map((item) =>
+          this.create(item.organizationId, item.projectId, item.createdBy, {
+            name: item.name,
+            sourceType: item.sourceType,
+            inputReference: item.inputReference,
+            sizeBytes: item.sizeBytes,
+          }),
+        ),
+      );
+      settled.forEach((res, idx) => {
+        if (res.status === 'fulfilled') screens.push(res.value);
+        else failedNames.push({ name: slice[idx].name, reason: String(res.reason) });
+      });
+    }
+    return { screens, createdCount: screens.length, failedNames };
+  }
+
   /** Internal, called by UploadConversionSourceService right after it creates a COBOL screen
    * — org/project auth has already been resolved for the upload itself, same as create(). */
   async recordDependencyDiagnostics(
@@ -51,6 +80,23 @@ export class ScreenService {
     diagnostics: ScreenDependencyDiagnostics,
   ): Promise<void> {
     await this.screens.updateDependencyDiagnostics(screenId, organizationId, diagnostics);
+  }
+
+  async bulkRecordDependencyDiagnostics(
+    updates: Array<{ id: string; organizationId: string; diagnostics: ScreenDependencyDiagnostics }>,
+  ): Promise<void> {
+    if (updates.length === 0) return;
+    if (this.screens.bulkUpdateDependencyDiagnostics) {
+      await this.screens.bulkUpdateDependencyDiagnostics(updates);
+      return;
+    }
+    const concurrency = 4;
+    for (let i = 0; i < updates.length; i += concurrency) {
+      const slice = updates.slice(i, i + concurrency);
+      await Promise.all(
+        slice.map((u) => this.screens.updateDependencyDiagnostics(u.id, u.organizationId, u.diagnostics)),
+      );
+    }
   }
 
   async list(

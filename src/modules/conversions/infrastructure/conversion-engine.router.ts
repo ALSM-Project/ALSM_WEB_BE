@@ -16,6 +16,15 @@ export class ConversionEngineRouter implements ConversionEnginePort {
     private readonly cobolJavaAdapter: CobolJavaConversionAdapter,
   ) {}
 
+  executeBatch(
+    inputs: ConversionEngineInput[],
+  ): Promise<Map<string, ConversionEngineOutput | Error>> {
+    if (inputs.some((input) => input.conversionType !== ConversionType.COBOL_TO_JAVA)) {
+      throw new Error('Incompatible jobs in the COBOL batch');
+    }
+    return this.cobolJavaAdapter.executeBatch(inputs);
+  }
+
   async execute(input: ConversionEngineInput): Promise<ConversionEngineOutput> {
     switch (input.conversionType) {
       case ConversionType.BMS_DSPF_TO_REACT:

@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -9,12 +10,21 @@ import { DeliverableDocument } from '../infrastructure/deliverable.schema';
 import { DeliverableRecord } from '../domain/deliverable.types';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { CreateDeliverableCandidateDto } from '../presentation/deliverable.dto';
+import { NotificationsService } from '../../notifications/notifications.service';
+import { OrganizationRole } from '../../organizations/domain/organization.types';
+import { Project, ProjectDocument } from '../../projects/infrastructure/project.schema';
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
 
 @Injectable()
 export class DeliverableService {
   constructor(
     @InjectModel(DeliverableDocument.name)
     private readonly deliverableModel: Model<DeliverableDocument>,
+    @Optional() private readonly notifications?: NotificationsService,
+    @Optional()
+    @InjectModel(Project.name)
+    private readonly projectModel?: Model<ProjectDocument>,
+    @Optional() private readonly contractBilling?: ContractBillingService,
   ) {}
 
   private map(doc: DeliverableDocument): DeliverableRecord {
@@ -51,6 +61,9 @@ export class DeliverableService {
     projectId?: string,
     isInternalStaff = false,
   ): Promise<DeliverableRecord[]> {
+    if (!isInternalStaff && (!organizationId || !Types.ObjectId.isValid(organizationId))) {
+      return [];
+    }
     const filter: any = {};
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
       filter.organizationId = new Types.ObjectId(organizationId);
@@ -83,6 +96,9 @@ export class DeliverableService {
     if (!Types.ObjectId.isValid(id)) {
       throw new NotFoundException('Deliverable not found');
     }
+    if (!isInternalStaff && (!organizationId || !Types.ObjectId.isValid(organizationId))) {
+      throw new NotFoundException('Deliverable not found');
+    }
     const filter: any = { _id: new Types.ObjectId(id) };
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
       filter.organizationId = new Types.ObjectId(organizationId);
@@ -106,10 +122,31 @@ export class DeliverableService {
     organizationId: string,
     projectName = 'Enterprise Modernization Project',
   ): Promise<DeliverableRecord> {
+    if (!Types.ObjectId.isValid(dto.projectId)) {
+      throw new BadRequestException('Invalid projectId');
+    }
+    let resolvedOrgId = Types.ObjectId.isValid(organizationId) ? organizationId : '';
+    let resolvedProjectName = projectName;
+    if (this.projectModel) {
+      const project = await this.projectModel.findById(dto.projectId).exec();
+      if (!project) {
+        throw new NotFoundException('Project not found');
+      }
+      if (!resolvedOrgId && project.organizationId) {
+        resolvedOrgId = project.organizationId.toString();
+      }
+      if (project.name) {
+        resolvedProjectName = project.name;
+      }
+    }
+    if (!Types.ObjectId.isValid(resolvedOrgId)) {
+      throw new BadRequestException('Cannot determine a valid organizationId for deliverable');
+    }
+
     const doc = new this.deliverableModel({
       projectId: new Types.ObjectId(dto.projectId),
-      projectName,
-      organizationId: new Types.ObjectId(organizationId),
+      projectName: resolvedProjectName,
+      organizationId: new Types.ObjectId(resolvedOrgId),
       version: dto.version,
       title: dto.title,
       description: dto.description,
@@ -143,6 +180,12 @@ export class DeliverableService {
     if (!doc) {
       throw new NotFoundException('Deliverable not found');
     }
+    if (doc.status === 'PUBLISHED') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_ALREADY_PUBLISHED',
+        message: 'A published deliverable cannot be returned for internal review',
+      });
+    }
 
     doc.status = decision === 'APPROVED' ? 'APPROVED' : 'REVISION_REQUESTED';
     doc.teamLeadReview = {
@@ -154,6 +197,27 @@ export class DeliverableService {
     };
 
     await doc.save();
+    if (this.notifications && doc.uploadedByUserId && doc.uploadedByUserId !== user.userId) {
+      await this.notifications
+        .createForUsers({
+          recipientUserIds: [doc.uploadedByUserId],
+          type: 'DELIVERABLE_TEAM_LEAD_REVIEWED',
+          category: 'DOWNLOAD',
+          organizationId: doc.organizationId.toString(),
+          actorId: user.userId,
+          title:
+            decision === 'APPROVED'
+              ? 'Deliverable Candidate Approved'
+              : 'Deliverable Revision Requested',
+          message: `Deliverable "${doc.title}" (${doc.version}) was ${decision === 'APPROVED' ? 'approved' : 'returned for revision'} by Team Lead.`,
+          resourceType: 'DELIVERABLE',
+          resourceId: doc._id.toString(),
+          actionUrl: `/partners/projects/${doc.projectId.toString()}/workspace`,
+          eventKey: `deliverable-tl-review-${doc._id.toString()}-${decision}-${Date.now()}`,
+          metadata: { projectId: doc.projectId.toString(), version: doc.version, decision },
+        })
+        .catch(() => {});
+    }
     return this.map(doc);
   }
 
@@ -169,13 +233,49 @@ export class DeliverableService {
     if (!doc) {
       throw new NotFoundException('Deliverable not found');
     }
+    if (doc.status === 'PUBLISHED') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_ALREADY_PUBLISHED',
+        message: 'Deliverable has already been published',
+      });
+    }
+    if (doc.status !== 'APPROVED') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_NOT_APPROVED',
+        message: 'Deliverable must be approved by a Team Lead before publishing',
+      });
+    }
 
+    await this.contractBilling?.assertProjectAction(doc.projectId.toString(), doc.organizationId.toString(), 'DELIVERABLE_RELEASE');
     doc.status = 'PUBLISHED';
     doc.publishedAt = new Date();
     doc.publishedBy = user.userId;
     doc.publishedByName = user.email || 'ALSM Admin';
 
     await doc.save();
+    if (this.notifications) {
+      await this.notifications
+        .createForOrganizationMembers({
+          organizationId: doc.organizationId.toString(),
+          roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.MEMBER],
+          excludeUserIds: [user.userId],
+          type: 'DELIVERABLE_PUBLISHED',
+          category: 'DOWNLOAD',
+          actorId: user.userId,
+          title: 'Package Ready for Download',
+          message: `"${doc.title}" (${doc.version}) for ${doc.projectName} has been published and is ready to download.`,
+          resourceType: 'DELIVERABLE',
+          resourceId: doc._id.toString(),
+          actionUrl: '/downloads',
+          eventKey: `deliverable-published-${doc._id.toString()}`,
+          metadata: {
+            projectId: doc.projectId.toString(),
+            projectName: doc.projectName,
+            version: doc.version,
+          },
+        })
+        .catch(() => {});
+    }
     return this.map(doc);
   }
 
@@ -207,6 +307,12 @@ export class DeliverableService {
     if (!doc) {
       throw new NotFoundException('Deliverable not found');
     }
+    if (doc.status === 'DRAFT' || doc.status === 'IN_REVIEW') {
+      throw new BadRequestException({
+        code: 'DELIVERABLE_NOT_READY_FOR_CUSTOMER_REVIEW',
+        message: 'Deliverable is not yet published or ready for customer review',
+      });
+    }
 
     doc.status = decision === 'APPROVED' ? 'APPROVED' : 'REVISION_REQUESTED';
     doc.customerReview = {
@@ -218,6 +324,32 @@ export class DeliverableService {
     };
 
     await doc.save();
+    if (this.notifications) {
+      const staffRecipients = [doc.publishedBy, doc.uploadedByUserId].filter(
+        (uid): uid is string => Boolean(uid && uid !== user.userId),
+      );
+      if (staffRecipients.length) {
+        await this.notifications
+          .createForUsers({
+            recipientUserIds: staffRecipients,
+            type: 'DELIVERABLE_CUSTOMER_REVIEWED',
+            category: 'DOWNLOAD',
+            organizationId,
+            actorId: user.userId,
+            title:
+              decision === 'APPROVED'
+                ? 'Deliverable Approved by Customer'
+                : 'Deliverable Revision Requested by Customer',
+            message: `Customer ${decision === 'APPROVED' ? 'approved' : 'requested revisions for'} "${doc.title}" (${doc.version}).`,
+            resourceType: 'DELIVERABLE',
+            resourceId: doc._id.toString(),
+            actionUrl: `/partners/projects/${doc.projectId.toString()}/workspace`,
+            eventKey: `deliverable-cust-review-${doc._id.toString()}-${decision}-${Date.now()}`,
+            metadata: { projectId: doc.projectId.toString(), version: doc.version, decision },
+          })
+          .catch(() => {});
+      }
+    }
     return this.map(doc);
   }
 

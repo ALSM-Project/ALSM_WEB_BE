@@ -64,7 +64,7 @@ describe('PhoneVerificationService', () => {
         expect.objectContaining({
           phone,
           code: expect.stringMatching(/^\d{6}$/),
-          purpose: 'xác minh số điện thoại',
+          purpose: 'phone number verification',
         }),
       );
     });

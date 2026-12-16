@@ -7,6 +7,7 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Post,
   UseGuards,
@@ -22,6 +23,7 @@ import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import {
   InternalWorkingFileDto,
   InternalWorkingFileService,
@@ -45,12 +47,15 @@ export class InternalWorkingFilesController {
   constructor(
     private readonly workingFiles: InternalWorkingFileService,
     private readonly orgContext: OrganizationContextService,
+    @Optional() private readonly effectivePermissions?: EffectivePermissionsService,
   ) {}
 
-  private assertInternal(user: AuthenticatedUser) {
-    const isInternal =
-      user.isPlatformAdmin ||
-      (user.roles?.some((r: string) => INTERNAL_ROLES.includes(r.toUpperCase())) ?? false);
+  private async assertInternal(user: AuthenticatedUser) {
+    if (user.isPlatformAdmin) return;
+    const roles = this.effectivePermissions
+      ? await this.effectivePermissions.getUserRoles(user.userId)
+      : (user.roles ?? []);
+    const isInternal = roles.some((r: string) => INTERNAL_ROLES.includes(r.toUpperCase()));
     if (!isInternal) {
       throw new ForbiddenException(
         'Access denied: Internal working files are private to ALSM engineering staff and hidden from external customers.',
@@ -66,7 +71,7 @@ export class InternalWorkingFilesController {
     @Param('projectId') projectId: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    this.assertInternal(user);
+    await this.assertInternal(user);
     return this.workingFiles.listForProject(projectId);
   }
 
@@ -81,13 +86,13 @@ export class InternalWorkingFilesController {
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationHeader?: string,
   ) {
-    this.assertInternal(user);
+    await this.assertInternal(user);
     let orgId = '';
     try {
       const org = await this.orgContext.resolve(user.userId, organizationHeader);
       orgId = org.id;
     } catch {
-      orgId = '66d99ec12871af85557f89b1';
+      orgId = organizationHeader || '';
     }
     return this.workingFiles.create(projectId, orgId, dto, user);
   }
@@ -102,7 +107,7 @@ export class InternalWorkingFilesController {
     @Param('fileId') fileId: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    this.assertInternal(user);
+    await this.assertInternal(user);
     await this.workingFiles.delete(fileId);
   }
 }

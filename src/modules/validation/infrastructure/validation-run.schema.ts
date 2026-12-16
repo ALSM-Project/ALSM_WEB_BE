@@ -9,6 +9,7 @@ export type ValidationRunDocument = HydratedDocument<ValidationRun>;
 export class ValidationRun {
   @Prop({ type: Date })
   providerExecutionStartedAt?: Date;
+  @Prop() providerExecutionClaimId?: string;
 
   @Prop({ type: MongooseSchema.Types.ObjectId, required: true })
   organizationId!: Types.ObjectId;
@@ -20,6 +21,15 @@ export class ValidationRun {
   conversionJobId!: Types.ObjectId;
 
   @Prop() screenId?: string;
+
+  @Prop() targetFilePath?: string;
+  @Prop() requestedBy?: string;
+  @Prop() artifactFingerprint?: string;
+  @Prop() waitReason?: 'AI_QUOTA' | 'TENANT_CAPACITY';
+  @Prop() eligibleAt?: Date;
+  @Prop() dispatchConfirmedAt?: Date;
+  @Prop() dispatchCheckAt?: Date;
+  @Prop() dispatchFailures?: number;
 
   @Prop({ enum: ValidationRunStatus, required: true })
   status!: ValidationRunStatus;
@@ -38,6 +48,7 @@ export class ValidationRun {
   @Prop({ min: 0 }) redactionCount?: number;
   @Prop({ min: 0 }) selectedFileCount?: number;
   @Prop({ min: 0 }) inputCharacterCount?: number;
+  @Prop({ min: 0 }) truncatedFileCount?: number;
   @Prop({ min: 0 }) expectedFindingCount?: number;
   @Prop() resultsPersistedAt?: Date;
   @Prop() failureCode?: string;
@@ -63,3 +74,4 @@ ValidationRunSchema.index(
   { activeExecutionKey: 1 },
   { unique: true, sparse: true, name: 'unique_active_ai_validation_execution' },
 );
+ValidationRunSchema.index({ dispatchCheckAt: 1 }, { sparse: true });

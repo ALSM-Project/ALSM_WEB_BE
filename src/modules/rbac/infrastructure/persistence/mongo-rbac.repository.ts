@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { Role, RoleDocument } from '../schemas/role.schema';
 import { Permission, PermissionDocument } from '../schemas/permission.schema';
 import { RolePermission, RolePermissionDocument } from '../schemas/role-permission.schema';
@@ -255,6 +255,18 @@ export class MongoRbacRepository implements IRbacRepository {
     if (roleIds.length > 0) {
       const docs = roleIds.map((roleId) => ({ userId, roleId }));
       await this.userRoleModel.insertMany(docs);
+    }
+    // Synchronize denormalized user.role / user.roles so revoked roles do not persist via legacy User.role fallback.
+    if (Types.ObjectId.isValid(userId)) {
+      if (roleIds.length > 0) {
+        await this.userModel
+          .updateOne({ _id: new Types.ObjectId(userId) }, { $set: { roles: roleIds, role: roleIds[0] } })
+          .exec();
+      } else {
+        await this.userModel
+          .updateOne({ _id: new Types.ObjectId(userId) }, { $set: { roles: [] }, $unset: { role: 1 } })
+          .exec();
+      }
     }
     return roleIds;
   }

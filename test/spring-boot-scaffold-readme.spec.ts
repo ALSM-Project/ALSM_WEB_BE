@@ -79,22 +79,25 @@ describe('Java export README: how to run', () => {
 
   it('shows the commands with a real job name and the jobs that exist', () => {
     // Quoted so PowerShell does not split the argument at the first dot.
-    expect(readme).toContain('mvn spring-boot:run "-Dspring-boot.run.arguments=Vbka1200"');
-    expect(readme).toContain('Unknown lifecycle phase');
+    expect(readme).toContain('spring-boot:run "-Dspring-boot.run.arguments=Vbka1200"');
+    expect(readme).toContain('at the first dot');
     expect(readme).toContain('java -jar target/acme.jar Vbka1200');
     expect(readme).toContain('java -jar target/acme.jar\n');
     expect(readme).toContain('- `Vbka1200`');
-    expect(readme).toContain('mvn clean package');
+    expect(readme).toContain('./mvnw clean package');
     expect(readme).toContain('status: [COMPLETED]');
   });
 
-  it('explains which job runs without a name, the exit code, Config.properties and the in-memory database', () => {
-    expect(readme).toContain('**No argument:** it runs the first job');
-    expect(readme).toContain('exits - with code 0 only when the job ended `COMPLETED`');
+  it('explains Web API mode, Batch CLI exit codes, Config.properties, PostgreSQL and Flyway', () => {
+    expect(readme).toContain('## Quick start (Docker Compose');
+    expect(readme).toContain('Web API Mode (Default)');
+    expect(readme).toContain('Batch CLI Mode (Single Job Execution)');
+    expect(readme).toContain('exits with code `0` on `COMPLETED`');
     expect(readme).toContain('Config.properties');
-    expect(readme).toContain('jdbc:h2:mem:batchdb');
-    expect(readme).toContain('JDK 17 or newer (8, 11, 17 and 21 all work)');
-    expect(readme).not.toContain('does nothing');
+    expect(readme).toContain('PostgreSQL');
+    expect(readme).toContain('Flyway');
+    expect(readme).not.toContain('jdbc:h2:mem:batchdb');
+    expect(readme).not.toContain('hoang180904');
   });
 });
 

@@ -201,4 +201,30 @@ describe('PrepareAiValidationContextService', () => {
       }),
     );
   });
+
+  it('preserves full multi-hundred-line BMS TSX JSX body when within char limits', () => {
+    values.AI_MAX_FILE_CHARS = 100_000;
+    values.AI_MAX_TOTAL_CHARS = 200_000;
+    const largeTsxLines = [
+      "import { useState } from 'react';",
+      ...Array.from({ length: 80 }, (_, i) => `const field${i} = '';`),
+      'export function Coactup() {',
+      '  return (',
+      '    <div>',
+      ...Array.from({ length: 120 }, (_, i) => `      <span key={${i}}>Row ${i}</span>`),
+      '      <span id="footer-msg">F3=Exit</span>',
+      '    </div>',
+      '  );',
+      '}',
+    ];
+    const prepared = service.execute({
+      ...context,
+      conversionType: ConversionType.BMS_DSPF_TO_REACT,
+      sourceFiles: [{ path: 'COACTUP.bms', content: 'COACTUP DFHMSD\nF3 DFHMDF POS=(24,1),LENGTH=7' }],
+      targetFiles: [{ path: 'COACTUP.tsx', content: largeTsxLines.join('\n') }],
+    });
+
+    expect(prepared.input.targetFiles[0].content).toContain('<span id="footer-msg">F3=Exit</span>');
+    expect(prepared.input.targetFiles[0].lineCount).toBe(largeTsxLines.length);
+  });
 });

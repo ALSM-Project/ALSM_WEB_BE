@@ -2,6 +2,7 @@ import { ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import {
   ORGANIZATION_REPOSITORY,
+  OrganizationRecord,
   OrganizationRepository,
 } from '../../organizations/domain/organization.repository';
 import {
@@ -11,6 +12,23 @@ import {
 } from '../../projects/domain/project.types';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import { TEAM_REPOSITORY, TeamKind, TeamRepository } from '../../teams/domain/team.types';
+
+export type MonitoringScopeKind = 'PLATFORM' | 'ASSIGNED' | 'ORGANIZATION';
+
+export interface OperationalMonitoringScope {
+  scope: MonitoringScopeKind;
+  permissions: string[];
+  organizations: OrganizationRecord[];
+  projects: ProjectRecord[];
+}
+
+const OPERATIONS_MONITOR_ROLES = new Set([
+  'ADMIN',
+  'PLATFORM_ADMIN',
+  'SYSTEM_ADMIN',
+  'INTERNAL_SUPPORT',
+  'TEAM_LEAD',
+]);
 
 /** Conversion Staff access is the intersection of current organization membership,
  * current Conversion Team membership, and an explicit member/project assignment.
@@ -30,16 +48,38 @@ export class ConversionProjectAccessService {
     organizationId: string,
     projectId: string,
   ): Promise<void> {
-    if (!(await this.isConversionStaff(userId))) return; // Existing customer/admin contract.
+    const project = await this.projects.findById(projectId, organizationId);
+    if (!project) {
+      throw new ForbiddenException({
+        code: 'CONVERSION_PROJECT_ASSIGNMENT_REQUIRED',
+        message: 'Project does not belong to the authorized organization',
+      });
+    }
+    const roles = (await this.permissions.getUserRoles(userId)).map((role) => role.toUpperCase());
+    const requiresProjectAssignment = roles.some(
+      (role) =>
+        role === 'CONVERSION_STAFF' ||
+        role === 'STAFF' ||
+        role === 'INTERNAL_SUPPORT' ||
+        role === 'TEAM_LEAD',
+    );
+    if (!requiresProjectAssignment) return; // Existing customer / platform-admin contract.
     // A Team Lead's explicit allocation (UC-86) decides who works on the project: the staff
     // member it names has access, and anyone else loses it, whatever their team says.
-    const allocated = (await this.projects.findById(projectId, organizationId))?.assignedStaffId;
+    const allocated = project.assignedStaffId;
     if (allocated) {
       if (allocated === userId) return;
       throw new ForbiddenException({
         code: 'CONVERSION_PROJECT_ASSIGNMENT_REQUIRED',
         message: 'You are not assigned to this conversion project',
       });
+    }
+    if (
+      (project as { assignedTeamLeadId?: string }).assignedTeamLeadId === userId ||
+      (Array.isArray((project as { assignedStaff?: string[] }).assignedStaff) &&
+        ((project as { assignedStaff?: string[] }).assignedStaff ?? []).includes(userId))
+    ) {
+      return;
     }
     const teams = await this.teams.listForMember(userId, organizationId);
     if (
@@ -74,6 +114,15 @@ export class ConversionProjectAccessService {
       });
     }
     if (!(await this.isConversionStaff(userId))) {
+      if (await this.isOperationsMonitor(userId)) {
+        const cleanOrgHeader = organizationHeader?.trim();
+        const allProjects = cleanOrgHeader
+          ? await this.projects.findAll(cleanOrgHeader)
+          : await this.projects.findAll();
+        return allProjects
+          .filter((p) => !p.deletedAt)
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      }
       const organization = await this.context.resolve(userId, organizationHeader);
       return this.projects.findAll(organization.id);
     }
@@ -115,9 +164,73 @@ export class ConversionProjectAccessService {
     );
   }
 
+  async resolveMonitoringScope(
+    userId: string,
+    organizationHeader?: string,
+  ): Promise<OperationalMonitoringScope> {
+    const permissions = await this.permissions.getEffectivePermissions(userId);
+    if (
+      !permissions.some((permission) =>
+        ['conversions.queue.view', 'quality-review.manage'].includes(permission),
+      )
+    ) {
+      throw new ForbiddenException({
+        code: 'FORBIDDEN',
+        message: 'You do not have permission to view this queue',
+      });
+    }
+
+    const conversionStaff = await this.isConversionStaff(userId);
+    if (!conversionStaff && (await this.isOperationsMonitor(userId))) {
+      const cleanOrgHeader = organizationHeader?.trim();
+      const [allOrgs, allProjects] = await Promise.all([
+        this.organizations.findAll ? this.organizations.findAll() : Promise.resolve([]),
+        cleanOrgHeader ? this.projects.findAll(cleanOrgHeader) : this.projects.findAll(),
+      ]);
+      const activeProjects = allProjects.filter((p) => !p.deletedAt);
+      const scopedOrgs = cleanOrgHeader
+        ? allOrgs.filter((org) => org.id === cleanOrgHeader)
+        : allOrgs;
+      return {
+        scope: 'PLATFORM',
+        permissions,
+        organizations: scopedOrgs,
+        projects: activeProjects.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+      };
+    }
+
+    if (conversionStaff) {
+      const assignedProjects = await this.listQueueProjects(userId, organizationHeader);
+      const orgIds = [...new Set(assignedProjects.map((p) => p.organizationId))];
+      const orgs = (
+        await Promise.all(orgIds.map((orgId) => this.organizations.findById(orgId)))
+      ).filter((org): org is OrganizationRecord => Boolean(org));
+      return {
+        scope: 'ASSIGNED',
+        permissions,
+        organizations: orgs,
+        projects: assignedProjects,
+      };
+    }
+
+    const organization = await this.context.resolve(userId, organizationHeader);
+    const orgProjects = (await this.projects.findAll(organization.id)).filter((p) => !p.deletedAt);
+    return {
+      scope: 'ORGANIZATION',
+      permissions,
+      organizations: [organization],
+      projects: orgProjects.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+    };
+  }
+
   private async isConversionStaff(userId: string): Promise<boolean> {
     return (await this.permissions.getUserRoles(userId)).some(
       (role) => role.toUpperCase() === 'CONVERSION_STAFF',
     );
+  }
+
+  private async isOperationsMonitor(userId: string): Promise<boolean> {
+    const roles = await this.permissions.getUserRoles(userId);
+    return roles.some((role) => OPERATIONS_MONITOR_ROLES.has(role.toUpperCase()));
   }
 }

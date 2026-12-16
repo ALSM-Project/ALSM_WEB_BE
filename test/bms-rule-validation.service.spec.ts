@@ -202,4 +202,45 @@ export function Screen() {
 
     expect(result.findings).toHaveLength(0);
   });
+
+  it('detects deleted visible <span> label in multiline X-continuation BMS while ignoring ASKIP,DRK', () => {
+    const multilineBms = [
+      '1 |         DFHMDF ATTRB=(ASKIP,NORM),                        X',
+      "2 |                LENGTH=5,                                  X",
+      "3 |                POS=(1,1),                                 X",
+      "4 |                INITIAL='Tran:'",
+      '5 |         DFHMDF COLOR=NEUTRAL,                             X',
+      '6 |                LENGTH=14,                                 X',
+      '7 |                POS=(4,33),                                X',
+      "8 |                INITIAL='Update Account'",
+      '9 | FKEY05  DFHMDF ATTRB=(ASKIP,DRK),                         X',
+      '10 |                LENGTH=7,                                 X',
+      '11 |                POS=(24,23),                              X',
+      "12 |                INITIAL='F5=Save'",
+    ].join('\n');
+
+    const tsxWithoutHeader = [
+      '1 | export function COACTUP() {',
+      '2 |   return (',
+      '3 |     <div>',
+      "4 |       <span style={{ gridRow: 1, gridColumn: '1 / span 5' }}>{'Tran:'}</span>",
+      '5 |     </div>',
+      '6 |   );',
+      '7 | }',
+    ].join('\n');
+
+    const result = service.validate(
+      { path: 'COACTUP.bms', content: multilineBms },
+      { path: 'COACTUP.tsx', content: tsxWithoutHeader },
+    );
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]).toMatchObject({
+      category: BmsValidationCategory.MISSING_FIELD,
+      sourceLocation: { file: 'COACTUP.bms', startLine: 5 },
+      targetLocation: { file: 'COACTUP.tsx', startLine: 4 },
+    });
+    expect(result.findings[0].suggestion).toContain("{'Update Account'}");
+    expect(result.findings.some((f) => f.fieldName === 'FKEY05')).toBe(false);
+  });
 });

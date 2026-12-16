@@ -13,6 +13,7 @@ import { SaveMethodMappingDto } from './method-mapping.dto';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
+import { ManagedWorkGuard } from './managed-work.guard';
 
 @ApiTags('Method Mapping')
 @ApiBearerAuth()
@@ -53,6 +54,7 @@ export class MethodMappingController {
   }
 
   @Put('projects/:projectId/screens/:screenId/method-mapping')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Save COBOL→Java method mapping overrides (UC-28)',
     description:

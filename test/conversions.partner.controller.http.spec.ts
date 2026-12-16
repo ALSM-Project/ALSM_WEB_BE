@@ -8,6 +8,7 @@ import { GetConversionResultService } from '../src/modules/conversions/applicati
 import { EffectivePermissionsService } from '../src/modules/rbac/application/effective-permissions.service';
 import { JwtAuthGuard } from '../src/shared/security/jwt-auth.guard';
 import { ApiExceptionFilter } from '../src/shared/errors/api-exception.filter';
+import { ManagedWorkGuard } from '../src/modules/conversions/presentation/managed-work.guard';
 
 const PROJECT = '6650aa00aa00aa00aa00aa01';
 const SCREEN = '6650bb00bb00bb00bb00bb0a';
@@ -35,6 +36,8 @@ describe('UC-47 partner conversion endpoints (HTTP)', () => {
           return true;
         },
       })
+      .overrideGuard(ManagedWorkGuard)
+      .useValue({ canActivate: () => true })
       .compile();
     app = moduleRef.createNestApplication();
     app.useGlobalPipes(
@@ -128,5 +131,20 @@ describe('UC-47 partner conversion endpoints (HTTP)', () => {
     expect(response.status).toBe(201);
     expect(response.body.jobs).toHaveLength(1);
     expect(response.body.skipped[0].code).toBe('CONVERSION_ALREADY_IN_PROGRESS');
+  });
+
+  it('passes a selection above the old 200-item ceiling to the configured service', async () => {
+    const screenIds = Array.from({ length: 201 }, (_, index) =>
+      index.toString(16).padStart(24, '0'),
+    );
+
+    await request(app.getHttpServer())
+      .post(`/projects/${PROJECT}/conversions/jobs/bulk`)
+      .send({ screenIds })
+      .expect(201);
+
+    expect(conversions.startBulkForPartner).toHaveBeenCalledWith('staff-1', undefined, PROJECT, {
+      screenIds,
+    });
   });
 });

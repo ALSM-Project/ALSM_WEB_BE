@@ -101,7 +101,14 @@ describe('CobolJavaConversionAdapter', () => {
     const output = await buildAdapter().execute(baseInput);
 
     expect(output).toEqual({ resultReference: 'results/p1/job-2/uuid', toolVersion: 'tool2java' });
-    expect(seenArgs.slice(0, 2)).toEqual(['-jar', '/tools/akaBatch-1.0.jar']);
+    expect(seenArgs.slice(0, 6)).toEqual([
+      '-XX:+TieredCompilation',
+      '-XX:TieredStopAtLevel=1',
+      '-Xms128m',
+      '-Xmx512m',
+      '-jar',
+      '/tools/akaBatch-1.0.jar',
+    ]);
     expect(argAfter(seenArgs, '-project')).toBeTruthy();
     expect(argAfter(seenArgs, '-basePackage')).toBe('jp.co.alsm.batch');
     expect(seenArgs).toEqual(expect.arrayContaining(['-odir', '-scaffold', '-noverify']));

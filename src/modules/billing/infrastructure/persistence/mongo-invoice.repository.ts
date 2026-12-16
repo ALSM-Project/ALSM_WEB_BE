@@ -202,8 +202,8 @@ export class MongoInvoiceRepository implements IInvoiceRepository {
       updatePayload.cassoTransactionId = cassoTxId;
     }
     const doc = await this.model
-      .findByIdAndUpdate(
-        id,
+      .findOneAndUpdate(
+        { _id: id, scheduleVersion: { $exists: false } },
         updatePayload,
         { new: true },
       )

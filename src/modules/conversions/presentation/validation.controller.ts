@@ -11,6 +11,7 @@ import { ConversionJobService } from '../application/conversion-job.service';
 import { SaveFieldMappingService } from '../application/save-field-mapping.service';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { FieldMappingEntry } from '../domain/field-mapping.types';
+import { ManagedWorkGuard } from './managed-work.guard';
 
 @ApiTags('Validation & Human Review')
 @ApiBearerAuth()
@@ -68,6 +69,7 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/screens/:screenId/reconvert')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Save mapping correction and re-convert screen (creates new conversion version)',
   })

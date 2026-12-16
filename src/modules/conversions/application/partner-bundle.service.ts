@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, UnprocessableEntityException } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional, UnprocessableEntityException } from '@nestjs/common';
 import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
 import { ProjectService } from '../../projects/application/project.service';
@@ -18,8 +18,9 @@ import {
   PartnerBundleSummary,
   PartnerExportConfiguration,
 } from '../domain/export.types';
+import { DataMigrationService } from '../../data-migration/application/data-migration.service';
 import { ExportCodeService, ScreenExport } from './export-code.service';
-import { buildSpringBootProjectTree } from './spring-boot-scaffold';
+import { buildSpringBootProjectTree, type MigratedDataBundleInput } from './spring-boot-scaffold';
 
 export interface PartnerBundleMetrics {
   totalFiles: number;
@@ -66,6 +67,7 @@ export class PartnerBundleService {
     private readonly organizationContext: OrganizationContextService,
     private readonly projects: ProjectService,
     private readonly exportCode: ExportCodeService,
+    @Optional() private readonly dataMigration?: DataMigrationService,
   ) {}
 
   async build(
@@ -113,6 +115,26 @@ export class PartnerBundleService {
       else collected.push(outcome);
     }
 
+    let migratedData: MigratedDataBundleInput | undefined;
+    if (isJava && config.includeMigratedData) {
+      if (!this.dataMigration) {
+        throw new UnprocessableEntityException({
+          code: 'DATA_MIGRATION_NOT_READY',
+          message: 'Data migration service is unavailable for this partner export.',
+        });
+      }
+      const artifacts = await this.dataMigration.getPreparedExportBundleArtifacts(project.id, organization.id);
+      if (!artifacts.ready) {
+        throw new UnprocessableEntityException({
+          code: 'DATA_MIGRATION_NOT_READY',
+          message:
+            artifacts.incompleteReason ||
+            'Prepared VSAM-to-PostgreSQL migration data is not ready for this project.',
+        });
+      }
+      migratedData = { files: artifacts.files, manifest: artifacts.manifest };
+    }
+
     const fileTree = isJava
       ? buildSpringBootProjectTree({
           projectName,
@@ -120,6 +142,7 @@ export class PartnerBundleService {
           excludedItems,
           includeUnitTests: config.includeUnitTests,
           includeDocumentation: config.includeDocumentation,
+          migratedData,
         })
       : this.exportCode.buildReactProjectTree(
           {

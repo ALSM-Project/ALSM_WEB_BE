@@ -31,6 +31,7 @@ import {
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
 import { paginateInMemoryKeysetOrThrow } from '../../../shared/database/mongo-keyset-pagination';
+import { countConvertedUnits, usagePeriodStart } from '../infrastructure/persistence/converted-units';
 
 @Injectable()
 export class OrganizationUsageService {
@@ -51,6 +52,12 @@ export class OrganizationUsageService {
     @Inject(AUDIT_REPOSITORY)
     private readonly audit: AuditRepository,
   ) {}
+
+  /** Same count the customer sees on the billing page. */
+  private async countConvertedScreens(org: OrganizationDocument): Promise<number> {
+    const since = await usagePeriodStart(this.conversionJobModel, org);
+    return (await countConvertedUnits(this.conversionJobModel, String(org._id), since)).screens;
+  }
 
   /**
    * Evaluates usage health for an organization based on contracted quotas and time boundaries
@@ -150,8 +157,7 @@ export class OrganizationUsageService {
       totalAllocatedScreenCapacity += screenCap;
       totalAllocatedStorageGb += storageCap;
 
-      // Count actual screens
-      const screensCount = await this.screenModel.countDocuments({ organizationId: org._id });
+      const screensCount = await this.countConvertedScreens(org);
       totalConsumedScreenCapacity += screensCount;
 
       let daysUntilExpiry: number | undefined;
@@ -228,7 +234,7 @@ export class OrganizationUsageService {
       const orgId = org._id as Types.ObjectId;
 
       const [screensCount, activeProjectsCount, lastJob] = await Promise.all([
-        this.screenModel.countDocuments({ organizationId: orgId }),
+        this.countConvertedScreens(org),
         this.projectModel.countDocuments({ organizationId: orgId, deletedAt: null }),
         this.conversionJobModel.findOne({ organizationId: orgId }).sort({ createdAt: -1 }).select('createdAt').exec(),
       ]);
@@ -286,7 +292,8 @@ export class OrganizationUsageService {
         remainingScreens,
         overQuotaScreens,
         isOverQuota,
-        isConversionBlocked: isOverQuota,
+        // No approved rule stops conversions at the quota, so nothing enforces one.
+        isConversionBlocked: false,
         screenUsagePct,
         projectCapacity: projectCap,
         activeProjects: activeProjectsCount,
@@ -358,7 +365,7 @@ export class OrganizationUsageService {
     const orgId = org._id as Types.ObjectId;
 
     const [screensCount, activeProjectsCount, recentJobs, auditLogs] = await Promise.all([
-      this.screenModel.countDocuments({ organizationId: orgId }),
+      this.countConvertedScreens(org),
       this.projectModel.countDocuments({ organizationId: orgId, deletedAt: null }),
       this.conversionJobModel.find({ organizationId: orgId }).sort({ createdAt: -1 }).limit(20).exec(),
       this.auditLogModel
@@ -459,7 +466,8 @@ export class OrganizationUsageService {
       remainingScreens,
       overQuotaScreens,
       isOverQuota,
-      isConversionBlocked: isOverQuota,
+      // No approved rule stops conversions at the quota, so nothing enforces one.
+        isConversionBlocked: false,
       screenUsagePct,
       projectCapacity: projectCap,
       activeProjects: activeProjectsCount,
@@ -537,7 +545,8 @@ export class OrganizationUsageService {
         maxStorageGb: 5,
         maxProjects: 10,
         maxConversionsPerMonth: 100,
-        aiValidationEnabled: true,
+        aiValidationEnabled: false,
+        aiSuggestedFixEnabled: false,
         trialScreens: 15,
         trialPrograms: 8,
         trialStorageGb: 5,

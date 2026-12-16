@@ -241,7 +241,7 @@ export class GetPersonalizedMenuService {
         },
         {
           id: 'projects',
-          label: 'Dự án Modernization',
+          label: 'Modernization Projects',
           path: '/projects',
           icon: 'folder',
           level: NavigationLevel.PRIMARY,
@@ -250,7 +250,7 @@ export class GetPersonalizedMenuService {
         },
         {
           id: 'conversions',
-          label: 'Chuyển đổi BMS/DSPF',
+          label: 'BMS/DSPF Conversion',
           path: '/conversions',
           icon: 'refresh-cw',
           level: NavigationLevel.PRIMARY,
@@ -259,7 +259,7 @@ export class GetPersonalizedMenuService {
         },
         {
           id: 'billing',
-          label: 'Gói dịch vụ & Billing',
+          label: 'Plans & Billing',
           path: '/billing/pricing',
           icon: 'credit-card',
           level: NavigationLevel.PRIMARY,

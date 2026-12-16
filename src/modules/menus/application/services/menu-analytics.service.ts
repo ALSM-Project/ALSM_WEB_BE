@@ -45,12 +45,12 @@ export class MenuAnalyticsService {
 
     if (underperforming.length > 0) {
       suggestions.push(
-        `Xem xét tối ưu hoặc sắp xếp lại các mục menu ít được truy cập: ${underperforming.join(', ')}`,
+        `Consider optimizing or reorganizing less-accessed menu items: ${underperforming.join(', ')}`,
       );
     }
 
     if (popular.length > 0) {
-      suggestions.push(`Đưa các mục phổ biến lên thanh truy cập nhanh: ${popular.join(', ')}`);
+      suggestions.push(`Promote popular items to the quick access bar: ${popular.join(', ')}`);
     }
 
     return suggestions;

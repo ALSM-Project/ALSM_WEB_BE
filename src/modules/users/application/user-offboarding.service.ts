@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -11,6 +12,7 @@ import { User, UserDocument } from '../infrastructure/user.schema';
 import { Project, ProjectDocument } from '../../projects/infrastructure/project.schema';
 import { ConversionJob, ConversionJobDocument } from '../../conversions/infrastructure/conversion-job.schema';
 import { UserSession, UserSessionDocument } from '../../auth/infrastructure/user-session.schema';
+import { TemporaryRole, TemporaryRoleDocument } from '../../rbac/infrastructure/schemas/temporary-role.schema';
 import { RbacService } from '../../rbac/application/rbac.service';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { WorkforceService } from '../../workforce/application/workforce.service';
@@ -47,6 +49,9 @@ export class UserOffboardingService {
     private readonly rbacService: RbacService,
     private readonly workforceService: WorkforceService,
     @Inject(AUDIT_REPOSITORY) private readonly audit: AuditRepository,
+    @Optional()
+    @InjectModel(TemporaryRole.name)
+    private readonly tempRoleModel?: Model<TemporaryRoleDocument>,
   ) {}
 
   /**
@@ -397,9 +402,27 @@ export class UserOffboardingService {
       },
     });
 
-    // 6. Remove internal roles (UC-83 4.10)
+    // 6. Remove internal roles (UC-83 4.10) & revoke active/pending temporary roles
     const previousRoles = await this.rbacService.getUserRoles(targetUserId);
     await this.rbacService.updateUserRoles(targetUserId, [], actorUserId);
+
+    if (this.tempRoleModel) {
+      await this.tempRoleModel.updateMany(
+        {
+          userId: targetUser._id,
+          $or: [{ status: 'ACTIVE' }, { requestStatus: 'PENDING' }],
+        },
+        {
+          $set: {
+            status: 'REVOKED',
+            requestStatus: 'REJECTED',
+            revokedAt: now,
+            revokedBy: actorOid,
+            revocationReason: dto?.reason || 'Staff member offboarded',
+          },
+        },
+      );
+    }
 
     await this.audit.append({
       actorUserId,

@@ -107,12 +107,12 @@ export class EnterpriseContractValidator {
 
     // 3. Registered Address
     const address = (contract?.customer?.businessAddress || contract?.parties?.customer?.businessAddress || '').trim();
-    if (!address || PLACEHOLDER_TERMS.includes(address.toLowerCase()) || address.length < 10) {
+    if (!address || PLACEHOLDER_TERMS.includes(address.toLowerCase()) || address.length < 5) {
       errors.push({
         field: 'customer.businessAddress',
         code: 'MISSING_BUSINESS_ADDRESS',
-        messageVi: 'Địa chỉ trụ sở đăng ký kinh doanh chính thức của Khách hàng là bắt buộc (tối thiểu 10 ký tự).',
-        messageEn: 'Customer official registered business address is required (minimum 10 characters).',
+        messageVi: 'Địa chỉ trụ sở đăng ký kinh doanh chính thức của Khách hàng là bắt buộc (tối thiểu 5 ký tự).',
+        messageEn: 'Customer official registered business address is required (minimum 5 characters).',
       });
     }
 
@@ -139,7 +139,17 @@ export class EnterpriseContractValidator {
     }
 
     const vatRate = contract?.commercialTerms?.vatRate;
-    if (vatRate === undefined || vatRate === null || typeof vatRate !== 'number' || vatRate < 0 || vatRate > 50) {
+    const hasValidLegacyTotal = typeof totalValue === 'number' && !isNaN(totalValue) && totalValue > 0;
+    if (vatRate !== undefined && vatRate !== null) {
+      if (typeof vatRate !== 'number' || vatRate < 0 || vatRate > 50) {
+        errors.push({
+          field: 'commercialTerms.vatRate',
+          code: 'INVALID_VAT_RATE',
+          messageVi: 'Thuế suất GTGT phải được cấu hình chính xác theo quy định (từ 0% đến 50%).',
+          messageEn: 'VAT rate must be explicitly configured between 0% and 50%.',
+        });
+      }
+    } else if (!hasValidLegacyTotal) {
       errors.push({
         field: 'commercialTerms.vatRate',
         code: 'INVALID_VAT_RATE',

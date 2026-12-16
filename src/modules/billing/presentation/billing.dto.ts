@@ -601,11 +601,25 @@ export class UsageStatsPlanDto {
 
   @ApiPropertyOptional({ example: true })
   isContractPlan?: boolean;
+
+  @ApiPropertyOptional({ example: 'EFFECTIVE', description: 'Why the workspace contract is or is not in force' })
+  contractStatus?: string;
+}
+
+export class UsagePeriodDto {
+  @ApiProperty({ description: 'Conversions are counted from this moment on' })
+  start!: Date;
+
+  @ApiProperty({ enum: ['CONTRACT', 'MONTH'] })
+  basis!: 'CONTRACT' | 'MONTH';
 }
 
 export class UsageStatsResponseDto {
   @ApiProperty({ type: UsageStatsPlanDto })
   plan!: UsageStatsPlanDto;
+
+  @ApiProperty({ type: UsagePeriodDto })
+  period!: UsagePeriodDto;
 
   @ApiProperty({ type: UsageStatsItemDto })
   screens!: UsageStatsItemDto;

@@ -33,9 +33,13 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
     organizationId: string,
   ): Promise<ErrorLogRecord | null> {
     const pId = Types.ObjectId.isValid(projectId) ? new Types.ObjectId(projectId) : projectId;
-    const orgId = Types.ObjectId.isValid(organizationId) ? new Types.ObjectId(organizationId) : organizationId;
+    const orgId = Types.ObjectId.isValid(organizationId)
+      ? new Types.ObjectId(organizationId)
+      : organizationId;
     const logId = Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : id;
-    const doc = await this.model.findOne({ _id: logId, projectId: pId, organizationId: orgId }).exec();
+    const doc = await this.model
+      .findOne({ _id: logId, projectId: pId, organizationId: orgId })
+      .exec();
     return doc ? this.map(doc) : null;
   }
 
@@ -45,7 +49,9 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
     query: ErrorLogListQuery,
   ): Promise<PaginatedErrorLogs> {
     const pId = Types.ObjectId.isValid(projectId) ? new Types.ObjectId(projectId) : projectId;
-    const orgId = Types.ObjectId.isValid(organizationId) ? new Types.ObjectId(organizationId) : organizationId;
+    const orgId = Types.ObjectId.isValid(organizationId)
+      ? new Types.ObjectId(organizationId)
+      : organizationId;
 
     const filter: FilterQuery<ErrorLog> = {
       $and: [
@@ -101,11 +107,18 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
     userId: string,
   ): Promise<ErrorLogRecord | null> {
     const pId = Types.ObjectId.isValid(projectId) ? new Types.ObjectId(projectId) : projectId;
-    const orgId = Types.ObjectId.isValid(organizationId) ? new Types.ObjectId(organizationId) : organizationId;
+    const orgId = Types.ObjectId.isValid(organizationId)
+      ? new Types.ObjectId(organizationId)
+      : organizationId;
     const logId = Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : id;
     const doc = await this.model
       .findOneAndUpdate(
-        { _id: logId, projectId: pId, organizationId: orgId, status: { $ne: ErrorLogStatus.RESOLVED } },
+        {
+          _id: logId,
+          projectId: pId,
+          organizationId: orgId,
+          status: { $ne: ErrorLogStatus.RESOLVED },
+        },
         {
           $set: {
             status: ErrorLogStatus.RESOLVED,
@@ -125,7 +138,9 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
     organizationId: string,
   ): Promise<ErrorLogRecord | null> {
     const pId = Types.ObjectId.isValid(projectId) ? new Types.ObjectId(projectId) : projectId;
-    const orgId = Types.ObjectId.isValid(organizationId) ? new Types.ObjectId(organizationId) : organizationId;
+    const orgId = Types.ObjectId.isValid(organizationId)
+      ? new Types.ObjectId(organizationId)
+      : organizationId;
     const logId = Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : id;
     const doc = await this.model
       .findOneAndUpdate(
@@ -139,7 +154,9 @@ export class MongoErrorLogRepository implements ErrorLogRepository {
 
   async getSummary(projectId: string, organizationId: string): Promise<ErrorLogSummary> {
     const pId = Types.ObjectId.isValid(projectId) ? new Types.ObjectId(projectId) : projectId;
-    const orgId = Types.ObjectId.isValid(organizationId) ? new Types.ObjectId(organizationId) : organizationId;
+    const orgId = Types.ObjectId.isValid(organizationId)
+      ? new Types.ObjectId(organizationId)
+      : organizationId;
     const results = await this.model
       .aggregate<{ severity: string; status: string; count: number }>([
         { $match: { projectId: pId, organizationId: orgId } },

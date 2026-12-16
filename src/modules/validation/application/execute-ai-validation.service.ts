@@ -1,6 +1,14 @@
 import { createHash } from 'crypto';
-import { HttpException, Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConversionType } from '../../projects/domain/project.types';
+import {
+  ORGANIZATION_REPOSITORY,
+  OrganizationRepository,
+} from '../../organizations/domain/organization.repository';
+import { AiSecurityGatewayService } from './ai-security-gateway.service';
+import { AiRateLimitExceededError } from './ai-rate-limit.error';
+import { AiProjectAuthorizationService } from './ai-project-authorization.service';
+import { randomUUID } from 'node:crypto';
 import { AiValidationRuntimeGuard } from './ai-validation-runtime.guard';
 import { BuildValidationContextService } from './build-validation-context.service';
 import { PrepareAiValidationContextService } from './prepare-ai-validation-context.service';
@@ -10,6 +18,7 @@ import {
   AI_VALIDATOR,
   BMS_AI_VALIDATOR,
   AiValidationFindingDraft,
+  AiValidationResult,
   AiValidatorPort,
 } from '../domain/ai-validator.port';
 import { ValidationExecutionError } from '../domain/validation-execution.error';
@@ -32,6 +41,7 @@ import {
   ValidationExecutionMetadata,
   ValidationExecutionOutcome,
 } from '../domain/validation-execution-metadata';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface ExecuteAiValidationInput {
   validationRunId: string;
@@ -58,6 +68,12 @@ export class ExecuteAiValidationService {
     private readonly validationRuns: ValidationRunRepository,
     @Inject(VALIDATION_FINDING_REPOSITORY)
     private readonly validationFindings: ValidationFindingRepository,
+    @Optional() private readonly gateway?: AiSecurityGatewayService,
+    @Optional()
+    @Inject(ORGANIZATION_REPOSITORY)
+    private readonly organizations?: OrganizationRepository,
+    @Optional() private readonly notifications?: NotificationsService,
+    @Optional() private readonly aiAccess?: AiProjectAuthorizationService,
   ) {}
 
   async execute(input: ExecuteAiValidationInput): Promise<ExecuteAiValidationResult> {
@@ -69,6 +85,7 @@ export class ExecuteAiValidationService {
           findingCount: await this.reconcileRun.execute(run),
         };
       }
+      await this.aiAccess?.require(run.requestedBy, run.organizationId, run.projectId, false);
 
       const existingFindingCount = await this.validationFindings.countByRun(
         run.id,
@@ -83,7 +100,13 @@ export class ExecuteAiValidationService {
         );
       }
 
-      const context = await this.buildContext.execute(input);
+      const context = await this.buildContext.execute(
+        {
+          ...input,
+          ...(run.targetFilePath ? { targetFilePath: run.targetFilePath } : {}),
+          ...(run.artifactFingerprint ? { artifactFingerprint: run.artifactFingerprint } : {}),
+        },
+      );
       if (
         context.conversionType !== ConversionType.COBOL_TO_JAVA &&
         context.conversionType !== ConversionType.BMS_DSPF_TO_FRONTEND &&
@@ -96,27 +119,60 @@ export class ExecuteAiValidationService {
         );
       }
 
-      const metadata = this.runtimeGuard.assertAvailable(context.conversionType);
+      const operation =
+        context.conversionType === ConversionType.BMS_DSPF_TO_FRONTEND ||
+        context.conversionType === ConversionType.BMS_DSPF_TO_REACT
+          ? 'BMS_VALIDATION'
+          : 'COBOL_VALIDATION';
+      const liveOrg = this.organizations
+        ? await this.organizations.findById(context.organizationId)
+        : undefined;
+
+      const metadata = this.gateway
+        ? await this.gateway.assertPolicy({
+            organizationId: context.organizationId,
+            organization: liveOrg,
+            projectId: context.projectId,
+            conversionJobId: context.conversionJobId,
+            conversionType: context.conversionType,
+            operation,
+          })
+        : this.runtimeGuard.assertAvailable(
+            context.conversionType,
+            liveOrg !== undefined
+              ? { operation, organization: liveOrg, requireOrganizationPolicy: true }
+              : undefined,
+          );
       this.requireStableProvider(run, metadata);
-      const prepared = this.prepareContext.execute(context);
+      const prepared = this.gateway
+        ? await this.gateway.prepareValidationPayload(context)
+        : this.prepareContext.execute(context);
       const validator =
         context.conversionType === ConversionType.BMS_DSPF_TO_FRONTEND ||
         context.conversionType === ConversionType.BMS_DSPF_TO_REACT
           ? this.bmsAiValidator
           : this.aiValidator;
-      const claimed = await this.validationRuns.claimProviderExecution(
-        run.id,
-        run.projectId,
-        run.organizationId,
-      );
-      if (!claimed) {
-        throw new ValidationExecutionError(
-          'VALIDATION_PROVIDER_EXECUTION_UNCONFIRMED',
-          'A previous provider execution may have started; automatic replay was prevented. Review this run before requesting another validation.',
-          false,
-        );
+      let result: AiValidationResult;
+      if (this.gateway) {
+        result = await this.gateway.executeValidation({
+          validator,
+          prepared,
+          organizationId: context.organizationId,
+          organization: liveOrg,
+          projectId: context.projectId,
+          conversionJobId: context.conversionJobId,
+          validationRunId: run.id,
+          actorUserId: run.requestedBy,
+          conversionType: context.conversionType,
+          beforeProviderCall: () => this.claimProviderExecution(run, true),
+          authorizeProviderCall: async () => {
+            await this.aiAccess?.require(run.requestedBy, run.organizationId, run.projectId, false);
+          },
+        });
+      } else {
+        await this.claimProviderExecution(run);
+        result = await validator.validate(prepared.input);
       }
-      const result = await validator.validate(prepared.input);
       const execution = result.execution ?? {
         outcome: ValidationExecutionOutcome.AI_COMPLETED,
         provider: metadata.provider,
@@ -147,6 +203,7 @@ export class ExecuteAiValidationService {
           redactionCount: prepared.redactionCount,
           selectedFileCount: prepared.selectedFileCount,
           inputCharacterCount: prepared.inputCharacterCount,
+          ...(prepared.truncatedFileCount ? { truncatedFileCount: prepared.truncatedFileCount } : {}),
           resultsPersistedAt,
           ...resultMetadata,
         },
@@ -169,13 +226,60 @@ export class ExecuteAiValidationService {
         selectedFileCount: prepared.selectedFileCount,
         inputCharacterCount: prepared.inputCharacterCount,
       };
+      const finalCount = await this.reconcileRun.execute(persistedRun);
+      if (this.notifications && run.organizationId) {
+        await this.notifications
+          .createForOrganizationMembers({
+            organizationId: run.organizationId,
+            roles: ['OWNER', 'ADMIN', 'MEMBER'],
+            type: finalCount > 0 ? 'VALIDATION_FINDINGS_READY' : 'VALIDATION_COMPLETED',
+            category: 'MODERNIZATION',
+            title:
+              finalCount > 0
+                ? 'AI Validation Findings Ready for Review'
+                : 'AI Validation Completed',
+            message:
+              finalCount > 0
+                ? `AI validation detected ${finalCount} finding${finalCount === 1 ? '' : 's'} awaiting your review.`
+                : 'AI validation completed with 0 issues detected.',
+            resourceType: 'VALIDATION_RUN',
+            resourceId: run.id,
+            actionUrl: `/projects/${run.projectId}/screens/${run.screenId || ''}/review`,
+            eventKey: `validation-completed-${run.id}`,
+            metadata: {
+              projectId: run.projectId,
+              screenId: run.screenId,
+              findingCount: finalCount,
+            },
+          })
+          .catch(() => {});
+      }
       return {
         validationRunId: run.id,
-        findingCount: await this.reconcileRun.execute(persistedRun),
+        findingCount: finalCount,
       };
     } catch (error) {
+      if (error instanceof AiRateLimitExceededError) throw error;
       throw this.toExecutionError(error);
     }
+  }
+
+  private async claimProviderExecution(run: ValidationRunRecord, allowRelease = false): Promise<(() => Promise<boolean>) | undefined> {
+    const claimId = allowRelease && this.validationRuns.releaseUnsentProviderExecution ? randomUUID() : undefined;
+    const claimed = claimId
+      ? await this.validationRuns.claimProviderExecution(run.id, run.projectId, run.organizationId, claimId)
+      : await this.validationRuns.claimProviderExecution(run.id, run.projectId, run.organizationId);
+    if (!claimed) {
+      throw new ValidationExecutionError(
+        'VALIDATION_PROVIDER_EXECUTION_UNCONFIRMED',
+        'A previous provider execution may have started; automatic replay was prevented. Review this run before requesting another validation.',
+        false,
+      );
+    }
+    if (claimId) return () => this.validationRuns.releaseUnsentProviderExecution!(
+      run.id, run.projectId, run.organizationId, claimId,
+    );
+    return undefined;
   }
 
   private async requireProcessingRun(

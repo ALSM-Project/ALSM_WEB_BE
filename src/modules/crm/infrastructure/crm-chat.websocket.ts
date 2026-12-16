@@ -1,8 +1,11 @@
-import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationShutdown, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { Server as HttpServer } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Model, Types } from 'mongoose';
 import { InjectModel } from '@nestjs/mongoose';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import {
   CrmConversation,
   CrmConversationDocument,
@@ -22,8 +25,18 @@ interface ClientConnection {
   userName?: string;
   role: 'CUSTOMER' | 'SALES_REP' | 'STAFF';
   conversationId?: string;
+  authenticated: boolean;
   isAlive: boolean;
 }
+
+const WS_STAFF_PERMISSIONS = [
+  'sales.leads.view',
+  'sales.leads.manage',
+  'organizations.impersonate',
+  'users.manage',
+  'feedback.view',
+  'feedback.manage',
+];
 
 @Injectable()
 export class CrmChatWebSocketService implements OnApplicationShutdown {
@@ -37,6 +50,9 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
     private readonly conversationModel: Model<CrmConversationDocument>,
     @InjectModel(CrmConversationMessage.name)
     private readonly messageModel: Model<CrmConversationMessageDocument>,
+    @Optional() private readonly jwt?: JwtService,
+    @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly effectivePermissions?: EffectivePermissionsService,
   ) {}
 
   initialize(httpServer: HttpServer): void {
@@ -53,6 +69,7 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
       const client: ClientConnection = {
         ws,
         role: 'CUSTOMER',
+        authenticated: false,
         isAlive: true,
       };
       this.clients.add(client);
@@ -99,15 +116,58 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
     }, 30000);
   }
 
+  private async canAccessConversation(client: ClientConnection, conversationId: string): Promise<boolean> {
+    if (!Types.ObjectId.isValid(conversationId)) return false;
+    if (client.role === 'SALES_REP') return true;
+    const conv = await this.conversationModel.findById(conversationId).lean();
+    if (!conv || !client.userEmail) return false;
+    return conv.customerEmail?.toLowerCase() === client.userEmail.toLowerCase();
+  }
+
   private async handleClientMessage(client: ClientConnection, payload: any): Promise<void> {
     switch (payload.type) {
       case 'AUTH':
       case 'JOIN': {
-        client.userId = payload.userId;
-        client.userEmail = payload.userEmail?.toLowerCase();
-        client.userName = payload.userName;
-        client.role = payload.role === 'SALES_REP' || payload.role === 'STAFF' ? 'SALES_REP' : 'CUSTOMER';
-        client.conversationId = payload.conversationId;
+        if (!this.jwt || !this.config || !payload.token || typeof payload.token !== 'string') {
+          client.authenticated = false;
+          client.ws.send(JSON.stringify({ type: 'ERROR', message: 'Authentication token is required' }));
+          return;
+        }
+
+        let verified: { sub: string; email?: string; isPlatformAdmin?: boolean };
+        try {
+          verified = await this.jwt.verifyAsync(payload.token, {
+            secret: this.config.getOrThrow<string>('JWT_ACCESS_SECRET'),
+          });
+        } catch {
+          client.authenticated = false;
+          client.ws.send(JSON.stringify({ type: 'ERROR', message: 'Invalid or expired access token' }));
+          return;
+        }
+
+        let isStaff = Boolean(verified.isPlatformAdmin);
+        if (!isStaff && this.effectivePermissions && verified.sub) {
+          const perms = await this.effectivePermissions.getEffectivePermissions(verified.sub);
+          isStaff = perms.some((p) => WS_STAFF_PERMISSIONS.includes(p));
+        }
+
+        client.userId = verified.sub;
+        client.userEmail = (verified.email || '').toLowerCase();
+        client.userName = payload.userName || verified.email;
+        client.role = isStaff ? 'SALES_REP' : 'CUSTOMER';
+        client.authenticated = true;
+
+        if (payload.conversationId) {
+          const allowed = await this.canAccessConversation(client, payload.conversationId);
+          if (!allowed) {
+            client.conversationId = undefined;
+            client.ws.send(JSON.stringify({ type: 'ERROR', message: 'Access denied to conversation' }));
+            return;
+          }
+          client.conversationId = payload.conversationId;
+        } else {
+          client.conversationId = undefined;
+        }
 
         client.ws.send(
           JSON.stringify({
@@ -120,25 +180,37 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
       }
 
       case 'SEND_MESSAGE': {
-        const { conversationId, content, isInternal, senderName, senderEmail, senderRole } = payload;
+        if (!client.authenticated || !client.userId) {
+          client.ws.send(JSON.stringify({ type: 'ERROR', message: 'Authentication required before sending messages' }));
+          return;
+        }
+
+        const { conversationId, content, isInternal } = payload;
         if (!conversationId || !content || !content.trim()) return;
+        const allowed = await this.canAccessConversation(client, conversationId);
+        if (!allowed) {
+          client.ws.send(JSON.stringify({ type: 'ERROR', message: 'Access denied to conversation' }));
+          return;
+        }
+
+        const isInternalNote = client.role === 'SALES_REP' ? Boolean(isInternal) : false;
 
         // Persist message in MongoDB
         const messageDoc = await this.messageModel.create({
           conversationId: new Types.ObjectId(conversationId),
-          senderUserId: client.userId && Types.ObjectId.isValid(client.userId) ? new Types.ObjectId(client.userId) : undefined,
-          senderName: senderName || client.userName || client.userEmail || 'User',
-          senderEmail: (senderEmail || client.userEmail || 'user@alsm.dev').toLowerCase(),
-          senderRole: (senderRole || client.role === 'SALES_REP' ? MessageSenderRole.SALES_REP : MessageSenderRole.CUSTOMER),
+          senderUserId: Types.ObjectId.isValid(client.userId) ? new Types.ObjectId(client.userId) : undefined,
+          senderName: client.userName || client.userEmail || 'User',
+          senderEmail: (client.userEmail || 'user@alsm.dev').toLowerCase(),
+          senderRole: client.role === 'SALES_REP' ? MessageSenderRole.SALES_REP : MessageSenderRole.CUSTOMER,
           content: content.trim(),
-          isInternal: Boolean(isInternal),
+          isInternal: isInternalNote,
           createdAt: new Date(),
         });
 
         // Update conversation summary
         const conv = await this.conversationModel.findById(conversationId);
         if (conv) {
-          conv.lastMessage = isInternal ? `[Internal Note] ${content.substring(0, 60)}` : content.substring(0, 80);
+          conv.lastMessage = isInternalNote ? `[Internal Note] ${content.substring(0, 60)}` : content.substring(0, 80);
           conv.lastMessageAt = new Date();
           if (client.role === 'CUSTOMER') {
             conv.status = ConversationStatus.OPEN;
@@ -176,8 +248,10 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
       }
 
       case 'TYPING': {
+        if (!client.authenticated || !client.userId) return;
         const { conversationId, isTyping } = payload;
         if (!conversationId) return;
+        if (!(await this.canAccessConversation(client, conversationId))) return;
 
         const event = JSON.stringify({
           type: 'TYPING',
@@ -188,7 +262,7 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
         });
 
         for (const c of this.clients) {
-          if (c !== client && c.conversationId === conversationId && c.ws.readyState === WebSocket.OPEN) {
+          if (c !== client && c.authenticated && c.conversationId === conversationId && c.ws.readyState === WebSocket.OPEN) {
             c.ws.send(event);
           }
         }
@@ -205,12 +279,13 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
     });
 
     for (const client of this.clients) {
+      if (!client.authenticated) continue;
       // Internal notes are only sent to sales reps/staff
       if (message.isInternal && client.role === 'CUSTOMER') {
         continue;
       }
 
-      // Send to anyone currently viewing this conversation, or sales reps in FE2
+      // Send to anyone currently viewing this conversation, or authenticated sales reps in FE2
       if (
         (client.conversationId === conversationId || client.role === 'SALES_REP') &&
         client.ws.readyState === WebSocket.OPEN
@@ -227,7 +302,7 @@ export class CrmChatWebSocketService implements OnApplicationShutdown {
     });
 
     for (const client of this.clients) {
-      if (client.role === 'SALES_REP' && client.ws.readyState === WebSocket.OPEN) {
+      if (client.authenticated && client.role === 'SALES_REP' && client.ws.readyState === WebSocket.OPEN) {
         client.ws.send(payload);
       }
     }

@@ -10,6 +10,7 @@ import {
   ConversionJobStatus,
 } from '../src/modules/conversions/domain/conversion-job.types';
 import type { ExportConfiguration } from '../src/modules/conversions/domain/export.types';
+import { ManagedWorkGuard } from '../src/modules/conversions/presentation/managed-work.guard';
 
 const mockJwtAuthGuard = { canActivate: () => true };
 
@@ -39,6 +40,8 @@ describe('ExportCodeService & ExportController', () => {
     })
       .overrideGuard(JwtAuthGuard)
       .useValue(mockJwtAuthGuard)
+      .overrideGuard(ManagedWorkGuard)
+      .useValue({ canActivate: () => true })
       .compile();
 
     service = module.get<ExportCodeService>(ExportCodeService);
@@ -324,7 +327,7 @@ describe('ExportCodeService & ExportController', () => {
     );
     expect(response).toHaveProperty('fileTree');
     expect(response).toHaveProperty('metrics');
-    expect(organizationContext.resolve).toHaveBeenCalledWith('user-1', 'org-1');
+    expect(organizationContext.resolve).toHaveBeenCalledWith('user-1', 'org-1', 'proj-acme');
     expect(projects.getForOrganization).toHaveBeenCalledWith('proj-acme', 'org-1');
   });
 });

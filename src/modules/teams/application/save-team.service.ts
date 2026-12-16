@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import {
   TEAM_REPOSITORY,
   TeamKind,
@@ -10,6 +10,7 @@ import { USER_REPOSITORY, UserRepository } from '../../users/domain/user.reposit
 import { PROJECT_REPOSITORY, ProjectRepository } from '../../projects/domain/project.types';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import { TEAM_UNIT_OF_WORK, TeamUnitOfWork } from './team-unit-of-work.port';
+import { NotificationsService } from '../../notifications/notifications.service';
 
 export interface SaveTeamCommand {
   creationId?: string;
@@ -29,6 +30,7 @@ export class SaveTeamService {
     @Inject(USER_REPOSITORY) private readonly users: UserRepository,
     @Inject(PROJECT_REPOSITORY) private readonly projects: ProjectRepository,
     @Inject(TEAM_UNIT_OF_WORK) private readonly atomic: TeamUnitOfWork,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   async execute(
@@ -99,7 +101,7 @@ export class SaveTeamService {
         });
       projectAssignments.push({ projectId, memberIds: assignedMembers });
     }
-    return this.atomic.run(async (repositories) => {
+    const savedTeam = await this.atomic.run(async (repositories) => {
       await repositories.audit.append({
         actorUserId: userId,
         organizationId: organization.id,
@@ -133,5 +135,29 @@ export class SaveTeamService {
       });
       return result;
     }, id ?? input.creationId!);
+
+    if (this.notifications && !savedTeam.replayedCreation) {
+      const recipients = [...new Set([...memberIds, ...managerIds])].filter((mId) => mId !== userId);
+      if (recipients.length) {
+        await this.notifications
+          .createForUsers({
+            recipientUserIds: recipients,
+            type: id ? 'TEAM_UPDATED' : 'TEAM_CREATED',
+            category: 'TEAM_MANAGEMENT',
+            organizationId: organization.id,
+            actorId: userId,
+            title: id ? 'Team Assignment Updated' : 'Added to Team',
+            message: `You are assigned to ${input.kind.toLowerCase()} team "${input.name.trim()}" in ${organization.name}.`,
+            resourceType: 'TEAM',
+            resourceId: savedTeam.id,
+            actionUrl: '/settings/team',
+            eventKey: `team-save-${savedTeam.id}-rev-${savedTeam.revision}`,
+            metadata: { teamName: input.name.trim(), teamKind: input.kind },
+          })
+          .catch(() => {});
+      }
+    }
+
+    return savedTeam;
   }
 }

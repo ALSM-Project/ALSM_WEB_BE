@@ -1,5 +1,6 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
+import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
 import { ProjectService } from '../../projects/application/project.service';
 import {
   CONVERSION_JOB_REPOSITORY,
@@ -15,6 +16,7 @@ import {
   ValidationRunRepository,
 } from '../domain/validation-run.repository';
 import { ValidationRunRecord } from '../domain/validation-run.types';
+import { validationArtifactFingerprint } from '../domain/validation-artifact-fingerprint';
 
 @Injectable()
 export class ValidationReadService {
@@ -27,6 +29,7 @@ export class ValidationReadService {
     private readonly conversionJobs: ConversionJobRepository,
     private readonly organizationContext: OrganizationContextService,
     private readonly projects: ProjectService,
+    @Optional() private readonly projectAccess?: ConversionProjectAccessService,
   ) {}
 
   async listRuns(
@@ -43,7 +46,9 @@ export class ValidationReadService {
         message: 'Conversion job was not found for validation',
       });
     }
-    return this.validationRuns.listByConversionJob(conversionJobId, projectId, organizationId);
+    const fingerprint = validationArtifactFingerprint(conversion);
+    return (await this.validationRuns.listByConversionJob(conversionJobId, projectId, organizationId))
+      .map((run) => run.aiValidationEnabled ? { ...run, stale: run.artifactFingerprint !== fingerprint } : run);
   }
 
   async getRun(
@@ -53,7 +58,10 @@ export class ValidationReadService {
     validationRunId: string,
   ): Promise<ValidationRunRecord> {
     const organizationId = await this.resolveProjectAccess(userId, organizationHeader, projectId);
-    return this.requireRun(validationRunId, projectId, organizationId);
+    const run = await this.requireRun(validationRunId, projectId, organizationId);
+    if (!run.aiValidationEnabled) return run;
+    const conversion = await this.conversionJobs.findById(run.conversionJobId, organizationId);
+    return { ...run, stale: !conversion || run.artifactFingerprint !== validationArtifactFingerprint(conversion) };
   }
 
   async listFindings(
@@ -72,8 +80,15 @@ export class ValidationReadService {
     organizationHeader: string | undefined,
     projectId: string,
   ): Promise<string> {
-    const organization = await this.organizationContext.resolve(userId, organizationHeader);
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
     await this.projects.getForOrganization(projectId, organization.id);
+    if (this.projectAccess) {
+      await this.projectAccess.requireAssignment(userId, organization.id, projectId);
+    }
     return organization.id;
   }
 

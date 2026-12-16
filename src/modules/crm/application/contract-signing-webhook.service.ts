@@ -92,8 +92,8 @@ export class ContractSigningWebhookService {
         await notifications.create({
           recipientUserIds: [contract.contract.customerUserId, contract.contract.createdByUserId],
           type: 'CONTRACT_SIGNING_COMPLETED',
-          title: 'Hợp đồng đã ký thành công',
-          message: `Hợp đồng ${contract.contract.contractNumber} đã được ký hoàn tất bởi các bên.`,
+          title: 'Contract signed successfully',
+          message: `Contract ${contract.contract.contractNumber} has been signed by all parties.`,
           eventKey,
           resourceType: 'CONTRACT',
           resourceId: contract.contract.id,

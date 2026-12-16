@@ -194,6 +194,7 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       invoicesCol = {
         findOne: jest.fn(),
         insertOne: jest.fn().mockResolvedValue({ insertedId: new Types.ObjectId() }),
+        updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
       };
       usersCol = {
         findOne: jest.fn().mockResolvedValue(null),
@@ -203,6 +204,10 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       };
 
       const mockConnection = {
+        getClient: () => ({
+          withSession: (work: (session: unknown) => Promise<unknown>) =>
+            work({ withTransaction: (run: () => Promise<unknown>) => run() }),
+        }),
         db: {
           collection: jest.fn((name: string) => {
             if (name === 'contracts') return contractsCol;
@@ -215,6 +220,20 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       };
 
       service = new EnterpriseContractService(mockConnection as never);
+    });
+
+    it('rejects a contract draft that points to a missing workspace before accessing its terms', async () => {
+      await expect(service.createContract({ organizationId: orgAId } as never, ownerUserId))
+        .rejects.toMatchObject({ response: { code: 'CONTRACT_ORGANIZATION_NOT_FOUND' } });
+    });
+
+    it.each([false, true])('rejects provisioning of a contract that points to a missing workspace (retry: %s)', async (force) => {
+      contractsCol.findOne.mockResolvedValue({ ...makeValidContract(), status: 'ACTIVE', activationStatus: 'COMPLETED' });
+      invoicesCol.findOne.mockResolvedValue({ status: 'PAID' });
+
+      await expect(service.activateContractAndProvisionWeb3(contractId.toHexString(), ownerUserId, { force }))
+        .rejects.toMatchObject({ response: { code: 'CONTRACT_WORKSPACE_MISSING' } });
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
     });
 
     it('denies signContract without authenticated actor', async () => {
@@ -388,7 +407,8 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
 
       expect(findMock).toHaveBeenCalledTimes(1);
       const filter = findMock.mock.calls[0][0];
-      expect(filter.$or).toEqual(
+      const tenancyOr = filter.$and?.[0]?.$or ?? filter.$or;
+      expect(tenancyOr).toEqual(
         expect.arrayContaining([
           { 'customer.contactEmail': 'member@org-a.vn' },
           { organizationId: orgAId },
@@ -543,7 +563,17 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
           },
           scope: { screensQuota: 100, programsQuota: 20, storageGb: 50 },
           commercialTerms: { totalValue: 10000, currency: 'VND', discountPercent: 0, vatRate: 10 },
-          billingTerms: { mode: 'INSTALLMENT', stages: [] },
+          billingTerms: {
+            mode: 'ONE_TIME',
+            stages: [
+              {
+                name: 'Initial payment',
+                basisPoints: 10000,
+                trigger: 'SIGNED',
+                days: 0,
+              },
+            ],
+          },
         } as any,
         new Types.ObjectId().toHexString(),
       );
@@ -555,7 +585,14 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       expect(insertOne).toHaveBeenCalledTimes(1);
       const insertedDoc = insertOne.mock.calls[0][0];
       expect(insertedDoc.customerUserId).toEqual(matchedUserId);
-      expect(insertedDoc.billingTerms).toEqual({ mode: 'INSTALLMENT', stages: [] });
+      expect(insertedDoc.billingTerms).toEqual(
+        expect.objectContaining({
+          mode: 'ONE_TIME',
+          stages: expect.arrayContaining([
+            expect.objectContaining({ name: 'Initial payment', basisPoints: 10000 }),
+          ]),
+        }),
+      );
       expect(insertedDoc.customer).toEqual(
         expect.objectContaining({
           companyName: 'Cty TNHH 1TV Official',
@@ -724,6 +761,82 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
 
       expect(contractsCol.updateOne).toHaveBeenCalledTimes(1);
       expect(storedOtpRecord.consumedAt).toBeInstanceOf(Date);
+    });
+
+    it('R-01: denies submitContractPayment from another organization/customer and allows contract owner', async () => {
+      const signedContract = {
+        ...makeValidContract(),
+        status: 'SIGNED',
+        signingProcess: { customerSigningStatus: 'SIGNED', providerSigningStatus: 'SIGNED' },
+      };
+      contractsCol.findOne.mockResolvedValue(signedContract);
+      usersCol.findOne.mockResolvedValue({ organizationId: orgBId });
+
+      await expect(
+        service.submitContractPayment(
+          contractId.toHexString(),
+          { transactionRef: 'TX-OTHER' },
+          otherUserId,
+          'attacker@other.com',
+          { userId: otherUserId, email: 'attacker@other.com', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
+
+      jest.spyOn(service, 'getContractDetail').mockResolvedValueOnce({ id: contractId.toHexString() } as any);
+      usersCol.findOne.mockResolvedValueOnce({
+        _id: ownerUserId,
+        organizationId: orgAId,
+        email: 'owner@abc.com.vn',
+        isActive: true,
+        isLocked: false,
+        isEmailVerified: true,
+      });
+      await service.submitContractPayment(
+        contractId.toHexString(),
+        { transactionRef: 'TX-OWNER' },
+        ownerUserId,
+        'owner@abc.com.vn',
+        { userId: ownerUserId, email: 'owner@abc.com.vn', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+      );
+      expect(contractsCol.updateOne).toHaveBeenCalledTimes(1);
+    });
+
+    it('R-02: denies confirmContractPayment, activateContract, and retryProvisioning for non-admin customer', async () => {
+      const signedContract = {
+        ...makeValidContract(),
+        status: 'Payment Verification',
+      };
+      contractsCol.findOne.mockResolvedValue(signedContract);
+
+      await expect(
+        service.confirmContractPayment(
+          contractId.toHexString(),
+          { note: 'self-approve' },
+          ownerUserId,
+          { userId: ownerUserId, email: 'owner@abc.com.vn', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      await expect(
+        service.activateContract(contractId.toHexString(), ownerUserId, {
+          userId: ownerUserId,
+          email: 'owner@abc.com.vn',
+          isPlatformAdmin: false,
+          roles: ['CUSTOMER'],
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      await expect(
+        service.retryProvisioning(contractId.toHexString(), ownerUserId, {
+          userId: ownerUserId,
+          email: 'owner@abc.com.vn',
+          isPlatformAdmin: false,
+          roles: ['CUSTOMER'],
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,14 +1,17 @@
-import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, Injectable, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { BankConfigProps, IBankConfigRepository } from '../../domain/billing.repository.interface';
 import { BankConfig, BankConfigDocument } from '../bank-config.schema';
+import { BankAccountService } from '../../../bank-accounts/application/services/bank-account.service';
 
 @Injectable()
 export class MongoBankConfigRepository implements IBankConfigRepository {
   constructor(
     @InjectModel(BankConfig.name)
     private readonly model: Model<BankConfigDocument>,
+    @Optional()
+    private readonly bankAccountService?: BankAccountService,
   ) {}
 
   private toDomain(doc: BankConfigDocument): BankConfigProps {
@@ -25,6 +28,11 @@ export class MongoBankConfigRepository implements IBankConfigRepository {
   }
 
   async getActiveConfig(): Promise<BankConfigProps> {
+    const activeBankAccount = await this.bankAccountService?.getActiveReceivingConfig('VND');
+    if (activeBankAccount) {
+      return activeBankAccount;
+    }
+
     if ((await this.model.countDocuments({ isActive: { $ne: false } }).exec()) > 1) {
       throw new ServiceUnavailableException(
         'Multiple receiving bank configurations require administrator reconciliation.',

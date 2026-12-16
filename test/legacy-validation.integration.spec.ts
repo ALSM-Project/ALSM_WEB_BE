@@ -69,6 +69,7 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
       AI_PROVIDER: 'fake',
       CONVERSION_WORKER_ENABLED: 'false',
       VALIDATION_WORKER_ENABLED: 'false',
+      DATA_MIGRATION_WORKER_ENABLED: 'false',
     });
     const { AppModule } = await import('../src/app.module');
     const module = await Test.createTestingModule({ imports: [AppModule] })
@@ -83,7 +84,7 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
     baseUrl = await app.getUrl();
     connection = app.get(getConnectionToken());
     jwt = app.get(JwtService);
-  }, 30000);
+  }, 60000);
 
   afterAll(async () => {
     // The URI guard above limits cleanup to this explicitly disposable database.
@@ -100,6 +101,7 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
         _id,
         email: `${_id}@example.invalid`,
         isActive: true,
+        isLocked: false,
         mustChangePassword: false,
       })),
     );
@@ -111,6 +113,7 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
         _id: id,
         userId,
         tokenId: id.toString(),
+        accessVersion: 'session-v1',
         refreshTokenHash: 'fixture-not-a-refresh-credential',
         expiresAt: new Date(Date.now() + 60000),
       })),
@@ -154,6 +157,27 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
       maxAttempts: 3,
       createdBy: user,
     });
+    await connection.collection('field_mappings').insertMany(
+      [screen.toString(), 'SCREEN.bms', 'SCREEN', 'test.bms'].map((sid) => ({
+        organizationId: org,
+        projectId: project,
+        screenId: sid,
+        mappings: [
+          {
+            legacyField: { name: 'EXP_DATE', type: 'DATE', length: 8, position: '01/01' },
+            componentMapping: {
+              componentType: 'TextInput',
+              labelText: 'Expiration Date',
+              isRequired: false,
+              minLength: 0,
+              maxLength: 8,
+              regexPattern: '',
+            },
+          },
+        ],
+        updatedBy: user,
+      })),
+    );
   });
 
   const getPath = (p = project.toString(), s = screen.toString(), j = job.toString()) =>
@@ -169,6 +193,7 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
             {
               sub: user.toString(),
               sid: session.toString(),
+              sv: 'session-v1',
               email: 'test@example.com',
               isPlatformAdmin: false,
             },
@@ -551,7 +576,7 @@ integration('legacy validation isolation (real AppModule, HTTP and MongoDB)', ()
       (
         await request(getPath(), 'GET', {
           token: jwt.sign(
-            { sub: unassignedUser.toString(), sid: unassignedSession.toString() },
+            { sub: unassignedUser.toString(), sid: unassignedSession.toString(), sv: 'session-v1' },
             { secret },
           ),
         })

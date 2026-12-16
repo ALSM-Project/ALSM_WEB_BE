@@ -2,10 +2,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document, Schema as MongoSchema, Types } from 'mongoose';
 
 export type WorkingFileCategory =
-  | 'WORKING_DRAFT'
-  | 'INTERMEDIATE_CODE'
-  | 'ANALYSIS_DOC'
-  | 'INTERNAL_NOTE';
+  'WORKING_DRAFT' | 'INTERMEDIATE_CODE' | 'ANALYSIS_DOC' | 'INTERNAL_NOTE';
 
 @Schema({ collection: 'internal_working_files', timestamps: true })
 export class InternalWorkingFileDocument extends Document {
@@ -20,12 +17,7 @@ export class InternalWorkingFileDocument extends Document {
 
   @Prop({
     required: true,
-    enum: [
-      'WORKING_DRAFT',
-      'INTERMEDIATE_CODE',
-      'ANALYSIS_DOC',
-      'INTERNAL_NOTE',
-    ],
+    enum: ['WORKING_DRAFT', 'INTERMEDIATE_CODE', 'ANALYSIS_DOC', 'INTERNAL_NOTE'],
     default: 'WORKING_DRAFT',
   })
   category!: WorkingFileCategory;
@@ -55,7 +47,5 @@ export class InternalWorkingFileDocument extends Document {
   updatedAt!: Date;
 }
 
-export const InternalWorkingFileSchema = SchemaFactory.createForClass(
-  InternalWorkingFileDocument,
-);
+export const InternalWorkingFileSchema = SchemaFactory.createForClass(InternalWorkingFileDocument);
 InternalWorkingFileSchema.index({ projectId: 1, createdAt: -1 });

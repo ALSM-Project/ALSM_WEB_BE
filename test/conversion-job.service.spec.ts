@@ -1,4 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ConversionJobService } from '../src/modules/conversions/application/conversion-job.service';
 import {
   ConversionJobRepository,
@@ -42,6 +43,9 @@ describe('ConversionJobService', () => {
     audit as unknown as AuditRepository,
     screens as unknown as ScreenRepository,
     { requireAssignment: jest.fn() } as unknown as ConversionProjectAccessService,
+    undefined,
+    undefined,
+    new ConfigService({ MAX_BULK_CONVERSION_ITEMS: 2 }),
   );
   beforeEach(() => {
     jest.clearAllMocks();
@@ -66,7 +70,12 @@ describe('ConversionJobService', () => {
         status: ConversionJobStatus.QUEUED,
       }),
     );
-    expect(queue.enqueue).toHaveBeenCalledWith('job-1', ConversionPriority.NORMAL);
+    expect(queue.enqueue).toHaveBeenCalledWith(
+      'job-1',
+      ConversionPriority.NORMAL,
+      undefined,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
   });
   it('rejects retry for a job that is not failed or dead', async () => {
     jobs.retry.mockResolvedValue(null);
@@ -81,7 +90,12 @@ describe('ConversionJobService', () => {
 
     await service.retry('u1', 'org-a', 'job-1');
 
-    expect(queue.enqueue).toHaveBeenCalledWith('job-1', ConversionPriority.HIGH, 0);
+    expect(queue.enqueue).toHaveBeenCalledWith(
+      'job-1',
+      ConversionPriority.HIGH,
+      0,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
   });
   it('surfaces a real error instead of a silently stuck job when re-enqueuing a retry fails', async () => {
     jobs.retry.mockResolvedValue({ id: 'job-1', priority: ConversionPriority.NORMAL });
@@ -91,7 +105,20 @@ describe('ConversionJobService', () => {
       response: expect.objectContaining({ code: 'CONVERSION_QUEUE_UNAVAILABLE' }),
     });
   });
-  it('creates one job per screen for a bulk conversion request', async () => {
+  it('rejects a bulk request over the configured limit before creating or enqueueing jobs', async () => {
+    await expect(
+      service.createBulk('u1', 'org-a', 'p1', { screenIds: ['a', 'b', 'c'] }),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'MAX_BULK_CONVERSION_ITEMS_EXCEEDED',
+        details: { maxItems: 2, requestedItems: 3 },
+      },
+    });
+    expect(jobs.create).not.toHaveBeenCalled();
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('creates one job per screen for a bulk conversion request at the configured limit', async () => {
     jobs.create
       .mockResolvedValueOnce({ id: 'job-1', priority: ConversionPriority.NORMAL })
       .mockResolvedValueOnce({ id: 'job-2', priority: ConversionPriority.NORMAL });
@@ -105,8 +132,20 @@ describe('ConversionJobService', () => {
     expect(jobs.create).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: 'p1', screenId: 'scr-dashboard' }),
     );
-    expect(queue.enqueue).toHaveBeenNthCalledWith(1, 'job-1', ConversionPriority.NORMAL);
-    expect(queue.enqueue).toHaveBeenNthCalledWith(2, 'job-2', ConversionPriority.NORMAL);
+    expect(queue.enqueue).toHaveBeenNthCalledWith(
+      1,
+      'job-1',
+      ConversionPriority.NORMAL,
+      undefined,
+      expect.objectContaining({ fairnessRank: 0 }),
+    );
+    expect(queue.enqueue).toHaveBeenNthCalledWith(
+      2,
+      'job-2',
+      ConversionPriority.NORMAL,
+      undefined,
+      expect.objectContaining({ fairnessRank: 1 }),
+    );
   });
   it("resolves each screen's own inputReference for bulk conversion instead of one shared value", async () => {
     // Regression test for the bug where every job in a bulk request ended up with

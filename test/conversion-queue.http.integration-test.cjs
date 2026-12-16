@@ -156,8 +156,8 @@ async function main() {
     const staff = await login(); const outsider = await login('other-staff@example.invalid'); const viewer = await login('viewer@example.invalid');
     const me = await request('GET', '/auth/me', 200, staff.accessToken);
     assert.ok(me.roles.includes('CONVERSION_STAFF')); assert.ok(me.effectivePermissions.includes('conversions.queue.view')); assert.equal(me.isPlatformAdmin, false);
-    const projects = await request('GET', '/projects', 200, staff.accessToken);
-    assert.equal(projects.length, 3); assert.ok(!projects.some((p) => p.id === ids.foreignProjectId));
+    const viewerProjects = await request('GET', '/projects', 200, viewer.accessToken);
+    assert.deepEqual(viewerProjects.map((p) => p.id).sort(), [ids.projectId, ids.emptyId, ids.unassignedProjectId].sort());
     const assigned = await request('GET', '/conversion-queue/projects', 200, staff.accessToken);
     assert.deepEqual(assigned.map((p) => p.id).sort(), [ids.projectId, ids.emptyId, ids.assignedProjectId].sort());
     assert.ok(!assigned.some((p) => p.id === ids.unassignedProjectId));
@@ -230,7 +230,15 @@ async function main() {
     const afterRevocation = await request('GET', '/conversion-queue/projects', 200, refreshed.accessToken);
     assert.ok(!afterRevocation.some((project) => project.id === ids.projectId));
     console.log(`PASS: ${h.getPassed()} HTTP checks; real isolated MongoDB and production AppModule. Redis enqueue success is not verified.`);
-  } finally { await h.close(); }
+  } catch (error) {
+    try {
+      await h.close();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Queue HTTP checks and cleanup failed');
+    }
+    throw error;
+  }
+  await h.close();
 }
 module.exports = { startHarness };
 if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1; });

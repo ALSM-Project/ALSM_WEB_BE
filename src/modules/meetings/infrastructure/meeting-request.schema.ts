@@ -75,7 +75,12 @@ export class SalesAssignment {
   @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User' }) assignedBy?: Types.ObjectId;
 }
 
-@Schema({ collection: 'meeting_requests', timestamps: true })
+@Schema({
+  collection: 'meeting_requests',
+  timestamps: true,
+  toJSON: { virtuals: true },
+  toObject: { virtuals: true },
+})
 export class MeetingRequest {
   @Prop({ required: true, unique: true, trim: true })
   requestId!: string; // e.g. MTR-2026-0001
@@ -140,6 +145,7 @@ export class MeetingRequest {
 
 export const MeetingRequestSchema = SchemaFactory.createForClass(MeetingRequest);
 MeetingRequestSchema.index({ 'customer.email': 1 });
+MeetingRequestSchema.index({ 'customer.userId': 1 });
 MeetingRequestSchema.index({ 'customer.companyName': 1 });
 MeetingRequestSchema.index({ 'assignment.assignedSalesId': 1, status: 1, createdAt: -1, _id: -1 });
 MeetingRequestSchema.index({ 'scheduling.scheduledStartTime': 1, _id: 1 });

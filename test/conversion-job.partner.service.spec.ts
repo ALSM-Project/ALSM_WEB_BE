@@ -105,7 +105,12 @@ describe('ConversionJobService - convert on behalf of partner (UC-47)', () => {
           createdBy: 'staff-1',
         }),
       );
-      expect(queue.enqueue).toHaveBeenCalledWith(job.id, ConversionPriority.HIGH);
+      expect(queue.enqueue).toHaveBeenCalledWith(
+        job.id,
+        ConversionPriority.HIGH,
+        undefined,
+        expect.objectContaining({ fairnessRank: 0 }),
+      );
       expect(audit.append).toHaveBeenCalledWith(
         expect.objectContaining({
           actorUserId: 'staff-1',
@@ -226,6 +231,21 @@ describe('ConversionJobService - convert on behalf of partner (UC-47)', () => {
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(jobs.create).not.toHaveBeenCalled();
     });
+  });
+
+  it('applies the default bulk limit to staff Run All before creating jobs', async () => {
+    await expect(
+      service.startBulkForPartner('staff-1', 'org-a', PROJECT, {
+        screenIds: Array.from({ length: 201 }, () => SCREEN_A),
+      }),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'MAX_BULK_CONVERSION_ITEMS_EXCEEDED',
+        details: { maxItems: 200, requestedItems: 201 },
+      },
+    });
+    expect(jobs.create).not.toHaveBeenCalled();
+    expect(queue.enqueue).not.toHaveBeenCalled();
   });
 
   describe('bulk ("Run All")', () => {

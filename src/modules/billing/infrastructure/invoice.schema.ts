@@ -21,6 +21,9 @@ export class Invoice {
   @Prop({ index: true })
   contractNumber?: string;
 
+  @Prop()
+  scheduleVersion?: number;
+
   /** Human-readable invoice number: INV-YYYY-NNNN */
   @Prop({ required: true, unique: true })
   invoiceNumber!: string;

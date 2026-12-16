@@ -87,20 +87,6 @@ export class SubmitConversionQualityReviewService {
       });
     }
 
-    try {
-      if (
-        !job.resultReference ||
-        (await this.storage.readFiles(job.resultReference)).length === 0
-      ) {
-        throw new Error('Missing conversion result');
-      }
-    } catch {
-      throw new ServiceUnavailableException({
-        code: 'CONVERSION_RESULT_UNAVAILABLE',
-        message: 'Conversion result files are unavailable',
-      });
-    }
-
     const targetStatus = this.requireTargetStatus(input.status);
     const reviewNote = this.normalizeReviewNote(input.reviewNote, targetStatus);
     this.validateQualityScore(input.qualityScore);

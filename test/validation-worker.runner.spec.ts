@@ -1,4 +1,6 @@
 import { ConfigService } from '@nestjs/config';
+import { DelayedError } from 'bullmq';
+import { AiRateLimitExceededError } from '../src/modules/validation/application/ai-rate-limit.error';
 import { ExecuteAiValidationService } from '../src/modules/validation/application/execute-ai-validation.service';
 import { ValidationExecutionError } from '../src/modules/validation/domain/validation-execution.error';
 import { ValidationRunRepository } from '../src/modules/validation/domain/validation-run.repository';
@@ -15,19 +17,21 @@ type QueueJob = {
   };
   attemptsMade: number;
   opts: { attempts?: number };
+  moveToDelayed?: jest.Mock;
 };
-type Processor = (job: QueueJob) => Promise<void>;
+type Processor = (job: QueueJob, token?: string) => Promise<void>;
 let capturedProcessor: Processor | undefined;
 let capturedOptions: Record<string, unknown> | undefined;
 const close = jest.fn();
 
 jest.mock('bullmq', () => ({
+  DelayedError: jest.requireActual('bullmq').DelayedError,
   Worker: jest
     .fn()
     .mockImplementation((_name: string, processor: Processor, options: Record<string, unknown>) => {
       capturedProcessor = processor;
       capturedOptions = options;
-      return { close };
+      return { close, on: jest.fn() };
     }),
 }));
 
@@ -35,6 +39,7 @@ describe('ValidationWorkerRunner', () => {
   const validationRuns = {
     findById: jest.fn(),
     markProcessing: jest.fn(),
+    markQueuedBeforeProviderExecution: jest.fn(),
     markFailed: jest.fn(),
   };
   const executeAiValidation = { execute: jest.fn() };
@@ -169,6 +174,24 @@ describe('ValidationWorkerRunner', () => {
 
     await expect(capturedProcessor!(job)).rejects.toMatchObject({ code: 'AI_PROVIDER_TIMEOUT' });
 
+    expect(validationRuns.markFailed).not.toHaveBeenCalled();
+  });
+
+  it('delays a throttled run even on the final retry without reporting failure', async () => {
+    const retryAt = Date.now() + 45_000;
+    executeAiValidation.execute.mockRejectedValue(new AiRateLimitExceededError(20, retryAt));
+    const moveToDelayed = jest.fn().mockResolvedValue(undefined);
+    start();
+
+    await expect(
+      capturedProcessor!({ ...job, attemptsMade: 1, moveToDelayed }, 'worker-token'),
+    ).rejects.toBeInstanceOf(DelayedError);
+    expect(validationRuns.markQueuedBeforeProviderExecution).toHaveBeenCalledWith(
+      'run-1', 'project-1', 'org-1', 'AI_QUOTA', new Date(retryAt),
+    );
+    expect(moveToDelayed).toHaveBeenCalledWith(expect.any(Number), 'worker-token');
+    expect(moveToDelayed.mock.calls[0][0]).toBeGreaterThanOrEqual(retryAt);
+    expect(moveToDelayed.mock.calls[0][0]).toBeLessThan(retryAt + 75);
     expect(validationRuns.markFailed).not.toHaveBeenCalled();
   });
 

@@ -8,6 +8,7 @@ export type DeliverableStatus =
 
 export type DeliverablePackageType =
   | 'FULL_MODERNIZATION_PACKAGE'
+  | 'DATA_MIGRATION_PACKAGE'
   | 'FRONTEND_COMPONENTS'
   | 'BACKEND_SERVICES'
   | 'VALIDATION_REPORT'

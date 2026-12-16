@@ -63,7 +63,12 @@ export function sqlDataTypeToJava(sqlType: string): { javaType: string; imports:
   if (norm.includes('bigint') || norm.includes('int8')) {
     return { javaType: 'Long', imports: [] };
   }
-  if (norm.includes('smallint') || norm.includes('int2') || norm.includes('integer') || norm.includes('int4')) {
+  if (
+    norm.includes('smallint') ||
+    norm.includes('int2') ||
+    norm.includes('integer') ||
+    norm.includes('int4')
+  ) {
     return { javaType: 'Integer', imports: [] };
   }
   if (norm.includes('numeric') || norm.includes('decimal')) {
@@ -118,14 +123,19 @@ export function generateRestArtifactsForTable(table: TableSchemaMetadata): Gener
       annotations.push('\t@Id');
     }
     if (col.columnName === 'created_at') {
-      annotations.push(`\t@Column(name = "${col.columnName}", insertable = false, updatable = false)`);
+      annotations.push(
+        `\t@Column(name = "${col.columnName}", insertable = false, updatable = false)`,
+      );
     } else {
       annotations.push(`\t@Column(name = "${col.columnName}")`);
     }
     fieldsBlock.push(`${annotations.join('\n')}\n\tprivate ${javaType} ${fieldName};`);
   }
 
-  const sortedImports = Array.from(importsSet).sort().map((i) => `import ${i};`).join('\n');
+  const sortedImports = Array.from(importsSet)
+    .sort()
+    .map((i) => `import ${i};`)
+    .join('\n');
 
   // 1. Entity Java Code
   const entityCode = `package jp.co.alsm.entity;

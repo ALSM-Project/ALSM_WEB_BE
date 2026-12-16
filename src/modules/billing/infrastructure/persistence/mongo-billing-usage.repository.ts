@@ -1,6 +1,9 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
+import * as fs from 'fs';
+import * as path from 'path';
 import { Connection, Model, Types } from 'mongoose';
+import { STORAGE_PORT, StoragePort } from '../../../../shared/storage/storage.port';
 import { Subscription, SubscriptionDocument } from '../subscription.schema';
 import { Project, ProjectDocument } from '../../../projects/infrastructure/project.schema';
 import {
@@ -18,11 +21,23 @@ import {
 } from '../../../organizations/infrastructure/engagement-type.schema';
 import { ScreenDocument } from '../../../conversions/infrastructure/screen.schema';
 import {
+  ConvertedUnits,
   IBillingUsageRepository,
   OrganizationQuotaProps,
   SubscriptionProps,
 } from '../../domain/billing.repository.interface';
 import { SubscriptionStatus } from '../../domain/billing.types';
+import { resolveWorkspaceContract } from '../../../crm/domain/contract-entitlement';
+import { ConversionType } from '../../../projects/domain/project.types';
+import { countConvertedUnits } from './converted-units';
+
+function firstDate(...values: unknown[]): Date | undefined {
+  for (const value of values) {
+    const date = value ? new Date(value as string) : undefined;
+    if (date && Number.isFinite(date.valueOf())) return date;
+  }
+  return undefined;
+}
 
 @Injectable()
 export class MongoBillingUsageRepository implements IBillingUsageRepository {
@@ -34,6 +49,7 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
     @Optional() @InjectModel(EngagementType.name) private readonly engagementModel?: Model<EngagementTypeDocument>,
     @Optional() @InjectModel(ScreenDocument.name) private readonly screenModel?: Model<ScreenDocument>,
     @Optional() @InjectConnection() private readonly connection?: Connection,
+    @Optional() @Inject(STORAGE_PORT) private readonly storage?: StoragePort,
   ) {}
 
   async findActiveSubscription(userId: string): Promise<SubscriptionProps | null> {
@@ -89,6 +105,58 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
     }
   }
 
+  private async sumDirectoryBytes(dirPath: string): Promise<number> {
+    try {
+      const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+      const sizes = await Promise.all(
+        entries.map(async (entry) => {
+          const fullPath = path.join(dirPath, entry.name);
+          if (entry.isDirectory()) return this.sumDirectoryBytes(fullPath);
+          if (entry.isFile()) {
+            const stat = await fs.promises.stat(fullPath).catch(() => null);
+            return stat?.size ?? 0;
+          }
+          return 0;
+        }),
+      );
+      return sizes.reduce((sum, n) => sum + n, 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  async calculateStorageUsageGb(organizationId: string): Promise<number> {
+    try {
+      const projects = await this.projectModel
+        .find({
+          organizationId: new Types.ObjectId(organizationId),
+          deletedAt: null,
+        })
+        .select('_id');
+
+      const scopes = new Set<string>([`org/${organizationId}`]);
+      for (const p of projects) {
+        const pid = p._id.toString();
+        scopes.add(`sources/${pid}`);
+        scopes.add(`results/${pid}`);
+        scopes.add(`data-migration/${pid}`);
+      }
+
+      const resolveScope = (scope: string) =>
+        this.storage
+          ? this.storage.resolvePath(scope)
+          : path.resolve(process.env.STORAGE_ROOT || './storage', scope);
+
+      const scopeSizes = await Promise.all(
+        Array.from(scopes).map((scope) => this.sumDirectoryBytes(resolveScope(scope))),
+      );
+      const totalBytes = scopeSizes.reduce((sum, n) => sum + n, 0);
+      return Number((totalBytes / (1024 * 1024 * 1024)).toFixed(6));
+    } catch {
+      return 0;
+    }
+  }
+
   async countConversionsByOrganizationSince(
     organizationId: string,
     sinceDate: Date,
@@ -98,6 +166,23 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
       status: ConversionJobStatus.COMPLETED,
       completedAt: { $gte: sinceDate },
     });
+  }
+
+  async countConvertedUnits(organizationId: string, sinceDate: Date): Promise<ConvertedUnits> {
+    return countConvertedUnits(this.conversionModel, organizationId, sinceDate);
+  }
+
+  async findMemberOrganizationId(userId: string, requestedId?: string): Promise<string | null> {
+    if (!this.orgModel) return requestedId ?? null;
+    const member = {
+      'members.userId': { $in: [userId, ...(Types.ObjectId.isValid(userId) ? [new Types.ObjectId(userId)] : [])] },
+    };
+    const requested =
+      requestedId && Types.ObjectId.isValid(requestedId)
+        ? await this.orgModel.findOne({ ...member, _id: new Types.ObjectId(requestedId) }).select('_id').exec()
+        : null;
+    const organization = requested ?? (await this.orgModel.findOne(member).select('_id').exec());
+    return organization ? organization._id.toString() : null;
   }
 
   async getMonthlyConversions(
@@ -144,117 +229,80 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
     }));
   }
 
-  async findOrganizationQuota(organizationId: string): Promise<OrganizationQuotaProps | null> {
-    if (!this.orgModel || !organizationId) {
+  async findOrganizationQuota(organizationId: string, userId?: string): Promise<OrganizationQuotaProps | null> {
+    if (!organizationId && !userId) {
       return null;
     }
 
     let org: OrganizationDocument | null = null;
-    if (Types.ObjectId.isValid(organizationId)) {
-      const objId = new Types.ObjectId(organizationId);
-      org = await this.orgModel.findOne({
-        $or: [
-          { _id: objId },
-          { 'members.userId': objId },
-        ],
-      }).exec();
-    } else {
-      org = await this.orgModel.findOne({
-        'members.userId': organizationId,
-      }).exec();
+    if (this.orgModel && organizationId) {
+      if (Types.ObjectId.isValid(organizationId)) {
+        const objId = new Types.ObjectId(organizationId);
+        org = await this.orgModel.findOne({
+          $or: [
+            { _id: objId },
+            { 'members.userId': objId },
+          ],
+        }).exec();
+      } else {
+        org = await this.orgModel.findOne({
+          'members.userId': organizationId,
+        }).exec();
+      }
     }
 
-    if (!org) return null;
-
-    // 1. Authoritative check: Check contracts collection for any contract (active, signed, completed)
-    if (this.connection?.db) {
-      try {
-        const contractsCol = this.connection.db.collection('contracts');
-        const query: any = {
-          $or: [
-            ...(org._id ? [{ organizationId: org._id }, { organizationId: org._id.toString() }] : []),
-            ...(Types.ObjectId.isValid(organizationId)
-              ? [{ organizationId: new Types.ObjectId(organizationId) }, { organizationId: organizationId }]
-              : [{ organizationId }]),
-            ...(org.name ? [{ 'customer.companyName': org.name }, { organizationName: org.name }] : []),
-          ],
-        };
-        const contracts = await contractsCol
-          .find(query, {
-            projection: {
-              status: 1,
-              lifecycleStatus: 1,
-              activationStatus: 1,
-              scope: 1,
-              screensQuota: 1,
-              maxScreens: 1,
-              quotas: 1,
-              contractCapacity: 1,
-              programsQuota: 1,
-              storageGb: 1,
-            },
-          })
-          .toArray();
-
-        const activeContract =
-          contracts.find(
-            (c) =>
-              c.status === 'ACTIVE' ||
-              c.status === 'Active' ||
-              c.status === 'SIGNED' ||
-              c.lifecycleStatus === 'COMPLETED' ||
-              c.activationStatus === 'COMPLETED',
-          );
-
-        if (activeContract) {
-          const screensQuota =
-            activeContract.scope?.screensQuota ??
-            activeContract.screensQuota ??
-            activeContract.maxScreens ??
-            activeContract.quotas?.screens ??
-            activeContract.contractCapacity?.screenCapacity ??
-            100;
-
-          const programsQuota =
-            activeContract.scope?.programsQuota ??
-            activeContract.programsQuota ??
-            activeContract.quotas?.programs ??
-            activeContract.contractCapacity?.programCapacity ??
-            50;
-
-          const storageGb =
-            activeContract.scope?.storageGb ??
-            activeContract.storageGb ??
-            activeContract.quotas?.storageGb ??
-            activeContract.contractCapacity?.storageGb ??
-            50;
-
-          const projectCapacity =
-            activeContract.scope?.projectsQuota ??
-            activeContract.contractCapacity?.projectCapacity ??
-            20;
-
-          const planName =
-            activeContract.plan ||
-            activeContract.packageTitle ||
-            activeContract.title ||
-            'Enterprise Core Modernization';
-
+    // Contracts are matched to this workspace only. A lookup failure must surface: reporting a paying
+    // customer as Trial (or the reverse) because a query failed is worse than an error.
+    let contractStatus: OrganizationQuotaProps['contractStatus'];
+    if (this.connection?.db && org) {
+      const resolved = await resolveWorkspaceContract(this.connection.db, org._id, org.toObject?.() ?? org);
+      const contract = resolved.contract;
+      if (contract && resolved.state !== 'NONE') {
+        contractStatus =
+          resolved.state !== 'EFFECTIVE'
+            ? resolved.state
+            : org.status === 'ACTIVE'
+              ? 'EFFECTIVE'
+              : (org.status as string) === 'SUSPENDED'
+                ? 'WORKSPACE_SUSPENDED'
+                : 'WORKSPACE_NOT_ACTIVATED';
+        // A contract that has not reached the workspace leaves it on its trial limits.
+        if (contractStatus !== 'PENDING_ACTIVATION' && contractStatus !== 'WORKSPACE_NOT_ACTIVATED') {
           return {
             organizationId: org._id.toString(),
             planTier: 'ENTERPRISE',
-            planName: planName,
-            contractNumber: activeContract.contractNumber,
-            maxScreens: screensQuota,
-            maxPrograms: programsQuota,
-            maxProjects: projectCapacity,
-            maxStorageGb: storageGb,
+            planName: contract.plan || contract.packageTitle || contract.title || 'Enterprise Core Modernization',
+            contractNumber: contract.contractNumber,
+            maxScreens:
+              contract.scope?.screensQuota ??
+              contract.screensQuota ??
+              contract.maxScreens ??
+              contract.quotas?.screens ??
+              contract.contractCapacity?.screenCapacity ??
+              100,
+            maxPrograms:
+              contract.scope?.programsQuota ??
+              contract.programsQuota ??
+              contract.quotas?.programs ??
+              contract.contractCapacity?.programCapacity ??
+              50,
+            maxProjects: contract.scope?.projectsQuota ?? contract.contractCapacity?.projectCapacity ?? 20,
+            maxStorageGb:
+              contract.scope?.storageGb ??
+              contract.storageGb ??
+              contract.quotas?.storageGb ??
+              contract.contractCapacity?.storageGb ??
+              50,
             isTrial: false,
+            contractStatus,
+            quotaPeriodStart: firstDate(contract.activatedAt, contract.effectiveDate, contract.createdAt),
           };
         }
-      } catch {
-        // Fallback gracefully on query error
       }
+    }
+
+    if (!org) {
+      return null;
     }
 
     const engagementTypeName = org.engagementType || 'Trial';
@@ -307,6 +355,7 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
         maxProjects: maxProjects,
         maxStorageGb: trialStorage,
         isTrial: true,
+        contractStatus,
       };
     }
 
