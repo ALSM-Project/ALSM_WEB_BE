@@ -372,5 +372,358 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       });
       expect(adminRes.invoiceNumber).toBe('INV-2026-001');
     });
+
+    it('matches customer organizationId in buildTenancyFilter for getDashboardStats', async () => {
+      const findMock = jest.fn().mockReturnValue({
+        toArray: jest.fn().mockResolvedValue([]),
+      });
+      contractsCol.find = findMock;
+      usersCol.findOne.mockResolvedValueOnce({ organizationId: orgAId });
+
+      await service.getDashboardStats({
+        userId: otherUserId,
+        userEmail: 'member@org-a.vn',
+        isPlatformAdmin: false,
+      });
+
+      expect(findMock).toHaveBeenCalledTimes(1);
+      const filter = findMock.mock.calls[0][0];
+      expect(filter.$or).toEqual(
+        expect.arrayContaining([
+          { 'customer.contactEmail': 'member@org-a.vn' },
+          { organizationId: orgAId },
+          { organizationId: new Types.ObjectId(orgAId) },
+        ]),
+      );
+    });
+
+    it('recommends the lead customer organization in getSelectableCustomers when leadId is passed', async () => {
+      const leadId = new Types.ObjectId();
+      const trialOrgId = new Types.ObjectId();
+      const customerUserId = new Types.ObjectId();
+      const makeCursor = (docs: any[]) => ({
+        sort: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        toArray: jest.fn().mockResolvedValue(docs),
+      });
+
+      const orgsCol = {
+        find: jest.fn((query: any) => {
+          if (query?.type === 'SELF_SERVICE') {
+            return makeCursor([
+              {
+                _id: trialOrgId,
+                name: "Cuong's Workspace",
+                type: 'SELF_SERVICE',
+                legalProfile: {
+                  legalCompanyName: "Cuong's Workspace",
+                  taxId: '1234567890',
+                  registeredAddress: 'Cty TNHH 1TV',
+                  legalRepresentative: 'Nguyen Xuan Cuong',
+                  representativeTitle: 'Authorized Signatory / Director',
+                },
+              },
+            ]);
+          }
+          return makeCursor([]);
+        }),
+        findOne: jest.fn().mockResolvedValue(null),
+      };
+      const leadsCol = {
+        find: jest.fn().mockReturnValue(makeCursor([])),
+        findOne: jest.fn().mockResolvedValue({
+          _id: leadId,
+          company: 'Client Workspace',
+          contactName: 'cuongnxde180042',
+          contactEmail: 'cuong@fpt.edu.vn',
+          stage: 'NEW',
+        }),
+      };
+      usersCol.findOne.mockResolvedValueOnce({ _id: customerUserId, organizationId: trialOrgId });
+
+      const mockConn = {
+        db: {
+          collection: jest.fn((name: string) => {
+            if (name === 'organizations') return orgsCol;
+            if (name === 'leads') return leadsCol;
+            if (name === 'users') return usersCol;
+            return { findOne: jest.fn(), find: jest.fn() };
+          }),
+        },
+      };
+      const localService = new EnterpriseContractService(mockConn as never);
+
+      const res = await localService.getSelectableCustomers(
+        { userId: 'admin-1', isPlatformAdmin: true },
+        { leadId: leadId.toHexString() },
+      );
+
+      expect(res.recommendedOrganizationId).toBe(trialOrgId.toHexString());
+      expect(res.organizations).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: trialOrgId.toHexString(),
+            name: "Cuong's Workspace",
+            hasSavedLegalProfile: true,
+            taxId: '1234567890',
+            businessAddress: 'Cty TNHH 1TV',
+            representativeName: 'Nguyen Xuan Cuong',
+          }),
+        ]),
+      );
+      expect(res.leads).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: leadId.toHexString(),
+            companyName: 'Client Workspace',
+            stage: 'NEW',
+          }),
+        ]),
+      );
+    });
+
+    it('binds customerUserId from customer.contactEmail and persists billingTerms on createContract', async () => {
+      const matchedUserId = new Types.ObjectId();
+      const orgId = new Types.ObjectId();
+      const insertOne = jest.fn().mockResolvedValue({ insertedId: new Types.ObjectId() });
+      const contractsColLocal = {
+        findOne: jest.fn(),
+        insertOne,
+      };
+      const orgsColLocal = {
+        findOne: jest.fn().mockResolvedValue({
+          _id: orgId,
+          name: "Cuong's Workspace",
+          legalProfile: {
+            legalCompanyName: 'Cty TNHH 1TV Official',
+            taxId: '1234567890',
+            registeredAddress: 'Da Nang Legal Address',
+            legalRepresentative: 'Nguyen Xuan Cuong',
+            representativeTitle: 'Director',
+            contactEmail: 'cuong@fpt.edu.vn',
+            contactPhone: '0336810459',
+          },
+        }),
+      };
+      const usersColLocal = {
+        findOne: jest.fn().mockResolvedValue({ _id: matchedUserId }),
+      };
+      const emptyCol = {
+        findOne: jest.fn().mockResolvedValue(null),
+      };
+      const mockConn = {
+        db: {
+          collection: jest.fn((name: string) => {
+            if (name === 'contracts') return contractsColLocal;
+            if (name === 'organizations') return orgsColLocal;
+            if (name === 'users') return usersColLocal;
+            return emptyCol;
+          }),
+        },
+      };
+      const localService = new EnterpriseContractService(mockConn as never);
+      jest.spyOn(localService as any, 'mapFullContract').mockImplementation(async (doc: any) => doc);
+
+      const created: any = await localService.createContract(
+        {
+          title: 'Enterprise Agreement',
+          serviceMode: 'SELF_SERVICE_CONVERSION',
+          contractType: 'SELF_SERVICE_SUBSCRIPTION',
+          organizationId: orgId.toHexString(),
+          planTier: 'Enterprise Core Modernization',
+          effectiveDate: '2026-12-16',
+          endDate: '2027-12-16',
+          customer: {
+            companyName: 'Tampered Client Workspace',
+            taxId: '9999999999',
+            businessAddress: 'Tampered Address',
+            representativeName: 'Tampered Rep',
+            representativeTitle: 'Staff',
+            contactEmail: 'Cuong@FPT.edu.vn',
+          },
+          scope: { screensQuota: 100, programsQuota: 20, storageGb: 50 },
+          commercialTerms: { totalValue: 10000, currency: 'VND', discountPercent: 0, vatRate: 10 },
+          billingTerms: { mode: 'INSTALLMENT', stages: [] },
+        } as any,
+        new Types.ObjectId().toHexString(),
+      );
+
+      expect(usersColLocal.findOne).toHaveBeenCalledWith(
+        { email: 'cuong@fpt.edu.vn' },
+        { projection: { _id: 1 } },
+      );
+      expect(insertOne).toHaveBeenCalledTimes(1);
+      const insertedDoc = insertOne.mock.calls[0][0];
+      expect(insertedDoc.customerUserId).toEqual(matchedUserId);
+      expect(insertedDoc.billingTerms).toEqual({ mode: 'INSTALLMENT', stages: [] });
+      expect(insertedDoc.customer).toEqual(
+        expect.objectContaining({
+          companyName: 'Cty TNHH 1TV Official',
+          taxId: '1234567890',
+          businessAddress: 'Da Nang Legal Address',
+          representativeName: 'Nguyen Xuan Cuong',
+          contactPhone: '0336810459',
+        }),
+      );
+      expect(created.customerUserId).toEqual(matchedUserId);
+    });
+
+    it('sends SMS OTP via PhoneVerificationService when SMS_PROVIDER is configured', async () => {
+      const contract = makeValidContract();
+      (contract.customer as any).contactPhone = '0336810459';
+      contractsCol.findOne.mockResolvedValue(contract);
+
+      const otpsCol = {
+        updateMany: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
+        insertOne: jest.fn().mockResolvedValue({ insertedId: new Types.ObjectId() }),
+        findOne: jest.fn().mockResolvedValue(null),
+      };
+      const orgsCol = { findOne: jest.fn().mockResolvedValue(null) };
+      const mockConn = {
+        db: {
+          collection: jest.fn((name: string) => {
+            if (name === 'contracts') return contractsCol;
+            if (name === 'organizations') return orgsCol;
+            if (name === 'contract_signing_otps') return otpsCol;
+            if (name === 'users') return usersCol;
+            return { findOne: jest.fn() };
+          }),
+        },
+      };
+      const mailService = { sendContractSigningOtpEmail: jest.fn() };
+      const config = { get: jest.fn((key: string) => (key === 'SMS_PROVIDER' ? 'ESMS' : undefined)) };
+      const phoneVerification = {
+        requestOtp: jest.fn().mockResolvedValue({ sent: true, retryAfterSeconds: 60 }),
+        verifyOtp: jest.fn().mockResolvedValue(true),
+      };
+
+      const localService = new EnterpriseContractService(
+        mockConn as never,
+        mailService as never,
+        config as never,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        phoneVerification as never,
+      );
+
+      const res = await localService.requestCustomerSigningOtp(contractId.toHexString(), {
+        userId: ownerUserId,
+        email: 'owner@abc.com.vn',
+        isPlatformAdmin: false,
+        roles: ['CUSTOMER'],
+      });
+
+      expect(phoneVerification.requestOtp).toHaveBeenCalledWith(ownerUserId, '+84336810459');
+      expect(mailService.sendContractSigningOtpEmail).not.toHaveBeenCalled();
+      expect(res).toEqual(
+        expect.objectContaining({
+          sent: true,
+          channel: 'SMS',
+          maskedTarget: '+84******459',
+        }),
+      );
+    });
+
+    it('falls back to Email OTP when SMS_PROVIDER is DISABLED and verifies OTP before completing signContract', async () => {
+      const contract = makeValidContract();
+      (contract.customer as any).contactPhone = '0336810459';
+      contractsCol.findOne.mockResolvedValue(contract);
+
+      let storedOtpRecord: any = null;
+      const otpsCol = {
+        findOne: jest.fn().mockImplementation(async () => storedOtpRecord),
+        updateMany: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
+        insertOne: jest.fn().mockImplementation(async (doc: any) => {
+          storedOtpRecord = { _id: new Types.ObjectId(), ...doc };
+          return { insertedId: storedOtpRecord._id };
+        }),
+        updateOne: jest.fn().mockImplementation(async (_filter: any, update: any) => {
+          if (update?.$set?.consumedAt) {
+            storedOtpRecord.consumedAt = update.$set.consumedAt;
+          }
+          if (update?.$inc?.failedAttempts) {
+            storedOtpRecord.failedAttempts = (storedOtpRecord.failedAttempts || 0) + update.$inc.failedAttempts;
+          }
+          return { modifiedCount: 1 };
+        }),
+      };
+      const mockConn = {
+        db: {
+          collection: jest.fn((name: string) => {
+            if (name === 'contracts') return contractsCol;
+            if (name === 'contract_signing_otps') return otpsCol;
+            if (name === 'invoices') return invoicesCol;
+            if (name === 'users') return usersCol;
+            if (name === 'provider_company_profiles') return profilesCol;
+            return { findOne: jest.fn().mockResolvedValue(null), updateOne: jest.fn(), insertOne: jest.fn() };
+          }),
+        },
+      };
+      const mailService = {
+        sendContractSigningOtpEmail: jest.fn().mockResolvedValue(true),
+        sendContractSignedNotification: jest.fn().mockResolvedValue(true),
+      };
+      const config = { get: jest.fn(() => 'DISABLED') };
+
+      const localService = new EnterpriseContractService(
+        mockConn as never,
+        mailService as never,
+        config as never,
+      );
+      jest.spyOn(localService, 'getContractDetail').mockResolvedValue({ id: contractId.toHexString() } as any);
+
+      const otpRes = await localService.requestCustomerSigningOtp(contractId.toHexString(), {
+        userId: ownerUserId,
+        email: 'owner@abc.com.vn',
+        isPlatformAdmin: false,
+        roles: ['CUSTOMER'],
+      });
+
+      expect(otpRes).toEqual(
+        expect.objectContaining({
+          sent: true,
+          channel: 'EMAIL',
+          registeredPhone: '+84******459',
+        }),
+      );
+      expect(mailService.sendContractSigningOtpEmail).toHaveBeenCalledTimes(1);
+      const sentCode = mailService.sendContractSigningOtpEmail.mock.calls[0][0].code;
+      expect(sentCode).toMatch(/^\d{6}$/);
+
+      await expect(
+        localService.signContract(
+          contractId.toHexString(),
+          {
+            signerRole: 'CUSTOMER',
+            signerName: 'Nguyen Van A',
+            signerTitle: 'Director',
+            signerEmail: 'owner@abc.com.vn',
+            otpCode: '000000',
+            requireOtp: true,
+          } as any,
+          '127.0.0.1',
+          { userId: ownerUserId, email: 'owner@abc.com.vn', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+        ),
+      ).rejects.toThrow(/OTP/i);
+
+      await localService.signContract(
+        contractId.toHexString(),
+        {
+          signerRole: 'CUSTOMER',
+          signerName: 'Nguyen Van A',
+          signerTitle: 'Director',
+          signerEmail: 'owner@abc.com.vn',
+          otpCode: sentCode,
+          requireOtp: true,
+        } as any,
+        '127.0.0.1',
+        { userId: ownerUserId, email: 'owner@abc.com.vn', isPlatformAdmin: false, roles: ['CUSTOMER'] },
+      );
+
+      expect(contractsCol.updateOne).toHaveBeenCalledTimes(1);
+      expect(storedOtpRecord.consumedAt).toBeInstanceOf(Date);
+    });
   });
 });

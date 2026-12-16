@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -15,6 +16,8 @@ import { ConfigService } from '@nestjs/config';
 import { CassoTransaction, PaymentStatus, PlanTier } from '../domain/billing.types';
 import { BillingService } from './billing.service';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
+import { BankAccountService } from '../../bank-accounts/application/services/bank-account.service';
+import { isApprovedBankConfig, resolveApprovedBankConfig } from './invoice-payment.service';
 import {
   BANK_CONFIG_REPOSITORY,
   IBankConfigRepository,
@@ -52,6 +55,8 @@ export class PaymentService implements OnModuleInit {
     private readonly billingService: BillingService,
     private readonly configService: ConfigService,
     private readonly moduleRef: ModuleRef,
+    @Optional()
+    private readonly bankAccounts?: BankAccountService,
   ) {}
 
   recordWebhookLog(logEntry: any) {
@@ -185,16 +190,8 @@ export class PaymentService implements OnModuleInit {
   // ─── Bank Config Get / Update ─────────────────────────────
 
   private async requireApprovedBank() { // 72 hours expiry (bỏ giới hạn 15 phút)
-
-    // Fetch active bank account configuration from MongoDB
-    const bank = await this.bankConfigRepo.getActiveConfig();
-    if (
-      !bank.approvedAt ||
-      !bank.approvedBy ||
-      !/^\d{6}$/.test(bank.bankId) ||
-      !/^\d{4,34}$/.test(bank.accountNumber) ||
-      !bank.accountName
-    ) {
+    const bank = await resolveApprovedBankConfig(this.bankConfigRepo, this.bankAccounts);
+    if (!isApprovedBankConfig(bank)) {
       throw new ForbiddenException('Receiving bank account must be confirmed by an administrator.');
     }
     return bank;
@@ -203,6 +200,10 @@ export class PaymentService implements OnModuleInit {
   // ─── Bank Config Get / Update ─────────────────────────────
 
   async getBankConfig() {
+    const resolved = await resolveApprovedBankConfig(this.bankConfigRepo, this.bankAccounts);
+    if (resolved) {
+      return resolved;
+    }
     return this.bankConfigRepo.getActiveConfig();
   }
 

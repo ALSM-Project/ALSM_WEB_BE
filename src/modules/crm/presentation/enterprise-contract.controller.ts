@@ -62,9 +62,22 @@ export class EnterpriseContractController {
   }
 
   @Get('customers')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Get selectable organizations and converted leads for contract creation' })
-  async getCustomers() {
-    return this.contractService.getSelectableCustomers();
+  async getCustomers(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('leadId') leadId?: string,
+    @Query('organizationId') organizationId?: string,
+  ) {
+    return this.contractService.getSelectableCustomers(
+      {
+        userId: user?.userId,
+        email: user?.email,
+        isPlatformAdmin: user?.isPlatformAdmin,
+        roles: user?.roles,
+      },
+      { leadId, organizationId },
+    );
   }
 
   @Get()
@@ -175,6 +188,21 @@ export class EnterpriseContractController {
     });
   }
 
+  @Post(':id/customer-sign/request-otp')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Send 6-digit OTP to verify customer electronic contract signing' })
+  async requestCustomerSigningOtp(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ) {
+    return this.contractService.requestCustomerSigningOtp(id, {
+      userId: user?.userId,
+      email: user?.email,
+      isPlatformAdmin: user?.isPlatformAdmin,
+      roles: user?.roles,
+    });
+  }
+
   @Post(':id/customer-sign')
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Customer execute electronic contract signing' })
@@ -185,12 +213,15 @@ export class EnterpriseContractController {
     @Req() req: any,
   ) {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
-    const signDto: SignContractDto = {
+    const signDto: SignContractDto & { requireOtp?: boolean } = {
       signerRole: 'CUSTOMER',
       signerName: dto.signerName || 'Customer Signatory',
       signerTitle: dto.signerTitle || 'Representative',
       signerEmail: dto.signerEmail || user?.email || 'customer@enterprise.com',
       authMethod: dto.authMethod || 'Enterprise Multi-Factor + OTP',
+      ...(dto.signatureImageUrl ? { signatureImageUrl: dto.signatureImageUrl } : {}),
+      ...(dto.otpCode ? { otpCode: dto.otpCode } : {}),
+      requireOtp: true,
     };
     return this.contractService.signContract(id, signDto, ip.toString(), {
       userId: user?.userId,

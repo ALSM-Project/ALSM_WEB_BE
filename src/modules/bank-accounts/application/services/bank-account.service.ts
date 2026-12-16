@@ -62,6 +62,17 @@ export interface BankAccountsListResult {
   };
 }
 
+export interface ApprovedReceivingBankConfig {
+  id: string;
+  bankId: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  isActive: boolean;
+  approvedBy: string;
+  approvedAt: Date;
+}
+
 @Injectable()
 export class BankAccountService {
   private readonly logger = new Logger(BankAccountService.name);
@@ -635,6 +646,72 @@ export class BankAccountService {
       success: true,
       message: `Bank account ${accountInfo.bankName} (${accountInfo.accountNumberLast4}) deleted successfully.`,
     };
+  }
+
+  /**
+   * Resolves the single active default receiving account for a currency (e.g. VND)
+   * when backed by valid BIN, encrypted account number, and admin audit trail.
+   */
+  async getApprovedDefaultReceivingConfig(
+    currency = 'VND',
+  ): Promise<ApprovedReceivingBankConfig | null> {
+    const normalizedCurrency = currency.trim().toUpperCase();
+    const docs = await this.bankAccountModel
+      .find({
+        currency: normalizedCurrency,
+        status: 'active',
+        isDefault: true,
+      })
+      .limit(2)
+      .exec();
+
+    if (docs.length !== 1) {
+      return null;
+    }
+
+    const doc = docs[0];
+    const approvedBy = doc.updatedBy?.toString() || doc.createdBy?.toString();
+    const approvedAt = doc.updatedAt || doc.createdAt;
+    const bankId = (doc.bin || '').trim();
+    const bankName = (doc.bankName || '').trim();
+    const accountName = (doc.accountHolderName || '').trim();
+
+    if (
+      !approvedBy ||
+      !approvedAt ||
+      !/^\d{6}$/.test(bankId) ||
+      !bankName ||
+      !accountName ||
+      !doc.accountNumberEncrypted
+    ) {
+      return null;
+    }
+
+    try {
+      const accountNumber = this.encryption
+        .decryptAccountNumber(doc.accountNumberEncrypted)
+        .replace(/\s+/g, '')
+        .trim();
+      if (!/^\d{4,34}$/.test(accountNumber)) {
+        return null;
+      }
+
+      return {
+        id: doc._id.toString(),
+        bankId,
+        bankName,
+        accountNumber,
+        accountName,
+        isActive: true,
+        approvedBy,
+        approvedAt,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `Unable to decrypt default ${normalizedCurrency} receiving bank account ${doc._id.toString()}`,
+      );
+      return null;
+    }
   }
 
   private sanitize(doc: BankAccountDocument): BankAccountSanitized {

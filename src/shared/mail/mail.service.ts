@@ -702,4 +702,117 @@ export class MailService {
     this.logger.log(`Web 3 Activation notification email sent to ${params.to}`);
     return true;
   }
+
+  /** Send a payment reminder email before/on stage due date based on contract billingTerms.reminderDays. */
+  async sendPaymentDueReminderEmail(params: {
+    to: string;
+    customerName: string;
+    contractNumber: string;
+    stageName: string;
+    amountVnd: number;
+    dueDate: string;
+    daysUntilDue: number;
+    contractUrl: string;
+  }): Promise<boolean> {
+    const esc = (value?: string) =>
+      (value || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const dueLabel =
+      params.daysUntilDue === 0
+        ? 'Đến hạn thanh toán hôm nay'
+        : `Còn ${params.daysUntilDue} ngày đến hạn thanh toán`;
+
+    const subject = `[ALSM] Nhắc thanh toán (${dueLabel}) · ${params.contractNumber}`;
+    const formattedAmount = `${Math.round(params.amountVnd).toLocaleString('vi-VN')} VND`;
+    const html = `<!DOCTYPE html>
+<html>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;background:#F0F4F8;color:#091E42;">
+  <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #D9E2EC;overflow:hidden;">
+    <div style="background:#244A70;padding:24px 28px;color:#fff;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Thông Báo Nhắc Thanh Toán Hợp Đồng</h2>
+      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Hợp đồng ${esc(params.contractNumber)}</p>
+    </div>
+    <div style="padding:28px;">
+      <p style="margin:0 0 14px;font-size:14px;">Kính gửi <strong>${esc(params.customerName)}</strong>,</p>
+      <p style="margin:0 0 18px;font-size:14px;line-height:1.6;">
+        Hệ thống ALSM xin nhắc lịch thanh toán cho đợt <strong>${esc(params.stageName)}</strong> thuộc hợp đồng <strong>${esc(params.contractNumber)}</strong>:
+      </p>
+      <div style="background:#F7F9FC;border:1px solid #E2E8F0;border-radius:8px;padding:16px;margin-bottom:20px;">
+        <table width="100%" style="font-size:13px;line-height:1.8;">
+          <tr><td style="color:#6B778C;width:40%;">Đợt thanh toán:</td><td style="font-weight:700;">${esc(params.stageName)}</td></tr>
+          <tr><td style="color:#6B778C;">Số tiền:</td><td style="font-weight:700;color:#00875A;">${formattedAmount}</td></tr>
+          <tr><td style="color:#6B778C;">Ngày đến hạn:</td><td style="font-weight:700;">${esc(params.dueDate)} (${esc(dueLabel)})</td></tr>
+        </table>
+      </div>
+      <div style="text-align:center;margin:24px 0;">
+        <a href="${esc(params.contractUrl)}" style="display:inline-block;background:#244A70;color:#fff;font-size:14px;font-weight:700;text-decoration:none;padding:11px 26px;border-radius:8px;">
+          Xem &amp; Thanh Toán Hợp Đồng
+        </a>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    if (!this.transporter) {
+      this.logger.warn(`[EMAIL SKIPPED - No SMTP] To: ${params.to} | Subject: ${subject}`);
+      return false;
+    }
+    await this.transporter.sendMail({ from: this.fromAddress, to: params.to, subject, html });
+    this.logger.log(`Payment due reminder email sent to ${params.to} (${params.contractNumber})`);
+    return true;
+  }
+
+  /** Send a 6-digit OTP to verify customer electronic contract signing when SMS gateway is not active. */
+  async sendContractSigningOtpEmail(params: {
+    to: string;
+    customerName: string;
+    contractNumber: string;
+    code: string;
+    expiresMinutes?: number;
+  }): Promise<boolean> {
+    const esc = (value?: string) =>
+      (value || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const expires = params.expiresMinutes ?? 5;
+    const subject = `[ALSM] Mã OTP xác nhận ký hợp đồng ${params.contractNumber}`;
+    const html = `<!DOCTYPE html>
+<html>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;background:#F0F4F8;color:#091E42;">
+  <div style="max-width:560px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #D9E2EC;overflow:hidden;">
+    <div style="background:#244A70;padding:22px 28px;color:#fff;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Xác Thực Ký Hợp Đồng Điện Tử</h2>
+      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Hợp đồng ${esc(params.contractNumber)}</p>
+    </div>
+    <div style="padding:28px;">
+      <p style="margin:0 0 14px;font-size:14px;">Kính gửi <strong>${esc(params.customerName)}</strong>,</p>
+      <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">
+        Vui lòng nhập mã OTP gồm 6 chữ số dưới đây để hoàn tất xác thực ký điện tử cho hợp đồng <strong>${esc(params.contractNumber)}</strong>:
+      </p>
+      <div style="background:#F7F9FC;border:1px dashed #94A3B8;border-radius:10px;padding:18px;text-align:center;margin:20px 0;">
+        <div style="font-size:30px;font-weight:800;letter-spacing:8px;font-family:monospace;color:#244A70;">${esc(params.code)}</div>
+        <div style="font-size:12px;color:#64748B;margin-top:8px;">Mã có hiệu lực trong ${expires} phút. Không chia sẻ mã này cho bất kỳ ai.</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    if (!this.transporter) {
+      throw new Error('SMTP_NOT_CONFIGURED: Cannot deliver contract signing OTP email.');
+    }
+    await this.transporter.sendMail({ from: this.fromAddress, to: params.to, subject, html });
+    this.logger.log(`Contract signing OTP email sent to ${params.to} (${params.contractNumber})`);
+    return true;
+  }
 }
