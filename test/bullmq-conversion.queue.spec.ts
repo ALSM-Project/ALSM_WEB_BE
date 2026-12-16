@@ -55,7 +55,7 @@ describe('BullMqConversionQueue', () => {
     expect(add).toHaveBeenCalledWith(
       'execute-conversion',
       { conversionJobId: 'job-1', executionGeneration: 0 },
-      expect.objectContaining({ attempts: 3, jobId: 'job-1-0' }),
+      expect.objectContaining({ attempts: 1, jobId: 'job-1-0' }),
     );
   });
 

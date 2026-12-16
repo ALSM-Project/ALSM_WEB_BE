@@ -122,8 +122,7 @@ export class BullMqConversionQueue implements ConversionQueuePort, OnModuleDestr
     const queuePriority = conversionQueuePriority(priority, options?.fairnessRank);
     await this.queue.add('execute-conversion', payload, {
       jobId: id,
-      attempts: 3,
-      backoff: { type: 'exponential', delay: 1000 },
+      attempts: 1,
       priority: queuePriority,
       removeOnComplete: 1000,
       removeOnFail: 5000,
