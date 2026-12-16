@@ -16,6 +16,7 @@ import { PermissionsGuard } from '../../../shared/security/permissions.guard';
 import { RequireAnyPermissions, RequirePermissions } from '../../../shared/security/require-permissions.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { MeetingRequestService } from '../application/meeting-request.service';
+import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import {
   AddInternalNoteDto,
   AssignSalesDto,
@@ -35,7 +36,19 @@ import {
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('meeting-requests')
 export class MeetingRequestController {
-  constructor(private readonly meetingRequestService: MeetingRequestService) {}
+  constructor(
+    private readonly meetingRequestService: MeetingRequestService,
+    private readonly permissions: EffectivePermissionsService,
+  ) {}
+
+  private async getCaller(user: AuthenticatedUser) {
+    const permissions = await this.permissions.getEffectivePermissions(user.userId);
+    return {
+      userId: user.userId,
+      email: user.email,
+      isInternal: permissions.includes('billing.quotes.manage'),
+    };
+  }
 
   @Get()
   @RequireAnyPermissions('meetings.view', 'billing.quotes.manage')
@@ -46,9 +59,8 @@ export class MeetingRequestController {
     @Query() query: ListMeetingRequestsQueryDto,
   ) {
     return this.meetingRequestService.listMeetingRequests(query, {
-      userId: user?.userId,
-      email: user?.email,
-      organizationId: query.organizationId || orgHeader,
+      ...(await this.getCaller(user)),
+      organizationId: orgHeader,
     });
   }
 
@@ -60,11 +72,12 @@ export class MeetingRequestController {
     @Headers('x-organization-id') orgHeader: string | undefined,
     @Body() dto: CreateMeetingRequestDto,
   ) {
-    return this.meetingRequestService.createMeetingRequest(dto, {
-      userId: user.userId,
-      email: user.email,
-      organizationId: dto.organizationId || orgHeader,
+    const caller = await this.getCaller(user);
+    const meeting = await this.meetingRequestService.createMeetingRequest(dto, {
+      ...caller,
+      organizationId: caller.isInternal ? undefined : orgHeader,
     });
+    return this.meetingRequestService.presentMeetingRequest(meeting, caller);
   }
 
   @Get('consultation-types')
@@ -103,10 +116,9 @@ export class MeetingRequestController {
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.meetingRequestService.getMeetingRequest(id, {
-      userId: user?.userId,
-      email: user?.email,
-    });
+    const caller = await this.getCaller(user);
+    const meeting = await this.meetingRequestService.getMeetingRequest(id, caller);
+    return this.meetingRequestService.presentMeetingRequest(meeting, caller);
   }
 
   @Patch(':id/assign')
@@ -159,10 +171,9 @@ export class MeetingRequestController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: RescheduleMeetingDto,
   ) {
-    return this.meetingRequestService.rescheduleMeeting(id, dto, {
-      userId: user.userId,
-      email: user.email,
-    });
+    const caller = await this.getCaller(user);
+    const meeting = await this.meetingRequestService.rescheduleMeeting(id, dto, caller);
+    return this.meetingRequestService.presentMeetingRequest(meeting, caller);
   }
 
   @Post(':id/cancel')
@@ -173,10 +184,9 @@ export class MeetingRequestController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CancelMeetingDto,
   ) {
-    return this.meetingRequestService.cancelMeeting(id, dto, {
-      userId: user.userId,
-      email: user.email,
-    });
+    const caller = await this.getCaller(user);
+    const meeting = await this.meetingRequestService.cancelMeeting(id, dto, caller);
+    return this.meetingRequestService.presentMeetingRequest(meeting, caller);
   }
 
   @Post(':id/notes')

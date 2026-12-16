@@ -14,6 +14,11 @@ export interface ValidationRunRecord extends ValidationExecutionMetadata {
   conversionJobId: string;
   screenId?: string;
   targetFilePath?: string;
+  requestedBy?: string;
+  artifactFingerprint?: string;
+  waitReason?: 'AI_QUOTA' | 'TENANT_CAPACITY';
+  eligibleAt?: Date;
+  stale?: boolean;
   status: ValidationRunStatus;
   ruleValidationEnabled: boolean;
   aiValidationEnabled: boolean;
@@ -24,6 +29,7 @@ export interface ValidationRunRecord extends ValidationExecutionMetadata {
   redactionCount?: number;
   selectedFileCount?: number;
   inputCharacterCount?: number;
+  truncatedFileCount?: number;
   expectedFindingCount?: number;
   resultsPersistedAt?: Date;
   failureCode?: string;

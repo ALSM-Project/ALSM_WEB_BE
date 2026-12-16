@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { UnrecoverableError } from 'bullmq';
 import * as fs from 'fs';
@@ -19,6 +19,7 @@ import { CopybookDependencyBlockedError } from '../domain/copybook-dependency-bl
 import { findCopybookBlockers, normalizeCopyName } from '../domain/copybook-dependency-resolver';
 import { SCREEN_REPOSITORY, ScreenRepository } from '../../screens/domain/screen.types';
 import { runConversionTool } from './conversion-tool-runner.util';
+import { CobolWarmJvmPool } from './cobol-warm-jvm-pool';
 import { normalizeBundle } from './cics-source-normalizer';
 import { sanitizeJavaSource } from '../application/spring-boot-scaffold';
 
@@ -46,8 +47,9 @@ interface ConversionReport {
  * was converted.
  */
 @Injectable()
-export class CobolJavaConversionAdapter {
+export class CobolJavaConversionAdapter implements OnModuleDestroy {
   private readonly logger = new Logger(CobolJavaConversionAdapter.name);
+  private warmPool?: CobolWarmJvmPool;
 
   constructor(
     private readonly config: ConfigService,
@@ -56,6 +58,21 @@ export class CobolJavaConversionAdapter {
     @Inject(SCREEN_REPOSITORY) private readonly screens: ScreenRepository,
     @Optional() private readonly sourceSnapshot?: CobolSourceSnapshot,
   ) {}
+
+  onModuleDestroy(): void {
+    this.warmPool?.shutdown();
+  }
+
+  private getWarmPool(jarPath: string): CobolWarmJvmPool | null {
+    const enabled = String(this.config.get('ALSM_TOOL_WARM_JVM') ?? 'true').toLowerCase() !== 'false';
+    if (!enabled) return null;
+    if (!this.warmPool) {
+      const javaExecutable = this.config.get<string>('JAVA_EXECUTABLE') || 'java';
+      const poolSize = Number(this.config.get('ALSM_TOOL_WARM_POOL_SIZE')) || 2;
+      this.warmPool = new CobolWarmJvmPool(javaExecutable, jarPath, poolSize);
+    }
+    return this.warmPool;
+  }
 
   async execute(input: ConversionEngineInput): Promise<ConversionEngineOutput> {
     if (input.sourceSnapshotReference) {
@@ -340,14 +357,28 @@ export class CobolJavaConversionAdapter {
       const timeoutMs =
         (this.config.get<number>('CONVERSION_TOOL_TIMEOUT_MS') ?? 120_000) +
         (selected.size - 1) * (this.config.get<number>('COBOL_BATCH_PROGRAM_TIMEOUT_MS') ?? 5_000);
-      const result = await runConversionTool(
-        this.config.get<string>('JAVA_EXECUTABLE') || 'java',
-        args,
-        {
-          cwd: workDir,
-          timeoutMs,
-        },
-      );
+      const warmPool = this.getWarmPool(jarPath);
+      const warmResult = warmPool
+        ? await warmPool.runBatch({
+            projectDir: sourceDir,
+            outDir,
+            basePackage: BATCH_BASE_PACKAGE,
+            only: [...selected.keys()],
+            verify,
+            encoding,
+            timeoutMs,
+          })
+        : null;
+      const result =
+        warmResult ??
+        (await runConversionTool(
+          this.config.get<string>('JAVA_EXECUTABLE') || 'java',
+          args,
+          {
+            cwd: workDir,
+            timeoutMs,
+          },
+        ));
       if (result.timedOut || result.code !== 0) {
         const problem = new Error(
           result.timedOut

@@ -24,6 +24,7 @@ import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { ValidationReadService } from '../application/validation-read.service';
+import { AiValidationOperationsService } from '../application/ai-validation-operations.service';
 import { ReviewValidationFindingService } from '../application/review-validation-finding.service';
 import { TriggerAiValidationService } from '../application/trigger-ai-validation.service';
 import { ApplyAiFixService } from '../application/apply-ai-fix.service';
@@ -37,6 +38,7 @@ import {
   ValidationFindingResponseDto,
   ValidationRunResponseDto,
 } from './validation.dto';
+import { ManagedWorkGuard } from '../../conversions/presentation/managed-work.guard';
 
 @ApiTags('Validation')
 @ApiBearerAuth()
@@ -54,9 +56,27 @@ export class ValidationController {
     private readonly reviewValidationFinding: ReviewValidationFindingService,
     private readonly applyAiFixService: ApplyAiFixService,
     @Optional() private readonly suggestedFixService?: AiSuggestedFixService,
+    @Optional() private readonly operations?: AiValidationOperationsService,
   ) {}
 
+  @Get('validation-operations')
+  @ApiOperation({ summary: 'AI validation operations for the authorized project scope' })
+  getOperations(@CurrentUser() user: AuthenticatedUser, @Headers('x-organization-id') organizationId?: string) {
+    return this.operations?.snapshot(user.userId, organizationId);
+  }
+
+  @Get('projects/:projectId/ai-validation-readiness')
+  @ApiOperation({ summary: 'Check AI validation eligibility for the current project without creating a run' })
+  getReadiness(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+  ) {
+    return this.triggerAiValidation.checkReadiness(user.userId, organizationId, projectId);
+  }
+
   @Post('projects/:projectId/conversions/:conversionJobId/validation-runs')
+  @UseGuards(ManagedWorkGuard)
   @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({ summary: 'Queue an AI validation run for a completed conversion' })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
@@ -137,6 +157,7 @@ export class ValidationController {
   }
 
   @Patch('projects/:projectId/validation-runs/:validationRunId/findings/:findingId/review')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({ summary: 'Record an authoritative human review of a validation finding' })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiParam({ name: 'validationRunId', description: 'Validation Run ID' })
@@ -166,6 +187,7 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/validation-runs/:validationRunId/findings/:findingId/ai-fix')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({ summary: 'Apply AI-suggested fix to target code and resolve finding' })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiParam({ name: 'validationRunId', description: 'Validation Run ID' })
@@ -207,6 +229,7 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/validation-runs/:validationRunId/findings/:findingId/ai-suggestions')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({ summary: 'Generate a read-only AI Suggested Fix diff preview via security gateway' })
   async generateAiSuggestion(
     @CurrentUser() user: AuthenticatedUser,
@@ -227,7 +250,8 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/validate')
-  @ApiOperation({ summary: 'Validate and compile-check an AI Suggested Fix in an isolated workspace' })
+  @UseGuards(ManagedWorkGuard)
+  @ApiOperation({ summary: 'Run deterministic validation and syntax checks on an AI Suggested Fix' })
   async validateAiSuggestion(
     @CurrentUser() user: AuthenticatedUser,
     @Param('projectId') projectId: string,
@@ -245,6 +269,7 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/apply')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({ summary: 'Apply a validated AI Suggested Fix after explicit human confirmation' })
   async applyAiSuggestion(
     @CurrentUser() user: AuthenticatedUser,
@@ -266,6 +291,7 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/reject')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({ summary: 'Reject an AI Suggested Fix without modifying generated deliverables' })
   async rejectAiSuggestion(
     @CurrentUser() user: AuthenticatedUser,
@@ -286,6 +312,7 @@ export class ValidationController {
   }
 
   @Post('projects/:projectId/validation-runs/:validationRunId/ai-suggestions/:suggestionId/rollback')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({ summary: 'Rollback an applied AI Suggested Fix to the preserved prior deliverable version' })
   async rollbackAiSuggestion(
     @CurrentUser() user: AuthenticatedUser,

@@ -2,6 +2,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -17,6 +18,7 @@ import {
   evaluateOrganizationAiPolicy,
 } from '../domain/ai-security-policy.types';
 import { ConversionType } from '../../projects/domain/project.types';
+import { AiOutboundAccountingService, approvedAiProfile } from '../infrastructure/ai-outbound-accounting.service';
 
 export interface RuntimeGuardOptions {
   operation?: AiGatewayOperation;
@@ -30,6 +32,7 @@ export class AiValidationRuntimeGuard {
     private readonly config: ConfigService,
     @Inject(AI_VALIDATOR) private readonly validator: AiValidatorPort,
     @Inject(BMS_AI_VALIDATOR) private readonly bmsValidator: AiValidatorPort,
+    @Optional() private readonly outbound?: AiOutboundAccountingService,
   ) {}
 
   assertAvailable(
@@ -74,6 +77,22 @@ export class AiValidationRuntimeGuard {
           message: policy.message ?? 'Organization AI policy blocks external AI processing',
         });
       }
+      // Application wiring requires customer consent in addition to the
+      // independently administered platform entitlement.
+      if (this.outbound && ['TRIAL', 'SUSPENDED'].includes(options.organization?.status ?? '')) {
+        throw new ForbiddenException({
+          code: options.organization?.status === 'TRIAL' ? 'AI_ORGANIZATION_TRIAL' : 'AI_ORGANIZATION_SUSPENDED',
+          message: 'AI validation requires an active organization',
+        });
+      }
+      if (this.outbound && (options.organization?.aiConsent?.policy !== 'EXTERNAL_AI_ALLOWED' ||
+          options.organization.aiConsent.validation !== true ||
+          (operation === 'AI_SUGGESTED_FIX' && options.organization.aiConsent.suggestedFix !== true))) {
+        throw new ForbiddenException({
+          code: 'AI_ORGANIZATION_CONSENT_REQUIRED',
+          message: 'The organization has not authorized external AI for this operation',
+        });
+      }
     }
 
     const metadata = (
@@ -88,6 +107,7 @@ export class AiValidationRuntimeGuard {
         message: 'A supported AI validation provider is not configured',
       });
     }
+    if (this.outbound) approvedAiProfile(this.config, metadata.provider, metadata.model);
     return metadata;
   }
 }

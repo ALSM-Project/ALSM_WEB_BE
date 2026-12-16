@@ -10,6 +10,12 @@ import {
   ProjectStatus,
 } from '../domain/project.types';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
+import { coversManaged } from '../../crm/domain/contract-entitlement';
+
+function isManagedProjectMode(doc: ProjectDocument): boolean {
+  const mode: unknown = typeof doc.get === 'function' ? doc.get('serviceMode') : undefined;
+  return mode !== undefined && coversManaged(mode);
+}
 
 @Injectable()
 export class MongoProjectRepository implements ProjectRepository {
@@ -287,7 +293,8 @@ export class MongoProjectRepository implements ProjectRepository {
       conversionType: doc.conversionType,
       status: doc.status,
       createdBy: (doc.createdBy || doc._id || '').toString(),
-      serviceType: doc.serviceType,
+      // Projects created by a contract activation before serviceType existed only carry its service mode.
+      serviceType: doc.serviceType ?? (isManagedProjectMode(doc) ? 'MANAGED' : undefined),
       conversionRequestId: doc.conversionRequestId?.toString(),
       contractNumber: doc.contractNumber,
       contractId: doc.contractId,

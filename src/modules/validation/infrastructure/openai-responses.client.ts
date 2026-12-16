@@ -1,6 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AiValidatorError } from '../domain/ai-validator.error';
+import { AiOutboundAccountingService, captureAiUsage, isAiOutboundControlError } from './ai-outbound-accounting.service';
+import { retryAfterMs } from './gemini-retry-policy';
 
 const OPENAI_RESPONSES_ENDPOINT = 'https://api.openai.com/v1/responses';
 const MAX_CONFIGURED_RETRIES = 5;
@@ -19,11 +21,15 @@ export interface OpenAiResponsesJsonRequest {
 interface RetryableFailure {
   error: AiValidatorError;
   retryable: boolean;
+  retryAfterMs?: number;
 }
 
 @Injectable()
 export class OpenAiResponsesClient {
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    @Optional() private readonly accounting?: AiOutboundAccountingService,
+  ) {}
 
   async generateJson<T = unknown>(
     request: OpenAiResponsesJsonRequest,
@@ -81,16 +87,20 @@ export class OpenAiResponsesClient {
       maxRetriesOverride ?? Number(this.readOptionalConfig('AI_MAX_RETRIES') ?? 2);
     const maxRetries = Math.min(Math.max(configuredRetries, 0), MAX_CONFIGURED_RETRIES);
     let lastFailure: RetryableFailure | undefined;
+    let waited = 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       try {
         return await this.requestOnce(body, externalSignal);
       } catch (error) {
+        if (isAiOutboundControlError(error)) throw error;
         lastFailure = this.classifyFailure(error);
         if (!lastFailure.retryable || attempt >= maxRetries || externalSignal?.aborted) {
           throw lastFailure.error;
         }
-        const delayMs = 150 * Math.pow(2, attempt);
+        const delayMs = lastFailure.retryAfterMs ?? Math.round(150 * Math.pow(2, attempt) * (1 + Math.random()));
+        if (delayMs + waited > 15_000) throw lastFailure.error;
+        waited += delayMs;
         if (waitForRetry) {
           await waitForRetry(delayMs);
         } else {
@@ -115,13 +125,13 @@ export class OpenAiResponsesClient {
     }
 
     const timeoutMs = Number(this.readOptionalConfig<number>('AI_TIMEOUT_MS') ?? 60_000);
-    const controller = externalSignal ? undefined : new AbortController();
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
-    const signal = externalSignal ?? controller!.signal;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const signal = externalSignal ? AbortSignal.any([externalSignal, controller.signal]) : controller.signal;
 
     let response: Response;
     try {
-      response = await fetch(OPENAI_RESPONSES_ENDPOINT, {
+      const init = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -129,8 +139,13 @@ export class OpenAiResponsesClient {
         },
         body: JSON.stringify(body),
         signal,
-      });
+      };
+      response = this.accounting
+        ? await this.accounting.send('openai', String(body.model), init, async (approved, capture) =>
+          captureAiUsage(await fetch(OPENAI_RESPONSES_ENDPOINT, approved), capture))
+        : await fetch(OPENAI_RESPONSES_ENDPOINT, init);
     } catch (error) {
+      if (isAiOutboundControlError(error)) throw error;
       const err = error as { name?: string };
       if (signal.aborted || err?.name === 'AbortError') {
         throw {
@@ -160,6 +175,7 @@ export class OpenAiResponsesClient {
         throw {
           error: new AiValidatorError('AI_PROVIDER_UNAVAILABLE', 'AI provider request failed'),
           retryable: true,
+          retryAfterMs: retryAfterMs(response.headers?.get('Retry-After') ?? null, Date.now()),
         } satisfies RetryableFailure;
       }
       throw {

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
+import { finished } from 'node:stream/promises';
 import type {
   CopybookLayout,
   DataMigrationDatasetRecord,
@@ -15,7 +16,8 @@ import type {
   ValidationIssue,
 } from '../domain/data-migration.types';
 import {
-  maskSensitiveValue,
+  migrationRowPreview,
+  reportResolution,
   parseCsvLine,
   RecordParserValidatorService,
 } from './record-parser-validator.service';
@@ -28,6 +30,28 @@ export function formatPostgresCsvCell(value: string | null): string {
   }
   return value;
 }
+
+function formatRejectionCsvCell(value: string | null): string {
+  return formatPostgresCsvCell(value && /^(?:[\t\r\n]|\s*[=+\-@])/.test(value) ? "'" + value : value);
+}
+
+export const REJECTION_CSV_HEADER = 'source_filename,row_number,source_field,target_column,error_code,error_message,constraint,masked_snippet,suggested_resolution';
+
+export function sanitizeLegacyRejectionReport(content: string, sourceFileName: string): string {
+  if (content.startsWith(REJECTION_CSV_HEADER)) return content;
+  const rows = content.split(/\r?\n/).slice(1).filter(Boolean);
+  return [REJECTION_CSV_HEADER, ...rows.map((row) => {
+    const [rowNumber, rawCode] = parseCsvLine(row);
+    const code = /^[A-Z0-9_]+$/.test(rawCode ?? '') ? rawCode : 'INVALID_DATA';
+    return [
+      sourceFileName, /^\d+$/.test(rowNumber) ? rowNumber : '', null, null, code,
+      code.startsWith('DUPLICATE_') ? 'Previous mapping reported a duplicate key' : 'Previous validation rejected this row',
+      code.startsWith('DUPLICATE_') ? 'PRIMARY KEY' : null, '[masked record]', reportResolution(code),
+    ].map(formatRejectionCsvCell).join(',');
+  })].join('\n') + '\n';
+}
+
+export class StrictDatasetRejectionsError extends Error {}
 
 export interface TransformExecutionOutput {
   datasetSummary: DatasetTransformArtifactSummary;
@@ -59,6 +83,9 @@ export class DataMigrationTransformerService {
     if (options.copybook && options.copybook.unsupportedFeatures.length > 0) {
       throw new Error(options.copybook.unsupportedFeatures.join('; '));
     }
+    if (!options.targetTable.primaryKeyColumns.length && options.mapping.duplicatePolicy !== 'REJECT_ON_CONFLICT') {
+      throw new Error(`${options.mapping.duplicatePolicy} requires a declared primary key on "${options.targetTable.tableName}".`);
+    }
 
     fs.mkdirSync(path.join(options.outputDirAbs, 'prepared'), { recursive: true });
     fs.mkdirSync(path.join(options.outputDirAbs, 'reports'), { recursive: true });
@@ -66,12 +93,15 @@ export class DataMigrationTransformerService {
     const preparedAbs = path.join(options.outputDirAbs, 'prepared', path.basename(options.preparedRelPath));
     const rejectedAbs = path.join(options.outputDirAbs, 'reports', path.basename(options.rejectedRelPath));
     const reportAbs = path.join(options.outputDirAbs, 'reports', path.basename(options.reportRelPath));
+    const sourceRowNumbersRelativePath = path.posix.join(
+      path.posix.dirname(options.reportRelPath), `${options.dataset.id}-source-rows.txt`,
+    );
+    const sourceRowNumbersAbs = path.join(options.outputDirAbs, 'reports', path.basename(sourceRowNumbersRelativePath));
 
     const targetRules = options.mapping.fieldMappings.filter((r) => r.transform !== 'CONSTANT_DEFAULT');
     const csvHeader = targetRules.map((r) => r.targetColumnName).join(',');
 
     const seenPks = new Set<string>();
-    const pkColNames = options.targetTable.primaryKeyColumns;
     const csvHeaderIndex = new Map<string, number>();
 
     const issues: ValidationIssue[] = [];
@@ -83,124 +113,69 @@ export class DataMigrationTransformerService {
     // For UPSERT mode, buffer only if deduplication of duplicate keys is needed by writing sequential rows
     // and resolving last-wins row positions cleanly while keeping memory bounded for normal unique keys.
     const upsertDuplicatePositions = new Map<string, number>();
-    const preparedRowsTemp: { pk: string; csvLine: string; rowNum: number }[] = [];
+    const preparedRowsTemp: { csvLine: string; sourceRow: number }[] = [];
 
     const writePreparedStream = fs.createWriteStream(preparedAbs, { encoding: 'utf8' });
     const writeRejectedStream = fs.createWriteStream(rejectedAbs, { encoding: 'utf8' });
+    const writeSourceRows = fs.createWriteStream(sourceRowNumbersAbs, { encoding: 'utf8' });
+    const streams = [writePreparedStream, writeRejectedStream, writeSourceRows];
+    const writesFinished = Promise.all(streams.map((stream) => finished(stream)));
+    void writesFinished.catch(() => undefined);
     writePreparedStream.write(`${csvHeader}\n`);
-    writeRejectedStream.write(`row_number,error_code,error_message,masked_snippet\n`);
+    writeRejectedStream.write(REJECTION_CSV_HEADER + '\n');
 
-    const processRow = (rawRow: string, rowNum: number, csvVals?: string[]) => {
+    const writeRejection = (rowIssues: ValidationIssue[], columns: Record<string, string | null>) => {
+      rejectedRecords++;
+      const preview = JSON.stringify(migrationRowPreview(columns, targetRules, true));
+      for (const issue of rowIssues) {
+        if (issues.length < 200) issues.push({ ...issue, maskedValue: preview });
+        const fields = [
+          options.dataset.fileName, String(issue.rowNumber), issue.fieldName ?? null, issue.targetColumn ?? null,
+          issue.code, issue.message, issue.constraint ?? null, preview, reportResolution(issue.code),
+        ];
+        writeRejectedStream.write(fields.map(formatRejectionCsvCell).join(',') + '\n');
+      }
+    };
+
+    const processRow = (rawRow: string | Buffer, rowNum: number, csvVals?: string[]) => {
       sourceRecords++;
-      const rowIssues: ValidationIssue[] = [];
-      const parsedCols: Record<string, string | null> = {};
-
-      if (options.mapping.formatMode !== 'CSV' && options.copybook) {
-        const expectedLen = options.copybook.recordLength;
-        const minLen = options.mapping.allowTrimmedTrailingFiller
-          ? options.copybook.minMeaningfulLength
-          : expectedLen;
-        if (rawRow.length < minLen || rawRow.length > expectedLen) {
-          rowIssues.push({
-            rowNumber: rowNum,
-            code: rawRow.length < minLen ? 'RECORD_TOO_SHORT' : 'RECORD_TOO_LONG',
-            message: `Record length ${rawRow.length} invalid for layout [${minLen}..${expectedLen}]`,
-          });
-        }
-      }
-
-      for (const rule of targetRules) {
-        let rawSlice = '';
-        if (options.mapping.formatMode === 'CSV' && csvVals) {
-          const idx = csvHeaderIndex.get(rule.sourceFieldName.toLowerCase());
-          rawSlice = idx !== undefined ? (csvVals[idx] ?? '') : '';
-        } else {
-          rawSlice = rawRow.slice(rule.sourceByteOffset ?? 0, (rule.sourceByteOffset ?? 0) + (rule.sourceByteLength ?? 0));
-        }
-        const cpyField = options.copybook?.fields.find((f) => f.name === rule.sourceFieldName);
-        const colSpec = options.targetTable.columns.find((c) => c.name === rule.targetColumnName);
-        const decoded = this.validator.decodeFieldValue(rawSlice, rule, cpyField?.decimalScale ?? 0, colSpec);
-        if (!decoded.ok) {
-          rowIssues.push({
-            rowNumber: rowNum,
-            fieldName: rule.sourceFieldName,
-            targetColumn: rule.targetColumnName,
-            code: decoded.code,
-            message: decoded.message,
-            maskedValue: rule.sensitive ? maskSensitiveValue(rawSlice, rule.sourceFieldName) : undefined,
-          });
-        } else {
-          parsedCols[rule.targetColumnName] = decoded.value;
-        }
-      }
-
-      const pkVal = pkColNames.map((k) => parsedCols[k] ?? '').join('|');
-      if (pkColNames.length > 0 && pkColNames.some((k) => parsedCols[k] === null || parsedCols[k] === '')) {
-        rowIssues.push({
-          rowNumber: rowNum,
-          targetColumn: pkColNames.join(','),
-          code: 'NULL_PRIMARY_KEY',
-          message: `Primary key (${pkColNames.join(', ')}) cannot be empty`,
-        });
-      }
-
+      const { columns, issues: rowIssues, key } = this.validator.parseMappedRecord(
+        rawRow, rowNum, options.mapping.fieldMappings, options.targetTable,
+        options.mapping.allowTrimmedTrailingFiller, options.copybook,
+        csvVals ? { values: csvVals, headerIndex: csvHeaderIndex } : undefined,
+      );
       if (rowIssues.length > 0) {
-        rejectedRecords++;
-        if (issues.length < 200) issues.push(...rowIssues);
-        const first = rowIssues[0];
-        const maskedSnippet = options.mapping.fieldMappings.some((r) => r.sensitive)
-          ? '[masked]'
-          : rawRow.slice(0, 48).replace(/[\r\n,]/g, ' ');
-        writeRejectedStream.write(
-          `${rowNum},${formatPostgresCsvCell(first.code)},${formatPostgresCsvCell(first.message)},${formatPostgresCsvCell(maskedSnippet)}\n`,
-        );
+        writeRejection(rowIssues, columns);
         return;
       }
 
-      const csvLine = targetRules.map((r) => formatPostgresCsvCell(parsedCols[r.targetColumnName] ?? null)).join(',');
-
-      if (pkColNames.length > 0 && seenPks.has(pkVal)) {
-        if (options.mapping.duplicatePolicy === 'SKIP_DUPLICATES') {
+      const csvLine = targetRules.map((r) => formatPostgresCsvCell(columns[r.targetColumnName] ?? null)).join(',');
+      if (key !== undefined && seenPks.has(key)) {
+        if (options.mapping.duplicatePolicy === 'UPSERT') {
           skippedDuplicateRecords++;
-          rejectedRecords++;
-          writeRejectedStream.write(
-            `${rowNum},DUPLICATE_PRIMARY_KEY_SKIPPED,${formatPostgresCsvCell(`Skipped duplicate primary key "${pkVal}"`)},[duplicate]\n`,
-          );
+          preparedRowsTemp[upsertDuplicatePositions.get(key)!] = { csvLine, sourceRow: rowNum };
           return;
         }
-        if (options.mapping.duplicatePolicy === 'REJECT_ON_CONFLICT') {
-          rejectedRecords++;
-          const msg = `Duplicate primary key "${pkVal}" rejected under REJECT_ON_CONFLICT policy`;
-          if (issues.length < 200) {
-            issues.push({
-              rowNumber: rowNum,
-              targetColumn: pkColNames.join(','),
-              code: 'DUPLICATE_PRIMARY_KEY',
-              message: msg,
-            });
-          }
-          writeRejectedStream.write(
-            `${rowNum},DUPLICATE_PRIMARY_KEY,${formatPostgresCsvCell(msg)},[duplicate]\n`,
-          );
-          return;
-        }
-        // UPSERT: supersede prior entry cleanly so COPY + INSERT ON CONFLICT works cleanly
-        skippedDuplicateRecords++;
-        const prevIdx = upsertDuplicatePositions.get(pkVal);
-        if (prevIdx !== undefined && preparedRowsTemp[prevIdx]) {
-          preparedRowsTemp[prevIdx].csvLine = csvLine;
-          preparedRowsTemp[prevIdx].rowNum = rowNum;
-        }
+        const skipped = options.mapping.duplicatePolicy === 'SKIP_DUPLICATES';
+        if (skipped) skippedDuplicateRecords++;
+        writeRejection([{
+          rowNumber: rowNum,
+          targetColumn: options.targetTable.primaryKeyColumns.join(', '),
+          constraint: 'PRIMARY KEY',
+          code: skipped ? 'DUPLICATE_PRIMARY_KEY_SKIPPED' : 'DUPLICATE_PRIMARY_KEY',
+          message: skipped ? 'Duplicate full primary key skipped' : 'Duplicate full primary key',
+        }], columns);
         return;
       }
 
-      seenPks.add(pkVal);
+      if (key !== undefined) seenPks.add(key);
       if (options.mapping.duplicatePolicy === 'UPSERT') {
-        upsertDuplicatePositions.set(pkVal, preparedRowsTemp.length);
-        preparedRowsTemp.push({ pk: pkVal, csvLine, rowNum });
+        if (key !== undefined) upsertDuplicatePositions.set(key, preparedRowsTemp.length);
+        preparedRowsTemp.push({ csvLine, sourceRow: rowNum });
       } else {
         preparedRecords++;
-        writePreparedStream.write(`${csvLine}\n`);
+        writePreparedStream.write(csvLine + '\n');
+        writeSourceRows.write(rowNum + '\n');
       }
     };
 
@@ -216,7 +191,7 @@ export class DataMigrationTransformerService {
             const bytesRead = fs.readSync(fd, chunk, 0, lrecl, rowNum * lrecl);
             if (bytesRead === 0) break;
             rowNum++;
-            processRow(chunk.slice(0, bytesRead).toString('utf8'), rowNum);
+            processRow(chunk.subarray(0, bytesRead), rowNum);
             if (options.onProgress && rowNum % 500 === 0) {
               await options.onProgress(Math.min(95, Math.round((rowNum / totalEst) * 90)));
             }
@@ -233,14 +208,13 @@ export class DataMigrationTransformerService {
         let bytesProcessed = 0;
         const totalBytes = Math.max(1, options.dataset.sizeBytes);
         for await (const line of rl) {
-          if (!line) continue;
           bytesProcessed += Buffer.byteLength(line, 'utf8') + 1;
           lineNo++;
           if (options.mapping.formatMode === 'CSV' && lineNo === 1) {
             parseCsvLine(line).forEach((h, idx) => csvHeaderIndex.set(h.trim().toLowerCase(), idx));
             continue;
           }
-          const rowNum = options.mapping.formatMode === 'CSV' ? lineNo - 1 : lineNo;
+          const rowNum = lineNo;
           const csvVals = options.mapping.formatMode === 'CSV' ? parseCsvLine(line) : undefined;
           processRow(line, rowNum, csvVals);
           if (options.onProgress && rowNum % 500 === 0) {
@@ -252,14 +226,13 @@ export class DataMigrationTransformerService {
       if (options.mapping.duplicatePolicy === 'UPSERT') {
         for (const row of preparedRowsTemp) {
           preparedRecords++;
-          writePreparedStream.write(`${row.csvLine}\n`);
+          writePreparedStream.write(row.csvLine + '\n');
+          writeSourceRows.write(row.sourceRow + '\n');
         }
       }
     } finally {
-      await Promise.all([
-        new Promise<void>((res) => writePreparedStream.end(() => res())),
-        new Promise<void>((res) => writeRejectedStream.end(() => res())),
-      ]);
+      for (const stream of streams) stream.end();
+      await writesFinished;
     }
 
     if (
@@ -267,8 +240,8 @@ export class DataMigrationTransformerService {
       options.mapping.duplicatePolicy === 'REJECT_ON_CONFLICT' &&
       !options.allowPartialRejections
     ) {
-      throw new Error(
-        `Dataset "${options.dataset.fileName}" failed strict validation with ${rejectedRecords} rejected record(s). Review rejected records or choose SKIP_DUPLICATES / UPSERT policy.`,
+      throw new StrictDatasetRejectionsError(
+        `Dataset "${options.dataset.fileName}" has ${rejectedRecords} rejected record(s). Download the report and correct the source or mapping.`,
       );
     }
 
@@ -299,6 +272,7 @@ export class DataMigrationTransformerService {
         preparedCsvRelativePath: options.preparedRelPath,
         rejectedCsvRelativePath: rejectedRecords > 0 ? options.rejectedRelPath : undefined,
         reportRelativePath: options.reportRelPath,
+        sourceRowNumbersRelativePath,
         sha256,
         preparedBytes: preparedBuf.length,
         sourceRecords,
@@ -307,6 +281,7 @@ export class DataMigrationTransformerService {
         skippedDuplicateRecords,
         conflictMode: options.mapping.duplicatePolicy,
         transformedAt: new Date(),
+        rejectionSamples: issues.slice(0, 15).map((issue) => ({ ...issue, suggestedResolution: reportResolution(issue.code) })),
       },
       status: rejectedRecords > 0 ? 'COMPLETED_WITH_REJECTIONS' : 'DATA_PREPARED',
       issues,
@@ -324,14 +299,16 @@ export class DataMigrationTransformerService {
     const entries: ImportManifestTableEntry[] = [];
 
     for (const tableName of orderedNames) {
+      const tSpec = orderedTables.find((t) => t.tableName === tableName)!;
       const ds = datasets.find(
         (d) =>
           d.mapping?.targetTableName === tableName &&
+          !d.mapping.stale &&
+          d.mapping.targetSchemaFingerprint === tSpec.fingerprint &&
           d.transformArtifact &&
           (d.status === 'DATA_PREPARED' || d.status === 'COMPLETED_WITH_REJECTIONS'),
       );
       if (!ds || !ds.transformArtifact || !ds.mapping) continue;
-      const tSpec = orderedTables.find((t) => t.tableName === tableName)!;
       const cols = ds.mapping.fieldMappings
         .filter((f) => f.transform !== 'CONSTANT_DEFAULT')
         .map((f) => f.targetColumnName);
@@ -453,6 +430,10 @@ export class DataMigrationTransformerService {
       '  fi',
       '',
       '  echo "-> Loading ${table} (${expected_rows} prepared rows, mode=${mode})..."',
+      '  if [ -z "${pk}" ] && [ "${mode}" != "REJECT_ON_CONFLICT" ]; then',
+      '    echo "ERROR: ${mode} requires a declared primary key on ${table}" >&2',
+      '    exit 1',
+      '  fi',
       '  local insert_sql=""',
       '  case "${mode}" in',
       '    SKIP_DUPLICATES)',
@@ -472,6 +453,7 @@ export class DataMigrationTransformerService {
       '',
       '  {',
       '    echo "BEGIN;"',
+      "    echo '\\set VERBOSITY terse'",
       '    echo "CREATE TEMP TABLE _stg_${table} (LIKE ${table}) ON COMMIT DROP;"',
       '    echo "\\copy _stg_${table} (${cols}) FROM \'${csv_abs}\' WITH (FORMAT csv, HEADER true, NULL \'\\\\N\', ENCODING \'UTF8\')"',
       '    echo "${insert_sql}"',
@@ -535,6 +517,7 @@ export class DataMigrationTransformerService {
       'function Invoke-ImportTable {',
       '  param([string]$Table, [string]$Cols, [string]$Pk, [string]$CsvRel, [string]$DefaultMode, [int]$ExpectedRows, [string]$UpdateSet)',
       '  $Mode = if ($ConflictMode) { $ConflictMode } else { $DefaultMode }',
+      '  if (-not $Pk -and $Mode -ne "REJECT_ON_CONFLICT") { throw "$Mode requires a declared primary key on $Table." }',
       '  $CsvAbs = Join-Path $ProjectRoot $CsvRel',
       '  if (-not (Test-Path $CsvAbs)) { throw "Missing CSV file: $CsvAbs" }',
       '  Write-Host "-> Loading $Table ($ExpectedRows prepared rows, mode=$Mode)..."',
@@ -546,11 +529,14 @@ export class DataMigrationTransformerService {
       '  if ($HasLocalPsql) {',
       '    $CsvSql = $CsvAbs -replace "\\\\", "/"',
       '    $Sql = @("BEGIN;", "CREATE TEMP TABLE _stg_$Table (LIKE $Table) ON COMMIT DROP;", "\\copy _stg_$Table ($Cols) FROM \'$CsvSql\' WITH (FORMAT csv, HEADER true, NULL \'\\N\', ENCODING \'UTF8\')", $InsertSql, "COMMIT;") -join "`n"',
-      '    $Sql | & psql -h $DbHost -p $DbPort -U $env:DB_USER -d $env:DB_NAME -v ON_ERROR_STOP=1 | Out-Null',
+      '    $Sql | & psql -h $DbHost -p $DbPort -U $env:DB_USER -d $env:DB_NAME -v ON_ERROR_STOP=1 -v VERBOSITY=terse | Out-Null',
+      '    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL import failed for $Table." }',
       '    $Actual = (& psql -h $DbHost -p $DbPort -U $env:DB_USER -d $env:DB_NAME -t -A -c "SELECT COUNT(*) FROM $Table;").Trim()',
       '  } else {',
-      '    $Sql = @("BEGIN;", "CREATE TEMP TABLE _stg_$Table (LIKE $Table) ON COMMIT DROP;", "\\copy _stg_$Table ($Cols) FROM STDIN WITH (FORMAT csv, HEADER true, NULL \'\\N\', ENCODING \'UTF8\')", (Get-Content -Raw -Encoding UTF8 $CsvAbs).TrimEnd(), "\\.", $InsertSql, "COMMIT;") -join "`n"',
-      '    $Sql | & docker compose -f (Join-Path $ProjectRoot "compose.yml") exec -T postgres psql -U $env:DB_USER -d $env:DB_NAME -v ON_ERROR_STOP=1 | Out-Null',
+      '    $CsvContent = (Get-Content -Raw -Encoding UTF8 $CsvAbs).TrimEnd([char[]]"`r`n")',
+      '    $Sql = @("BEGIN;", "CREATE TEMP TABLE _stg_$Table (LIKE $Table) ON COMMIT DROP;", "\\copy _stg_$Table ($Cols) FROM STDIN WITH (FORMAT csv, HEADER true, NULL \'\\N\', ENCODING \'UTF8\')", $CsvContent, "\\.", $InsertSql, "COMMIT;") -join "`n"',
+      '    $Sql | & docker compose -f (Join-Path $ProjectRoot "compose.yml") exec -T postgres psql -U $env:DB_USER -d $env:DB_NAME -v ON_ERROR_STOP=1 -v VERBOSITY=terse | Out-Null',
+      '    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL import failed for $Table." }',
       '    $Actual = (& docker compose -f (Join-Path $ProjectRoot "compose.yml") exec -T postgres psql -U $env:DB_USER -d $env:DB_NAME -t -A -c "SELECT COUNT(*) FROM $Table;").Trim()',
       '  }',
       '  Write-Host "   Verified ${Table}: actual_rows=$Actual, prepared_rows=$ExpectedRows"',

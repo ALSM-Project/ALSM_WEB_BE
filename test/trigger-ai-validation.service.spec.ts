@@ -60,7 +60,9 @@ describe('TriggerAiValidationService', () => {
       id: 'org-1',
       members: [{ userId: 'user-1', role: OrganizationRole.MEMBER }],
     });
-    projects.getForOrganization.mockResolvedValue({ id: 'project-1', organizationId: 'org-1' });
+    projects.getForOrganization.mockResolvedValue({
+      id: 'project-1', organizationId: 'org-1', conversionType: ConversionType.COBOL_TO_JAVA,
+    });
     conversionJobs.findById.mockResolvedValue({
       id: 'conversion-1',
       organizationId: 'org-1',
@@ -76,6 +78,26 @@ describe('TriggerAiValidationService', () => {
     validationRuns.createOrGetActiveAiRun.mockResolvedValue({ run, created: true });
     validationRuns.markFailed.mockResolvedValue(undefined);
     queue.enqueue.mockResolvedValue(undefined);
+  });
+
+  it('checks project readiness without creating a run or calling the queue', async () => {
+    await expect(service.checkReadiness('user-1', 'org-1', 'project-1')).resolves.toEqual({ ready: true });
+    expect(runtimeGuard.assertAvailable).toHaveBeenCalledWith(ConversionType.COBOL_TO_JAVA, expect.objectContaining({
+      operation: 'COBOL_VALIDATION', requireOrganizationPolicy: true,
+    }));
+    expect(conversionJobs.findById).not.toHaveBeenCalled();
+    expect(validationRuns.createOrGetActiveAiRun).not.toHaveBeenCalled();
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('preserves provider approval failures in the readiness response', async () => {
+    runtimeGuard.assertAvailable.mockImplementationOnce(() => {
+      throw new ServiceUnavailableException({ code: 'AI_PROVIDER_PROFILE_UNAPPROVED' });
+    });
+    await expect(service.checkReadiness('user-1', 'org-1', 'project-1'))
+      .rejects.toMatchObject({ response: { code: 'AI_PROVIDER_PROFILE_UNAPPROVED' } });
+    expect(validationRuns.createOrGetActiveAiRun).not.toHaveBeenCalled();
+    expect(queue.enqueue).not.toHaveBeenCalled();
   });
 
   it('creates a queued run and enqueues identifiers without invoking AI', async () => {

@@ -9,6 +9,7 @@ import {
 } from '../domain/organization.repository';
 import { OrganizationRole } from '../domain/organization.types';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
+import { workspaceServiceMode } from '../../crm/domain/contract-entitlement';
 
 @Injectable()
 export class MongoOrganizationRepository implements OrganizationRepository {
@@ -94,11 +95,10 @@ export class MongoOrganizationRepository implements OrganizationRepository {
         { $or: [{ _id: orgObjId }, { _id: organizationId }] },
         {
           $set: {
-            aiPrivacyPolicy: input.aiPrivacyPolicy,
-            aiPolicyUpdatedAt: input.updatedAt,
-            aiPolicyUpdatedBy: input.updatedBy,
-            'limits.aiValidationEnabled': input.aiValidationEnabled,
-            'limits.aiSuggestedFixEnabled': input.aiSuggestedFixEnabled,
+            aiConsent: {
+              policy: input.aiPrivacyPolicy, validation: input.aiValidationEnabled,
+              suggestedFix: input.aiSuggestedFixEnabled, updatedAt: input.updatedAt, updatedBy: input.updatedBy,
+            },
           },
         },
         { new: true },
@@ -114,10 +114,11 @@ export class MongoOrganizationRepository implements OrganizationRepository {
       id: doc.id,
       name: doc.name,
       type: doc.type,
-      serviceMode: doc.serviceMode,
+      serviceMode: workspaceServiceMode(doc.serviceMode),
       status: doc.status,
       activeContractNumber: doc.activeContractNumber,
       aiPrivacyPolicy,
+      aiConsent: doc.aiConsent,
       aiPolicyUpdatedAt: doc.aiPolicyUpdatedAt,
       aiPolicyUpdatedBy: doc.aiPolicyUpdatedBy,
       limits: {

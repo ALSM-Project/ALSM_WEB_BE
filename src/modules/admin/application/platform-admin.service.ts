@@ -46,6 +46,7 @@ import { EMAIL_PORT, EmailPort } from '../../auth/domain/email.port';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { CreateEngagementTypeDto } from '../presentation/dto/create-engagement-type.dto';
 import { UpdateEngagementTypeDto } from '../presentation/dto/update-engagement-type.dto';
+import { contractState, tenantFilter } from '../../crm/domain/contract-entitlement';
 
 type TransactionAwareAuditRepository = AuditRepository & {
   inTransaction(session: ClientSession, connection: Connection): AuditRepository;
@@ -1371,6 +1372,19 @@ export class PlatformAdminService {
     }
 
     const orgObjId = toValidObjectId(id);
+
+    // Deleting the workspace of a live contract would leave the contract, invoices and users pointing nowhere.
+    const contracts = this.connection?.db
+      ? await this.connection.db.collection('contracts').find(tenantFilter(org._id)).toArray()
+      : [];
+    const live = contracts.filter((contract) => !['TERMINATED', 'EXPIRED'].includes(contractState(contract)));
+    if (live.length) {
+      throw new ConflictException({
+        code: 'ORGANIZATION_HAS_CONTRACTS',
+        message: 'End the contracts of this organisation before deleting it.',
+        details: live.map((contract) => ({ contractNumber: contract.contractNumber })),
+      });
+    }
 
     // Delete the organisation
     await this.orgModel.findByIdAndDelete(org._id).exec();

@@ -27,6 +27,7 @@ import { EmailVerificationService } from './email-verification.service';
 import { getSessionClientMetadata } from './session-client-metadata';
 import { isAccountAdmitted } from '../domain/account-admission';
 import { MFA_SECURITY, MfaSecurityPort } from './mfa-security.port';
+import { contractState, tenantFilter } from '../../crm/domain/contract-entitlement';
 
 export interface AuthTokens {
   accessToken: string;
@@ -467,55 +468,31 @@ export class AuthService {
     let hasWeb3Access = false;
     if (this.connection?.db) {
       try {
-        const contractsCol = this.connection.db.collection('contracts');
-        const userEmail = (user.email || '').toLowerCase().trim();
-        const userObjId = Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : null;
-        const orgId = org ? org.id : null;
-        const orgObjId = orgId && Types.ObjectId.isValid(orgId) ? new Types.ObjectId(orgId) : null;
-
-        const orFilters: any[] = [];
-        // Match by organizationId (string and ObjectId forms)
-        if (orgId) orFilters.push({ organizationId: orgId });
-        if (orgObjId) orFilters.push({ organizationId: orgObjId });
-        // Match by customerUserId (the user explicitly linked to the contract)
-        orFilters.push({ customerUserId: userId });
-        if (userObjId) {
-          orFilters.push({ customerUserId: userObjId });
-        }
-        // Match by customer contact email or signer email
-        if (userEmail) {
-          orFilters.push({ 'customer.contactEmail': userEmail });
-          orFilters.push({ 'signingProcess.customerSigner.email': userEmail });
-        }
-
-        const contracts = await contractsCol
+        const personIds = [userId, ...(Types.ObjectId.isValid(userId) ? [new Types.ObjectId(userId)] : [])];
+        // Portal access follows the workspace's contracts, or a contract this very account is the
+        // recorded customer or signer of. Sharing an e-mail address is not proof of either.
+        const contracts = await this.connection.db
+          .collection('contracts')
           .find(
-            { $or: orFilters },
             {
-              projection: {
-                _id: 1,
-                status: 1,
-                serviceMode: 1,
-                contractType: 1,
-                serviceType: 1,
-                plan: 1,
-                lifecycleStatus: 1,
-                activationStatus: 1,
-                paymentStatus: 1,
-              },
+              $or: [
+                ...(org ? [tenantFilter(org.id)] : []),
+                { customerUserId: { $in: personIds } },
+                { 'signingProcess.customerSigner.authenticatedUserId': { $in: personIds } },
+              ],
             },
+            { projection: { status: 1, lifecycleStatus: 1, activationStatus: 1, paymentStatus: 1, endDate: 1 } },
           )
           .toArray();
-        const activeContracts = contracts.filter((c) => {
-          const statusOk =
-            c.status === 'ACTIVE' ||
-            c.status === 'Active' ||
+        // Expired and suspended contracts keep portal access so the customer can still reach their
+        // contracts, invoices and delivered files; what they may do there is decided per action.
+        const activeContracts = contracts.filter(
+          (c) =>
+            contractState(c) === 'EFFECTIVE' ||
             c.activationStatus === 'COMPLETED' ||
             c.paymentStatus === 'PAID' ||
-            c.paymentStatus === 'Payment Verified';
-
-          return Boolean(statusOk);
-        });
+            c.paymentStatus === 'Payment Verified',
+        );
 
         // Do NOT grant PARTNER role or hasWeb3Access to platform admins
         if (activeContracts.length > 0 && !user.isPlatformAdmin) {

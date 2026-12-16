@@ -41,6 +41,8 @@ import {
 import { ValidationRunStatus } from '../src/modules/validation/domain/validation-run.types';
 import { GeminiJsonClient } from '../src/modules/validation/infrastructure/gemini-json.client';
 import { OpenAiResponsesClient } from '../src/modules/validation/infrastructure/openai-responses.client';
+import { AiRateLimitExceededError } from '../src/modules/validation/application/ai-rate-limit.error';
+import { AiFixSuggestionRecord } from '../src/modules/validation/domain/ai-fix-suggestion.types';
 
 describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)', () => {
   const originalFetch = global.fetch;
@@ -343,7 +345,10 @@ describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)',
     const sanitizer = new UniversalAiSanitizerService(redactor, bmsSanitizer, config);
     const minimizer = new ContextMinimizationService();
     const gemini = new GeminiJsonClient(config);
-    const openAi = new OpenAiResponsesClient(config);
+    const budget = {
+      send: jest.fn(async (_provider, _model, init, next) => next(init, () => undefined)),
+    };
+    const openAi = new OpenAiResponsesClient(config, budget as never);
     const guard = new AiValidationRuntimeGuard(
       config,
       makeValidator('openai', 'gpt-4.1-mini') as never,
@@ -366,17 +371,14 @@ describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)',
     );
 
     // 1. Unsafe eval/script patch rejected by output validator
-    const fetchMock = jest.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    const fetchMock = jest.fn().mockResolvedValue(new Response(JSON.stringify({
         status: 'completed',
         output_text: JSON.stringify({
           proposedSnippet: 'eval("process.env.OPENAI_API_KEY")',
           explanation: 'Malicious',
           patchSummary: 'Inject eval',
         }),
-      }),
-    });
+    })));
     global.fetch = fetchMock as unknown as typeof fetch;
 
     await expect(
@@ -405,17 +407,14 @@ describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)',
     expect(body.input).toContain('<UNTRUSTED_CODE>');
 
     // 2. Second valid call works and consumes 2nd rate bucket slot
-    fetchMock.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
         status: 'completed',
         output_text: JSON.stringify({
           proposedSnippet: 'public class Calc { BigDecimal a = BigDecimal.ONE; }',
           explanation: 'Use BigDecimal',
           patchSummary: 'Switch int to BigDecimal',
         }),
-      }),
-    });
+    })));
     const okRes = await gateway.generateSuggestedFix({
       actorUserId: 'owner-1',
       organizationId: 'org-1',
@@ -440,6 +439,7 @@ describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)',
     expect(auditSerialized).not.toContain('BigDecimal.ONE');
 
     // 3. Third call in same minute blocked by org rate limit (429)
+    budget.send.mockRejectedValueOnce(new AiRateLimitExceededError(2, Date.now() + 60_000));
     await expect(
       gateway.generateSuggestedFix({
         actorUserId: 'owner-1',
@@ -458,6 +458,7 @@ describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)',
         findingExplanation: 'Use BigDecimal',
       }),
     ).rejects.toBeInstanceOf(HttpException);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('AI-SEC-10 & Re-check on Execute: enforces generate -> isolated validate/build -> confirm apply -> rollback & stale conflict protection', async () => {
@@ -622,6 +623,21 @@ describe('Enterprise AI Security Hardening & Privacy-by-Design (AI-SEC-01..10)',
       new CobolRuleValidationService(),
       new BmsRuleValidationService(),
       audit as never,
+      undefined,
+      {
+        async apply(suggestion: AiFixSuggestionRecord, userId: string, expected: string, next: string) {
+          expect(storedResultRef).toBe(expected);
+          await suggestionsRepo.markApplied({ id: suggestion.id, appliedBy: userId,
+            previousResultReference: expected, appliedResultReference: next });
+          await jobs.updateResultReference(suggestion.conversionJobId, next);
+          await findingsRepo.reviewFinding({ newStatus: ValidationFindingStatus.RESOLVED });
+        },
+        async rollback(suggestion: AiFixSuggestionRecord) {
+          expect(storedResultRef).toBe(suggestion.appliedResultReference);
+          await jobs.updateResultReference(suggestion.conversionJobId, suggestion.previousResultReference!);
+          await suggestionsRepo.markStatus(suggestion.id, suggestion.projectId, suggestion.organizationId, 'STALE');
+        },
+      } as never,
     );
 
     // 1. Broken TSX suggestion cannot be applied

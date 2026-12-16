@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Types } from 'mongoose';
 import { UploadConversionSourceService } from '../src/modules/conversions/application/upload-conversion-source.service';
 import { UploadSessionService } from '../src/modules/conversions/application/upload-session.service';
@@ -312,5 +313,28 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
     await expect(sessionService.createSession('u1', undefined, 'p1', [])).rejects.toThrow(
       BadRequestException,
     );
+  });
+
+  it('rejects a session larger than the configured selection limit before saving a manifest', async () => {
+    const sessionModel = makeSessionModel();
+    const sessionService = new UploadSessionService(
+      sessionModel as any,
+      makeStorage() as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      undefined,
+      undefined,
+      new ConfigService({ MAX_UPLOAD_FILES_PER_SESSION: 1 }),
+    );
+
+    await expect(sessionService.createSession('u1', undefined, 'p1', [
+      { clientFileId: 'c1', fileName: 'A.bms', sizeBytes: 10 },
+      { clientFileId: 'c2', fileName: 'B.bms', sizeBytes: 10 },
+    ])).rejects.toMatchObject({
+      response: { code: 'MAX_UPLOAD_FILES_PER_SESSION_EXCEEDED', details: { maxFiles: 1 } },
+    });
+    expect(sessionModel.create).not.toHaveBeenCalled();
   });
 });

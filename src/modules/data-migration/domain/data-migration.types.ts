@@ -52,6 +52,7 @@ export interface CopybookLayout {
   recordLength: number;
   minMeaningfulLength: number;
   ddHints: string[];
+  recordKeyFields?: string[];
   fields: CobolFieldLayout[];
   unsupportedFeatures: string[];
   fingerprint: string;
@@ -115,6 +116,7 @@ export interface ValidationIssue {
   code: string;
   message: string;
   maskedValue?: string;
+  constraint?: string;
 }
 
 export interface ValidationSummary {
@@ -141,6 +143,7 @@ export interface DatasetTransformArtifactSummary {
   preparedCsvRelativePath: string;
   rejectedCsvRelativePath?: string;
   reportRelativePath: string;
+  sourceRowNumbersRelativePath?: string;
   sha256: string;
   preparedBytes: number;
   sourceRecords: number;
@@ -149,6 +152,7 @@ export interface DatasetTransformArtifactSummary {
   skippedDuplicateRecords: number;
   conflictMode: DuplicatePolicy;
   transformedAt: Date;
+  rejectionSamples?: Array<ValidationIssue & { suggestedResolution: string }>;
 }
 
 export interface DataMigrationDatasetRecord {
@@ -191,6 +195,7 @@ export interface DataMigrationJobRecord {
   preparedRecordCount: number;
   rejectedRecordCount: number;
   duplicatePolicy: DuplicatePolicy;
+  duplicatePolicyOverride?: DuplicatePolicy;
   manifestRelativePath?: string;
   errorCode?: string;
   errorMessage?: string;

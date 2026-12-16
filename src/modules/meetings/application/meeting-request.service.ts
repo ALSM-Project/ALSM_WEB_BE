@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -38,6 +39,7 @@ import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repo
 import { Lead } from '../../crm/infrastructure/lead.schema';
 import { LeadStatus } from '../../crm/domain/lead.types';
 import { User } from '../../users/infrastructure/user.schema';
+import { ORGANIZATION_REPOSITORY, OrganizationRepository } from '../../organizations/domain/organization.repository';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagination';
 import { executeMongooseKeyset } from '../../../shared/database/mongo-keyset-pagination';
@@ -51,6 +53,13 @@ const MEETING_REQUEST_SORT_FIELDS = [
   'topic',
   'scheduling.scheduledStartTime',
 ] as const;
+
+export interface MeetingRequestCaller {
+  userId: string;
+  email: string;
+  isInternal?: boolean;
+  organizationId?: string;
+}
 
 @Injectable()
 export class MeetingRequestService {
@@ -66,6 +75,8 @@ export class MeetingRequestService {
     private readonly googleCalendar: GoogleCalendarService,
     @Inject(AUDIT_REPOSITORY)
     private readonly audit: AuditRepository,
+    @Inject(ORGANIZATION_REPOSITORY)
+    private readonly organizations: OrganizationRepository,
     @Optional()
     private readonly notificationsService?: NotificationsService,
   ) {}
@@ -85,12 +96,29 @@ export class MeetingRequestService {
    */
   async listMeetingRequests(
     query: ListMeetingRequestsQueryDto,
-    caller?: { userId?: string; email?: string; isInternal?: boolean; organizationId?: string },
+    caller?: MeetingRequestCaller,
   ) {
     const filter: FilterQuery<MeetingRequestDocument> = {};
 
     const orgId = query.organizationId || caller?.organizationId;
-    if (orgId && Types.ObjectId.isValid(orgId)) {
+    const customer = caller?.isInternal === false ? caller : undefined;
+    let customerEmail: string | undefined;
+    let memberOrganizationId: Types.ObjectId | undefined;
+    if (customer) {
+      [customerEmail, memberOrganizationId] = await Promise.all([
+        this.getVerifiedCustomerEmail(customer.userId),
+        this.getMemberOrganizationId(customer.userId, orgId),
+      ]);
+      // A direct invitation remains visible when it predates the workspace link.
+      // Keep this access check separate from the user's search and status filters.
+      filter.$and = [{
+        $or: [
+          { 'customer.userId': new Types.ObjectId(customer.userId) },
+          ...(customerEmail ? [{ 'customer.email': customerEmail }] : []),
+          ...(memberOrganizationId ? [{ 'customer.organizationId': memberOrganizationId }] : []),
+        ],
+      }];
+    } else if (orgId && Types.ObjectId.isValid(orgId)) {
       filter['customer.organizationId'] = new Types.ObjectId(orgId);
     }
 
@@ -150,6 +178,11 @@ export class MeetingRequestService {
 
     const filterHash = computeQueryFingerprint({
       organizationId: orgId,
+      ...(customer && {
+        customerUserId: customer.userId,
+        customerEmail,
+        memberOrganizationId: memberOrganizationId?.toHexString(),
+      }),
       projectId: query.projectId,
       status: query.status,
       consultationType: query.consultationType,
@@ -192,17 +225,8 @@ export class MeetingRequestService {
       statusCounts[item._id] = item.count;
     }
 
-    const isCustomer = caller && caller.isInternal === false;
-    const sanitizedItems = isCustomer
-      ? items.map((item) => {
-          const obj = item.toObject();
-          delete (obj as any).internalNotes;
-          return obj as MeetingRequestDocument;
-        })
-      : items;
-
     return {
-      items: sanitizedItems,
+      items: items.map((item) => this.presentMeetingRequest(item, caller)),
       limit,
       pagination,
       statusCounts,
@@ -215,21 +239,36 @@ export class MeetingRequestService {
    */
   async createMeetingRequest(
     dto: CreateMeetingRequestDto,
-    actor?: { userId?: string; email?: string; organizationId?: string },
+    actor?: MeetingRequestCaller,
   ): Promise<MeetingRequestDocument> {
-    const requestId = await this.generateRequestId();
-
     const orgId = dto.organizationId || actor?.organizationId;
+    const isCustomer = actor?.isInternal === false;
+    if (isCustomer && orgId && !(await this.getMemberOrganizationId(actor.userId, orgId))) {
+      throw new ForbiddenException({
+        code: 'ORGANIZATION_ACCESS_DENIED',
+        message: 'You do not have access to this organization',
+      });
+    }
+
+    const email = (isCustomer ? actor.email : dto.email).trim().toLowerCase();
+    let customerUserId = actor?.userId && Types.ObjectId.isValid(actor.userId)
+      ? new Types.ObjectId(actor.userId)
+      : undefined;
+    if (actor?.isInternal) {
+      const recipient = await this.userModel.findOne({ email, isEmailVerified: true }).select('_id').exec();
+      customerUserId = recipient?._id;
+    }
+    const requestId = await this.generateRequestId();
 
     const newRequest = new this.meetingRequestModel({
       requestId,
       customer: {
         fullName: dto.fullName.trim(),
         companyName: dto.companyName.trim(),
-        email: dto.email.trim().toLowerCase(),
+        email,
         phone: dto.phone?.trim(),
         customerType: dto.customerType || CustomerType.PROSPECT,
-        userId: actor?.userId && Types.ObjectId.isValid(actor.userId) ? new Types.ObjectId(actor.userId) : undefined,
+        userId: customerUserId,
         organizationId: orgId && Types.ObjectId.isValid(orgId) ? new Types.ObjectId(orgId) : undefined,
       },
       topic: dto.topic.trim(),
@@ -256,7 +295,7 @@ export class MeetingRequestService {
         durationMinutes: dto.durationMinutes || 45,
         format: MeetingFormat.GOOGLE_MEET,
         calendarIntegrationStatus: this.googleCalendar.isEnabled ? 'CONNECTED' : 'UNCONFIGURED',
-        attendeeEmails: dto.attendeeEmails || [dto.email],
+        attendeeEmails: dto.attendeeEmails || [email],
       },
       internalNotes: dto.message
         ? [
@@ -318,7 +357,7 @@ export class MeetingRequestService {
    */
   async getMeetingRequest(
     id: string,
-    caller?: { userId?: string; email?: string; isInternal?: boolean },
+    caller?: MeetingRequestCaller,
   ): Promise<MeetingRequestDocument> {
     let query: FilterQuery<MeetingRequestDocument>;
     if (Types.ObjectId.isValid(id)) {
@@ -328,18 +367,41 @@ export class MeetingRequestService {
     }
 
     const doc = await this.meetingRequestModel.findOne(query).exec();
-    if (!doc) {
+    if (!doc || (caller?.isInternal === false && !(await this.canAccessMeeting(doc, caller.userId)))) {
       throw new NotFoundException({
         code: 'MEETING_REQUEST_NOT_FOUND',
         message: `Meeting request '${id}' not found`,
       });
     }
 
-    if (caller && caller.isInternal === false) {
-      doc.internalNotes = [];
-    }
-
     return doc;
+  }
+
+  presentMeetingRequest(meeting: MeetingRequestDocument, caller?: MeetingRequestCaller) {
+    if (caller?.isInternal !== false) return meeting;
+    const { internalNotes: _internalNotes, ...customerMeeting } = meeting.toObject();
+    return customerMeeting;
+  }
+
+  private async getVerifiedCustomerEmail(userId: string): Promise<string | undefined> {
+    const user = await this.userModel.findById(userId).select('email isEmailVerified').exec();
+    return user?.isEmailVerified === true ? user.email.trim().toLowerCase() : undefined;
+  }
+
+  private async getMemberOrganizationId(
+    userId: string,
+    organizationId?: string,
+  ): Promise<Types.ObjectId | undefined> {
+    if (!organizationId || !Types.ObjectId.isValid(organizationId)) return undefined;
+    const organization = await this.organizations.findForMember(organizationId, userId);
+    return organization ? new Types.ObjectId(organizationId) : undefined;
+  }
+
+  private async canAccessMeeting(meeting: MeetingRequestDocument, userId: string): Promise<boolean> {
+    if (meeting.customer.userId?.toString() === userId) return true;
+    const email = await this.getVerifiedCustomerEmail(userId);
+    if (email && meeting.customer.email === email) return true;
+    return Boolean(await this.getMemberOrganizationId(userId, meeting.customer.organizationId?.toString()));
   }
 
   /**
@@ -544,7 +606,7 @@ export class MeetingRequestService {
           eventKey: `meeting_request:confirmed:${meeting.id}`,
           resourceType: 'MEETING_REQUEST',
           resourceId: meeting.id,
-          link: '/workspace/contact',
+          link: '/meeting-requests',
         })
         .catch(() => undefined);
     }
@@ -558,9 +620,9 @@ export class MeetingRequestService {
   async rescheduleMeeting(
     id: string,
     dto: RescheduleMeetingDto,
-    actor: { userId: string; email: string },
+    actor: MeetingRequestCaller,
   ): Promise<MeetingRequestDocument> {
-    const meeting = await this.getMeetingRequest(id);
+    const meeting = await this.getMeetingRequest(id, actor);
 
     const start = new Date(dto.scheduledStartTime);
     const end = new Date(dto.scheduledEndTime);
@@ -626,9 +688,9 @@ export class MeetingRequestService {
   async cancelMeeting(
     id: string,
     dto: CancelMeetingDto,
-    actor: { userId: string; email: string },
+    actor: MeetingRequestCaller,
   ): Promise<MeetingRequestDocument> {
-    const meeting = await this.getMeetingRequest(id);
+    const meeting = await this.getMeetingRequest(id, actor);
 
     if (meeting.scheduling.calendarEventId && this.googleCalendar.isEnabled) {
       try {

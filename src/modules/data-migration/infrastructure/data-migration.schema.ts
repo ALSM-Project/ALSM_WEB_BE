@@ -119,6 +119,9 @@ export class DataMigrationJobDocument extends Document {
   duplicatePolicy!: DuplicatePolicy;
 
   @Prop()
+  duplicatePolicyOverride?: DuplicatePolicy;
+
+  @Prop()
   manifestRelativePath?: string;
 
   @Prop()

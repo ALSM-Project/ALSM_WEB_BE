@@ -558,10 +558,10 @@ export class BillingController {
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') headerOrgId?: string,
   ) {
-    const orgId =
-      headerOrgId ||
-      (user as AuthenticatedUser & { organizationId?: string }).organizationId ||
-      user.userId;
-    return this.usageService.getUsageStats(user.userId, orgId);
+    return this.usageService.getMemberUsageStats(
+      user.userId,
+      headerOrgId,
+      (user as AuthenticatedUser & { organizationId?: string }).organizationId,
+    );
   }
 }

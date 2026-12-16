@@ -1,4 +1,6 @@
 import { ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { AiSecurityGatewayService } from '../src/modules/validation/application/ai-security-gateway.service';
 import { ExecuteAiValidationService } from '../src/modules/validation/application/execute-ai-validation.service';
 import { AiValidationRuntimeGuard } from '../src/modules/validation/application/ai-validation-runtime.guard';
 import { BuildValidationContextService } from '../src/modules/validation/application/build-validation-context.service';
@@ -19,6 +21,7 @@ import { ValidationRunStatus } from '../src/modules/validation/domain/validation
 import { ConversionType } from '../src/modules/projects/domain/project.types';
 import { ValidationExecutionOutcome } from '../src/modules/validation/domain/validation-execution-metadata';
 import { withAiResponseMetadata } from '../src/modules/validation/domain/ai-response-metadata';
+import { AiOutboundAccountingService } from '../src/modules/validation/infrastructure/ai-outbound-accounting.service';
 
 describe('ExecuteAiValidationService', () => {
   const buildContext = { execute: jest.fn() };
@@ -38,7 +41,7 @@ describe('ExecuteAiValidationService', () => {
   const bmsAiValidator = {
     validate: jest.fn(),
   };
-  const service = new ExecuteAiValidationService(
+  const makeService = (gateway?: AiSecurityGatewayService) => new ExecuteAiValidationService(
     buildContext as unknown as BuildValidationContextService,
     prepareContext as unknown as PrepareAiValidationContextService,
     runtimeGuard as unknown as AiValidationRuntimeGuard,
@@ -47,7 +50,47 @@ describe('ExecuteAiValidationService', () => {
     validator as unknown as AiValidatorPort,
     validationRuns as unknown as ValidationRunRepository,
     validationFindings as unknown as ValidationFindingRepository,
+    gateway,
   );
+  const service = makeService();
+
+  function makeRateLimitedGateway() {
+    return new AiSecurityGatewayService(
+      new ConfigService({ AI_RATE_LIMIT_MAX_PER_MIN: 1 }),
+      runtimeGuard as unknown as AiValidationRuntimeGuard,
+      prepareContext as unknown as PrepareAiValidationContextService,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+  }
+  function mockedOutbound(permits: Array<[number, number]>) {
+    const config = new ConfigService({
+      AI_RATE_LIMIT_MAX_PER_MIN: 1,
+      AI_APPROVED_PROVIDER_PROFILE: JSON.stringify({ provider: 'openai', model: 'test-model', project: 'qa',
+        approvalReference: 'synthetic', dataRegion: 'local', retentionPolicyReference: 'synthetic',
+        projectRpm: 40, modelRpm: 40, inputTpm: 50000, concurrency: 2, maxOutputTokens: 100,
+        globalDailyMicroUsd: 10000, orgDailyMicroUsd: 10000, inputMicroUsdPerMillion: 1000,
+        outputMicroUsdPerMillion: 1000 }),
+    });
+    const collection = { insertOne: jest.fn().mockResolvedValue({}), updateOne: jest.fn().mockResolvedValue({}) };
+    const accounting = new AiOutboundAccountingService(config, { collection: () => collection } as never);
+    const redis = {
+      eval: jest.fn(async (script: string) => script.includes('return {1, now}')
+        ? permits.shift() : 1),
+      zrem: jest.fn().mockResolvedValue(1),
+      pttl: jest.fn().mockResolvedValue(-2),
+    };
+    jest.spyOn(accounting as never as { client(): unknown }, 'client').mockReturnValue(redis);
+    const wire = jest.fn().mockResolvedValue(new Response('{}'));
+    validator.validate.mockImplementation(async () => {
+      await accounting.send('openai', 'test-model', { body: '{}' }, wire);
+      return { findings: [finding] };
+    });
+    return wire;
+  }
   const input = {
     validationRunId: 'run-1',
     organizationId: 'org-1',
@@ -150,6 +193,56 @@ describe('ExecuteAiValidationService', () => {
     });
     expect(validator.validate).not.toHaveBeenCalled();
     expect(bmsAiValidator.validate).not.toHaveBeenCalled();
+  });
+
+  it('only charges provider execution and leaves a throttled run unclaimed until the next window', async () => {
+    const gateway = makeRateLimitedGateway();
+    const limitedService = makeService(gateway);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(100_000);
+    const wire = mockedOutbound([[1, 100_000], [0, 60_000], [1, 160_000]]);
+    const nextRun = { ...run, id: 'run-2' };
+    const nextInput = { ...input, validationRunId: nextRun.id };
+    try {
+      await gateway.assertPolicy({
+        organizationId: run.organizationId,
+        conversionType: context.conversionType,
+        operation: 'COBOL_VALIDATION',
+      });
+      await limitedService.execute(input);
+      validationRuns.findById.mockResolvedValue(nextRun);
+
+      await expect(limitedService.execute(nextInput)).rejects.toMatchObject({
+        code: 'AI_RATE_LIMIT_EXCEEDED',
+        retryAt: 160_000,
+      });
+      expect(validationRuns.claimProviderExecution).toHaveBeenCalledTimes(1);
+      expect(wire).toHaveBeenCalledTimes(1);
+
+      clock.mockReturnValue(160_000);
+      await expect(limitedService.execute(nextInput)).resolves.toMatchObject({
+        validationRunId: 'run-2',
+      });
+      expect(validationRuns.claimProviderExecution).toHaveBeenLastCalledWith(
+        'run-2', 'project-1', 'org-1',
+      );
+      expect(wire).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('returns the reserved slot when execution was already claimed', async () => {
+    const limitedService = makeService(makeRateLimitedGateway());
+    const wire = mockedOutbound([[1, 100_000], [1, 100_010]]);
+    validationRuns.claimProviderExecution.mockResolvedValueOnce(false);
+
+    await expect(limitedService.execute(input)).rejects.toMatchObject({
+      code: 'VALIDATION_PROVIDER_EXECUTION_UNCONFIRMED',
+    });
+    expect(wire).not.toHaveBeenCalled();
+
+    await expect(limitedService.execute(input)).resolves.toMatchObject({ validationRunId: 'run-1' });
+    expect(wire).toHaveBeenCalledTimes(1);
   });
 
   it('deduplicates normalized findings before idempotent persistence', async () => {

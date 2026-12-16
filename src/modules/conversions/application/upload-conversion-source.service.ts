@@ -1,5 +1,6 @@
 import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
 import type JSZipType from 'jszip';
@@ -20,6 +21,7 @@ import { ScreenRecord, ScreenSourceType } from '../../screens/domain/screen.type
 import { analyzeBundle } from '../domain/copybook-dependency-resolver';
 import { expandZipArchives } from './source-archive.util';
 import { UploadSessionService } from './upload-session.service';
+import { getConversionUploadLimits } from '../../../config/conversion-limits';
 
 export interface UploadedSourceFile {
   originalname: string;
@@ -38,11 +40,6 @@ export interface UploadConversionSourceResult {
   /** Non-blocking notice of legacy data files seen in the uploaded bundle. */
   detectedDataEntries?: string[];
 }
-
-const MAX_FILE_BYTES = Number(process.env.MAX_UPLOAD_FILE_SIZE_MB || 50) * 1024 * 1024;
-const MAX_FILES_PER_UPLOAD = Number(process.env.MAX_UPLOAD_FILES_PER_REQUEST || 1000);
-/** Upper bound for everything a single upload may expand to (guards against zip bombs). */
-const MAX_TOTAL_BYTES = MAX_FILE_BYTES * 4;
 
 const ALLOWED_EXTENSIONS: Record<ConversionType, string[]> = {
   [ConversionType.BMS_DSPF_TO_REACT]: ['.bms', '.dspf'],
@@ -77,6 +74,7 @@ export class UploadConversionSourceService {
     @Optional() private readonly dataMigration?: DataMigrationService,
     @Optional() private readonly uploadSessions?: UploadSessionService,
     @Optional() private readonly contractBilling?: ContractBillingService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   async execute(
@@ -98,11 +96,12 @@ export class UploadConversionSourceService {
         message: 'At least one file is required',
       });
     }
-    const maxFilesAllowed = Number(process.env.MAX_UPLOAD_FILES_PER_REQUEST || 300);
-    if (uploads.length > maxFilesAllowed) {
+    const { maxFilesPerRequest, maxFileBytes } = getConversionUploadLimits(this.config);
+    if (uploads.length > maxFilesPerRequest) {
       throw new BadRequestException({
         code: 'MAX_FILES_EXCEEDED',
-        message: `Number of uploaded files (${uploads.length}) exceeds the maximum allowed limit (${maxFilesAllowed} files). Please select the exact source code directory or compress them into a .zip archive.`,
+        message: `Upload up to ${maxFilesPerRequest} files per request. You selected ${uploads.length}.`,
+        details: { maxFiles: maxFilesPerRequest },
       });
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
@@ -192,9 +191,9 @@ export class UploadConversionSourceService {
     // A .zip is replaced by the supported source files inside it before any other check, so
     // archives get exactly the same per-file validation as individually selected files.
     const { files, ignored } = await expandZipArchives(sourceUploads, allowedExtensions, {
-      maxEntries: MAX_FILES_PER_UPLOAD,
-      maxFileBytes: MAX_FILE_BYTES,
-      maxTotalBytes: MAX_TOTAL_BYTES,
+      maxEntries: maxFilesPerRequest,
+      maxFileBytes,
+      maxTotalBytes: maxFileBytes * 4,
     });
     for (const file of files) {
       if (file.size === 0 || file.buffer.length === 0) {

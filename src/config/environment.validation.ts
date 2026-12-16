@@ -1,5 +1,11 @@
 import * as Joi from 'joi';
 import { parseCorsOrigins } from './cors-policy';
+import {
+  DEFAULT_MAX_BULK_CONVERSION_ITEMS,
+  DEFAULT_MAX_UPLOAD_FILES_PER_REQUEST,
+  DEFAULT_MAX_UPLOAD_FILES_PER_SESSION,
+  DEFAULT_MAX_UPLOAD_FILE_SIZE_MB,
+} from './conversion-limits';
 
 export const environmentValidationSchema = Joi.object({
   NODE_ENV: Joi.string().valid('development', 'test', 'production').default('development'),
@@ -57,6 +63,7 @@ export const environmentValidationSchema = Joi.object({
   MAX_ARTIFACTS_PER_ORG: Joi.number().integer().min(1).max(500).default(50),
   COBOL_BATCH_EXECUTION_ENABLED: Joi.boolean().default(false),
   COBOL_CONVERSION_BATCH_SIZE: Joi.number().integer().min(1).max(10).default(5),
+  MAX_BULK_CONVERSION_ITEMS: Joi.number().integer().positive().default(DEFAULT_MAX_BULK_CONVERSION_ITEMS),
   COBOL_BATCH_PROGRAM_TIMEOUT_MS: Joi.number().integer().positive().max(120000).default(5000),
   DATA_MIGRATION_WORKER_ENABLED: Joi.boolean().optional(),
   DATA_MIGRATION_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(4).default(2),
@@ -71,8 +78,9 @@ export const environmentValidationSchema = Joi.object({
   TOOL2JAVA_JAR_PATH: Joi.string().allow('').default(''),
   CONVERSION_SOURCE_ENCODING: Joi.string().allow('').default(''),
   CONVERSION_VERIFY_BUILD: Joi.boolean().default(false),
-  MAX_UPLOAD_FILE_SIZE_MB: Joi.number().integer().positive().default(50),
-  MAX_UPLOAD_FILES_PER_REQUEST: Joi.number().integer().positive().default(300),
+  MAX_UPLOAD_FILE_SIZE_MB: Joi.number().integer().positive().default(DEFAULT_MAX_UPLOAD_FILE_SIZE_MB),
+  MAX_UPLOAD_FILES_PER_REQUEST: Joi.number().integer().positive().default(DEFAULT_MAX_UPLOAD_FILES_PER_REQUEST),
+  MAX_UPLOAD_FILES_PER_SESSION: Joi.number().integer().positive().default(DEFAULT_MAX_UPLOAD_FILES_PER_SESSION),
   CASSO_API_KEY: Joi.string().allow('').default(''),
   CASSO_WEBHOOK_TOKEN: Joi.string().allow('').default(''),
   CASSO_SYNC_INTERVAL_MS: Joi.number().integer().min(3000).max(600000).default(5000),
@@ -155,6 +163,9 @@ export const environmentValidationSchema = Joi.object({
     .pattern(/^[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\s*,\s*[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/)
     .default('gemini-3.5-flash'),
   AI_PROVIDER_PRIVACY_APPROVED: Joi.boolean().default(false),
+  AI_APPROVED_PROVIDER_PROFILE: Joi.string().allow('').default(''),
+  AI_DEMO_MODE: Joi.boolean().default(false),
+  AI_USAGE_RETENTION_DAYS: Joi.number().integer().min(2).max(365).default(90),
   AI_SECRET_BLOCK_MODE: Joi.string()
     .valid('BLOCK_HIGH_CONFIDENCE', 'BLOCK_ALL', 'REDACT_ONLY')
     .default('BLOCK_HIGH_CONFIDENCE'),
@@ -172,6 +183,12 @@ export const environmentValidationSchema = Joi.object({
     .default('semantic-cobol-java-v1'),
   VALIDATION_WORKER_ENABLED: Joi.boolean().default(false),
   VALIDATION_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(10).default(1),
+  VALIDATION_GLOBAL_CONCURRENCY: Joi.number().integer().min(1).max(100).default(8),
+  VALIDATION_ORG_ACTIVE_LIMIT: Joi.number().integer().min(1).max(100).default(2),
+  VALIDATION_GLOBAL_PENDING_LIMIT: Joi.number().integer().min(1).max(100_000).default(10_000),
+  VALIDATION_ORG_PENDING_LIMIT: Joi.number().integer().min(1).max(20_000).default(2_000),
+  VALIDATION_FAIR_PROMOTE_AFTER_MS: Joi.number().integer().min(1000).max(3_600_000).default(300_000),
+  VALIDATION_MAX_JOB_AGE_MS: Joi.number().integer().min(60_000).max(86_400_000).default(10_800_000),
   VALIDATION_JOB_ATTEMPTS: Joi.number().integer().min(1).max(5).default(2),
   VALIDATION_JOB_BACKOFF_MS: Joi.number().integer().min(0).max(300_000).default(5_000),
 });

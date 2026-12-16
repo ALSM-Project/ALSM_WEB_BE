@@ -97,8 +97,12 @@ describe('CreateMeetingService (UC-43 Strict Validations)', () => {
     } as unknown as MailService;
 
     googleCalendarService = {
-      isEnabled: false,
-      createMeetingEvent: jest.fn(),
+      isEnabled: true,
+      createMeetingEvent: jest.fn().mockResolvedValue({
+        meetingUrl: 'https://meet.google.com/abc-defg-hij',
+        meetingCode: 'abc-defg-hij',
+        calendarEventId: 'calendar-event-test',
+      }),
     } as unknown as GoogleCalendarService;
 
     organizationContext = { resolve: jest.fn().mockResolvedValue({ id: 'org-a' }) };
@@ -269,16 +273,25 @@ describe('CreateMeetingService (UC-43 Strict Validations)', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('auto-generates a Google Meet URL when none is provided', async () => {
+  it('uses the Google Calendar meeting URL when no custom link is provided', async () => {
     meetings.create.mockResolvedValue(makeMeeting());
 
     await service.execute('user-1', 'host@enterprise.com', validMeetingInput());
 
     const createCall = meetings.create.mock.calls[0][0];
-    expect(createCall.meetingUrl).toMatch(
-      /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}$/,
-    );
-    expect(createCall.meetingCode).toMatch(/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
+    expect(googleCalendarService.createMeetingEvent).toHaveBeenCalledTimes(1);
+    expect(createCall.meetingUrl).toBe('https://meet.google.com/abc-defg-hij');
+    expect(createCall.meetingCode).toBe('abc-defg-hij');
+  });
+
+  it('requires an existing meeting link when Google Calendar is unavailable', async () => {
+    Object.defineProperty(googleCalendarService, 'isEnabled', { value: false });
+
+    await expect(
+      service.execute('user-1', 'host@enterprise.com', validMeetingInput()),
+    ).rejects.toMatchObject({ response: { code: 'GOOGLE_CALENDAR_UNAVAILABLE' } });
+    expect(meetings.create).not.toHaveBeenCalled();
+    expect(mailService.sendMeetingInvite).not.toHaveBeenCalled();
   });
 
   it('uses the provided custom Google Meet URL', async () => {

@@ -1,9 +1,14 @@
 import 'multer';
 import {
+  BadRequestException,
   Body,
+  CallHandler,
   Controller,
+  ExecutionContext,
   Get,
   Headers,
+  Injectable,
+  NestInterceptor,
   Optional,
   Param,
   Post,
@@ -12,6 +17,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import {
   ApiBearerAuth,
@@ -25,6 +31,7 @@ import {
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
+import { getConversionUploadLimits } from '../../../config/conversion-limits';
 import {
   UploadConversionSourceService,
   UploadedSourceFile,
@@ -34,11 +41,35 @@ import {
   UploadSessionService,
 } from '../application/upload-session.service';
 
-const maxUploadSizeBytes = Number(process.env.MAX_UPLOAD_FILE_SIZE_MB || 50) * 1024 * 1024;
-// Program bundles (a COBOL source together with every copybook it needs) can legitimately
-// span an entire legacy application's folder — dozens of programs and copybooks uploaded
-// together so the conversion engine can resolve COPY statements across all of them at once.
-const maxUploadFilesPerRequest = Number(process.env.MAX_UPLOAD_FILES_PER_REQUEST || 300);
+@Injectable()
+class ConversionSourceFilesInterceptor implements NestInterceptor {
+  private readonly delegate: NestInterceptor;
+  private readonly maxFiles: number;
+
+  constructor(@Optional() config?: ConfigService) {
+    const { maxFilesPerRequest, maxFileBytes } = getConversionUploadLimits(config);
+    this.maxFiles = maxFilesPerRequest;
+    const Interceptor = FilesInterceptor('files', undefined, {
+      limits: { files: maxFilesPerRequest, fileSize: maxFileBytes },
+    });
+    this.delegate = new Interceptor();
+  }
+
+  async intercept(context: ExecutionContext, next: CallHandler) {
+    try {
+      return await this.delegate.intercept(context, next);
+    } catch (error) {
+      if (error instanceof BadRequestException && error.message === 'Too many files') {
+        throw new BadRequestException({
+          code: 'MAX_FILES_EXCEEDED',
+          message: `Upload up to ${this.maxFiles} files per request.`,
+          details: { maxFiles: this.maxFiles },
+        });
+      }
+      throw error;
+    }
+  }
+}
 
 @ApiTags('Conversion Source Upload')
 @ApiBearerAuth()
@@ -113,11 +144,7 @@ export class ConversionSourceController {
   })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiResponse({ status: 201, description: 'Source files stored' })
-  @UseInterceptors(
-    FilesInterceptor('files', maxUploadFilesPerRequest, {
-      limits: { fileSize: maxUploadSizeBytes },
-    }),
-  )
+  @UseInterceptors(ConversionSourceFilesInterceptor)
   async upload(
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationId: string | undefined,

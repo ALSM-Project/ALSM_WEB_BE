@@ -8,9 +8,11 @@ import {
 
 const add = jest.fn();
 const close = jest.fn();
+const runCommand = jest.fn();
+const client = { defineCommand: jest.fn(), runCommand };
 
 jest.mock('bullmq', () => ({
-  Queue: jest.fn().mockImplementation(() => ({ add, close })),
+  Queue: jest.fn().mockImplementation(() => ({ add, close, waitUntilReady: jest.fn().mockResolvedValue(client) })),
 }));
 
 describe('BullMqValidationQueue', () => {
@@ -30,6 +32,7 @@ describe('BullMqValidationQueue', () => {
     jest.clearAllMocks();
     add.mockResolvedValue(undefined);
     close.mockResolvedValue(undefined);
+    runCommand.mockResolvedValue(0);
   });
 
   it('uses a dedicated queue and validationRunId as the duplicate-safe job id', async () => {
@@ -52,10 +55,21 @@ describe('BullMqValidationQueue', () => {
     expect(add).toHaveBeenCalledWith(VALIDATION_JOB_NAME, job, {
       jobId: 'run-1',
       attempts: 2,
-      backoff: { type: 'exponential', delay: 5_000 },
+      backoff: { type: 'exponential', delay: 5_000, jitter: 0.25 },
+      priority: 2,
       removeOnComplete: 1_000,
       removeOnFail: 5_000,
     });
+  });
+
+  it('uses tenant rank for priority and rejects admission at the shared cap', async () => {
+    const queue = new BullMqValidationQueue(config);
+    const job = { validationRunId: 'one', organizationId: 'small', projectId: 'p', conversionJobId: 'c' };
+    runCommand.mockResolvedValueOnce(5).mockResolvedValueOnce(-1);
+    await queue.enqueue(job);
+    expect(add).toHaveBeenCalledWith(VALIDATION_JOB_NAME, job, expect.objectContaining({ priority: 7 }));
+    await expect(queue.enqueue({ ...job, validationRunId: 'two' })).rejects.toMatchObject({ status: 429 });
+    expect(add).toHaveBeenCalledTimes(1);
   });
 
   it('places IDs only in Redis job data', async () => {

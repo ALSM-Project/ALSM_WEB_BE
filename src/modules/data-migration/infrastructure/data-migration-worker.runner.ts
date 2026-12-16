@@ -8,7 +8,7 @@ import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port'
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { PROJECT_REPOSITORY, ProjectRepository } from '../../projects/domain/project.types';
 import { CobolCopybookParserService } from '../application/cobol-copybook-parser.service';
-import { DataMigrationTransformerService } from '../application/data-migration-transformer.service';
+import { DataMigrationTransformerService, StrictDatasetRejectionsError } from '../application/data-migration-transformer.service';
 import { TargetSchemaIntrospectorService } from '../application/target-schema-introspector.service';
 import {
   DATA_MIGRATION_DATASET_REPOSITORY,
@@ -102,6 +102,7 @@ export class DataMigrationWorkerRunner implements OnModuleDestroy {
       const targetTables = this.introspector.introspectProjectTables(
         convertedFiles.map((f) => ({ relativePath: f.name, content: f.content })),
         copybooks,
+        [...projectSources, ...convertedFiles].filter((file) => /(?:^|\/)V\d+(?:[._]\d+)*__[^/]+\.sql$/i.test(file.name)),
       );
       const fallbackTables =
         targetTables.length > 0 ? targetTables : this.introspector.getAllKnownVsamMappings();
@@ -132,11 +133,19 @@ export class DataMigrationWorkerRunner implements OnModuleDestroy {
 
         const effectiveMapping = {
           ...ds.mapping,
-          duplicatePolicy: ds.mapping.duplicatePolicy || job.duplicatePolicy,
+          duplicatePolicy: job.duplicatePolicyOverride ?? ds.mapping.duplicatePolicy ?? job.duplicatePolicy,
         };
         const targetTable = fallbackTables.find((t) => t.tableName === effectiveMapping.targetTableName);
         if (!targetTable) {
           throw new Error(`Target table "${effectiveMapping.targetTableName}" not found in project schema`);
+        }
+        const staleness = this.introspector.evaluateMappingStaleness(effectiveMapping, copybooks, fallbackTables);
+        if (staleness.stale) {
+          await this.datasets.updateById(ds.id, job.organizationId, {
+            status: DataMigrationDatasetStatus.PENDING_MAPPING,
+            mapping: { ...ds.mapping, ...staleness },
+          });
+          throw new Error(staleness.staleReason ?? 'Confirm the mapping against the current target schema.');
         }
         const copybook =
           effectiveMapping.formatMode !== 'CSV'
@@ -191,7 +200,7 @@ export class DataMigrationWorkerRunner implements OnModuleDestroy {
           const message = dsError instanceof Error ? dsError.message : String(dsError);
           await this.datasets.updateById(ds.id, job.organizationId, {
             status: DataMigrationDatasetStatus.FAILED,
-            errorCode: 'TRANSFORMATION_FAILED',
+            errorCode: dsError instanceof StrictDatasetRejectionsError ? 'STRICT_VALIDATION_REJECTIONS' : 'TRANSFORMATION_FAILED',
             errorMessage: message.slice(0, 400),
           });
           throw dsError;

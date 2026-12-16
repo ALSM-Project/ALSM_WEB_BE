@@ -1,6 +1,4 @@
 import {
-  HttpException,
-  HttpStatus,
   Inject,
   Injectable,
   Optional,
@@ -26,6 +24,7 @@ import {
 import { ValidationContext } from '../domain/validation-context.types';
 import { ValidationExecutionError } from '../domain/validation-execution.error';
 import { AiValidationRuntimeGuard } from './ai-validation-runtime.guard';
+import { AiRateLimitExceededError } from './ai-rate-limit.error';
 import { ContextMinimizationService } from './context-minimization.service';
 import {
   PrepareAiValidationContextService,
@@ -35,6 +34,7 @@ import { UniversalAiSanitizerService } from './universal-ai-sanitizer.service';
 import { ValidationSecretRedactorService } from './validation-secret-redactor.service';
 import { GeminiJsonClient } from '../infrastructure/gemini-json.client';
 import { OpenAiResponsesClient } from '../infrastructure/openai-responses.client';
+import { withAiOutboundScope } from '../infrastructure/ai-outbound-accounting.service';
 
 export interface SuggestedFixGatewayRequest {
   actorUserId: string;
@@ -58,6 +58,7 @@ export interface SuggestedFixGatewayRequest {
   focusLineEnd?: number;
   fieldName?: string;
   reviewerInstruction?: string;
+  authorizeProviderCall?: () => Promise<void>;
 }
 
 export interface SuggestedFixGatewayResult {
@@ -70,6 +71,16 @@ export interface SuggestedFixGatewayResult {
   minimizedSourceChars: number;
   minimizedTargetChars: number;
   originalTargetChars: number;
+}
+
+interface AiGatewayPolicyRequest {
+  actorUserId?: string;
+  organizationId: string;
+  organization?: OrganizationPolicySubject | null;
+  projectId?: string;
+  conversionJobId?: string;
+  conversionType: ConversionType;
+  operation: AiGatewayOperation;
 }
 
 const MAX_SUGGESTED_PATCH_CHARS = 16_000;
@@ -86,8 +97,6 @@ const UNSAFE_PATCH_PATTERNS: Array<{ reason: string; pattern: RegExp }> = [
 
 @Injectable()
 export class AiSecurityGatewayService {
-  private readonly rateBuckets = new Map<string, number[]>();
-
   constructor(
     private readonly config: ConfigService,
     private readonly runtimeGuard: AiValidationRuntimeGuard,
@@ -105,15 +114,7 @@ export class AiSecurityGatewayService {
     private readonly auditRepository?: AuditRepository,
   ) {}
 
-  async assertPolicyAndRateLimit(options: {
-    actorUserId?: string;
-    organizationId: string;
-    organization?: OrganizationPolicySubject | null;
-    projectId?: string;
-    conversionJobId?: string;
-    conversionType: ConversionType;
-    operation: AiGatewayOperation;
-  }): Promise<AiValidatorMetadata> {
+  async assertPolicy(options: AiGatewayPolicyRequest): Promise<AiValidatorMetadata> {
     const liveOrg =
       options.organization !== undefined
         ? options.organization
@@ -122,14 +123,12 @@ export class AiSecurityGatewayService {
           : null;
 
     try {
-      const metadata = this.runtimeGuard.assertAvailable(options.conversionType, {
+      return this.runtimeGuard.assertAvailable(options.conversionType, {
         operation: options.operation,
         organization: liveOrg,
         requireOrganizationPolicy: true,
       });
 
-      this.enforceOrganizationRateLimit(options.organizationId, options.operation, options.actorUserId);
-      return metadata;
     } catch (error) {
       const errResponse = (error as { getResponse?: () => unknown })?.getResponse?.();
       const reasonCode =
@@ -140,21 +139,7 @@ export class AiSecurityGatewayService {
           ? (errResponse as { code: string }).code
           : undefined) ?? 'AI_POLICY_BLOCKED';
 
-      await this.safeAudit({
-        actorUserId: options.actorUserId,
-        organizationId: options.organizationId,
-        action:
-          reasonCode === 'AI_RATE_LIMIT_EXCEEDED'
-            ? 'AI_RATE_LIMIT_BLOCKED'
-            : 'AI_POLICY_BLOCKED',
-        resourceType: 'ai_gateway',
-        resourceId: options.conversionJobId ?? options.projectId ?? options.organizationId,
-        metadata: {
-          operation: options.operation,
-          reasonCode,
-          projectId: options.projectId,
-        },
-      });
+      await this.auditBlockedCall(options, 'AI_POLICY_BLOCKED', reasonCode);
       throw error;
     }
   }
@@ -193,8 +178,11 @@ export class AiSecurityGatewayService {
     organization?: OrganizationPolicySubject | null;
     projectId: string;
     conversionJobId: string;
+    validationRunId?: string;
     conversionType: ConversionType;
     actorUserId?: string;
+    beforeProviderCall?: () => Promise<(() => Promise<boolean>) | undefined>;
+    authorizeProviderCall?: () => Promise<void>;
   }): Promise<AiValidationResult> {
     const operation: AiGatewayOperation =
       options.conversionType === ConversionType.BMS_DSPF_TO_FRONTEND ||
@@ -202,7 +190,7 @@ export class AiSecurityGatewayService {
         ? 'BMS_VALIDATION'
         : 'COBOL_VALIDATION';
 
-    const metadata = await this.assertPolicyAndRateLimit({
+    const access = {
       actorUserId: options.actorUserId,
       organizationId: options.organizationId,
       organization: options.organization,
@@ -210,11 +198,22 @@ export class AiSecurityGatewayService {
       conversionJobId: options.conversionJobId,
       conversionType: options.conversionType,
       operation,
-    });
-
+    };
+    const metadata = await this.assertPolicy(access);
     const input: AiValidationInput = options.prepared.input;
     try {
-      const result = await options.validator.validate(input);
+      const result = await withAiOutboundScope({
+        ...metadata,
+        organizationId: options.organizationId,
+        projectId: options.projectId,
+        validationRunId: options.validationRunId,
+        operation,
+        authorize: async () => {
+          await options.authorizeProviderCall?.();
+          await this.assertPolicy({ ...access, ...(this.organizations ? { organization: undefined } : {}) });
+        },
+        claim: options.beforeProviderCall,
+      }, () => options.validator.validate(input));
       await this.safeAudit({
         actorUserId: options.actorUserId,
         organizationId: options.organizationId,
@@ -234,6 +233,10 @@ export class AiSecurityGatewayService {
       });
       return result;
     } catch (error) {
+      if (error instanceof AiRateLimitExceededError) {
+        await this.auditBlockedCall(access, 'AI_RATE_LIMIT_BLOCKED', error.code);
+        throw error;
+      }
       await this.safeAudit({
         actorUserId: options.actorUserId,
         organizationId: options.organizationId,
@@ -257,7 +260,7 @@ export class AiSecurityGatewayService {
   async generateSuggestedFix(
     request: SuggestedFixGatewayRequest,
   ): Promise<SuggestedFixGatewayResult> {
-    const metadata = await this.assertPolicyAndRateLimit({
+    const access: AiGatewayPolicyRequest = {
       actorUserId: request.actorUserId,
       organizationId: request.organizationId,
       organization: request.organization,
@@ -265,7 +268,8 @@ export class AiSecurityGatewayService {
       conversionJobId: request.conversionJobId,
       conversionType: request.conversionType,
       operation: 'AI_SUGGESTED_FIX',
-    });
+    };
+    const metadata = await this.assertPolicy(access);
 
     const focusSymbols = [
       request.fieldName,
@@ -383,7 +387,17 @@ export class AiSecurityGatewayService {
         })),
       });
 
-      const rawOutput = await this.invokeSuggestedFixProvider(metadata, systemPrompt, userPrompt);
+      const rawOutput = await withAiOutboundScope({
+        ...metadata,
+        organizationId: request.organizationId,
+        projectId: request.projectId,
+        validationRunId: request.validationRunId,
+        operation: access.operation,
+        authorize: async () => {
+          await request.authorizeProviderCall?.();
+          await this.assertPolicy({ ...access, ...(this.organizations ? { organization: undefined } : {}) });
+        },
+      }, () => this.invokeSuggestedFixProvider(metadata, systemPrompt, userPrompt));
       const validated = this.validateSuggestedFixOutput(rawOutput, request.targetContent);
 
       await this.safeAudit({
@@ -578,27 +592,19 @@ export class AiSecurityGatewayService {
     return { proposedSnippet, explanation, patchSummary };
   }
 
-  private enforceOrganizationRateLimit(
-    organizationId: string,
-    _operation: AiGatewayOperation,
-    _actorUserId?: string,
-  ): void {
-    const maxPerMinute = this.config.get<number>('AI_RATE_LIMIT_MAX_PER_MIN') ?? 20;
-    const now = Date.now();
-    const cutoff = now - 60_000;
-    const existing = (this.rateBuckets.get(organizationId) ?? []).filter((ts) => ts > cutoff);
-    if (existing.length >= maxPerMinute) {
-      this.rateBuckets.set(organizationId, existing);
-      throw new HttpException(
-        {
-          code: 'AI_RATE_LIMIT_EXCEEDED',
-          message: `Organization AI request rate limit exceeded (${maxPerMinute} requests/min)`,
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-    existing.push(now);
-    this.rateBuckets.set(organizationId, existing);
+  private async auditBlockedCall(
+    options: AiGatewayPolicyRequest,
+    action: 'AI_POLICY_BLOCKED' | 'AI_RATE_LIMIT_BLOCKED',
+    reasonCode: string,
+  ): Promise<void> {
+    await this.safeAudit({
+      actorUserId: options.actorUserId,
+      organizationId: options.organizationId,
+      action,
+      resourceType: 'ai_gateway',
+      resourceId: options.conversionJobId ?? options.projectId ?? options.organizationId,
+      metadata: { operation: options.operation, reasonCode, projectId: options.projectId },
+    });
   }
 
   private sanitizeMetadataField(value: string, onCount: (n: number) => void): string {

@@ -8,12 +8,14 @@ import {
 } from '../../conversions/domain/conversion-job.types';
 import { SCREEN_REPOSITORY, ScreenRepository } from '../../screens/domain/screen.types';
 import { ValidationCodeFile, ValidationContext } from '../domain/validation-context.types';
+import { validationArtifactFingerprint } from '../domain/validation-artifact-fingerprint';
 
 export interface BuildValidationContextInput {
   organizationId: string;
   projectId: string;
   conversionJobId: string;
   targetFilePath?: string;
+  artifactFingerprint?: string;
 }
 
 @Injectable()
@@ -33,6 +35,12 @@ export class BuildValidationContextService {
       throw new NotFoundException({
         code: 'VALIDATION_CONVERSION_NOT_FOUND',
         message: 'Conversion job was not found for validation',
+      });
+    }
+    if (input.artifactFingerprint && input.artifactFingerprint !== validationArtifactFingerprint(conversion)) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ARTIFACT_OUTDATED',
+        message: 'The code version changed. Start validation for the current version.',
       });
     }
     if (conversion.status !== ConversionJobStatus.COMPLETED) {
@@ -98,18 +106,30 @@ export class BuildValidationContextService {
         );
 
       if (primaryFile) {
-        const referencedCopybooks = new Set<string>();
-        const copyMatches = primaryFile.content.matchAll(/COPY\s+['"]?([A-Za-z0-9_-]+)['"]?/gi);
-        for (const match of copyMatches) {
-          if (match[1]) referencedCopybooks.add(match[1].toLowerCase());
+        const byCopybook = new Map<string, ValidationCodeFile[]>();
+        for (const file of decodedSourceFiles) {
+          const base = path.basename(file.path).toLowerCase();
+          if (base.endsWith('.cpy')) {
+            const name = base.slice(0, -4);
+            byCopybook.set(name, [...(byCopybook.get(name) ?? []), file]);
+          }
+        }
+        const relevantFiles = new Set([primaryFile]);
+        const dependencies = [primaryFile];
+        for (let index = 0; index < dependencies.length; index++) {
+          const copies = dependencies[index].content.matchAll(/\bCOPY\s+['"]?([A-Za-z0-9_-]+)['"]?/gi);
+          for (const copy of copies) {
+            for (const dependency of byCopybook.get(copy[1].toLowerCase()) ?? []) {
+              if (relevantFiles.has(dependency)) continue;
+              relevantFiles.add(dependency);
+              dependencies.push(dependency);
+            }
+          }
         }
 
         const relevant = decodedSourceFiles.filter((f) => {
           const base = path.basename(f.path).toLowerCase();
-          const baseWithoutExt = base.replace(/\.[^/.]+$/, '');
-          if (f === primaryFile || base === cleanScreenName) return true;
-          if (base.endsWith('.cpy') && referencedCopybooks.has(baseWithoutExt)) return true;
-          return false;
+          return relevantFiles.has(f) || base === cleanScreenName;
         });
 
         filteredSourceFiles = relevant.length > 0 ? relevant : [primaryFile];

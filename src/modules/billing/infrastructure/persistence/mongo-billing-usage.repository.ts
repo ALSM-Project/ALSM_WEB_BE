@@ -21,11 +21,23 @@ import {
 } from '../../../organizations/infrastructure/engagement-type.schema';
 import { ScreenDocument } from '../../../conversions/infrastructure/screen.schema';
 import {
+  ConvertedUnits,
   IBillingUsageRepository,
   OrganizationQuotaProps,
   SubscriptionProps,
 } from '../../domain/billing.repository.interface';
 import { SubscriptionStatus } from '../../domain/billing.types';
+import { resolveWorkspaceContract } from '../../../crm/domain/contract-entitlement';
+import { ConversionType } from '../../../projects/domain/project.types';
+import { countConvertedUnits } from './converted-units';
+
+function firstDate(...values: unknown[]): Date | undefined {
+  for (const value of values) {
+    const date = value ? new Date(value as string) : undefined;
+    if (date && Number.isFinite(date.valueOf())) return date;
+  }
+  return undefined;
+}
 
 @Injectable()
 export class MongoBillingUsageRepository implements IBillingUsageRepository {
@@ -156,6 +168,23 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
     });
   }
 
+  async countConvertedUnits(organizationId: string, sinceDate: Date): Promise<ConvertedUnits> {
+    return countConvertedUnits(this.conversionModel, organizationId, sinceDate);
+  }
+
+  async findMemberOrganizationId(userId: string, requestedId?: string): Promise<string | null> {
+    if (!this.orgModel) return requestedId ?? null;
+    const member = {
+      'members.userId': { $in: [userId, ...(Types.ObjectId.isValid(userId) ? [new Types.ObjectId(userId)] : [])] },
+    };
+    const requested =
+      requestedId && Types.ObjectId.isValid(requestedId)
+        ? await this.orgModel.findOne({ ...member, _id: new Types.ObjectId(requestedId) }).select('_id').exec()
+        : null;
+    const organization = requested ?? (await this.orgModel.findOne(member).select('_id').exec());
+    return organization ? organization._id.toString() : null;
+  }
+
   async getMonthlyConversions(
     organizationId: string,
     sinceDate: Date,
@@ -222,159 +251,53 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
       }
     }
 
-    // 1. Authoritative check: Check contracts collection for any contract (active, signed, completed)
-    // matching organizationId, user's primary organizationId, customer contact email, or userId.
-    if (this.connection?.db) {
-      try {
-        const contractOrgCandidates = new Set<string>();
-        if (organizationId) contractOrgCandidates.add(organizationId);
-        if (org?._id) contractOrgCandidates.add(org._id.toString());
-
-        const emailCandidates = new Set<string>();
-        if (org?.contactEmail) {
-          emailCandidates.add(org.contactEmail.toLowerCase().trim());
-        }
-
-        const userIdCandidates = new Set<string>();
-        if (userId) userIdCandidates.add(userId);
-        if (org?.members) {
-          for (const member of org.members) {
-            if (member.userId) userIdCandidates.add(member.userId.toString());
-          }
-        }
-
-        if (userIdCandidates.size > 0) {
-          const usersCol = this.connection.db.collection('users');
-          const userQueries: any[] = [];
-          for (const uid of userIdCandidates) {
-            if (Types.ObjectId.isValid(uid)) {
-              userQueries.push({ _id: new Types.ObjectId(uid) });
-            }
-            userQueries.push({ _id: uid });
-          }
-          const userDocs = await usersCol
-            .find({ $or: userQueries }, { projection: { email: 1, organizationId: 1 } })
-            .toArray();
-          for (const u of userDocs) {
-            if (typeof u.email === 'string' && u.email.trim()) {
-              emailCandidates.add(u.email.toLowerCase().trim());
-            }
-            if (u.organizationId) {
-              contractOrgCandidates.add(u.organizationId.toString());
-            }
-          }
-        }
-
-        const contractsCol = this.connection.db.collection('contracts');
-        const orConditions: any[] = [];
-        for (const oid of contractOrgCandidates) {
-          if (Types.ObjectId.isValid(oid)) {
-            orConditions.push({ organizationId: new Types.ObjectId(oid) });
-          }
-          orConditions.push({ organizationId: oid });
-        }
-        if (org?.name) {
-          orConditions.push({ 'customer.companyName': org.name }, { organizationName: org.name });
-        }
-        for (const email of emailCandidates) {
-          orConditions.push(
-            { 'customer.contactEmail': email },
-            { 'signingProcess.customerSigner.email': email },
-          );
-        }
-        for (const uid of userIdCandidates) {
-          if (Types.ObjectId.isValid(uid)) {
-            const uObj = new Types.ObjectId(uid);
-            orConditions.push({ customerUserId: uObj }, { createdByUserId: uObj });
-          }
-          orConditions.push({ customerUserId: uid }, { createdByUserId: uid });
-        }
-
-        const contracts =
-          orConditions.length > 0
-            ? await contractsCol
-                .find(
-                  { $or: orConditions },
-                  {
-                    projection: {
-                      contractNumber: 1,
-                      plan: 1,
-                      packageTitle: 1,
-                      title: 1,
-                      status: 1,
-                      lifecycleStatus: 1,
-                      activationStatus: 1,
-                      scope: 1,
-                      screensQuota: 1,
-                      maxScreens: 1,
-                      quotas: 1,
-                      contractCapacity: 1,
-                      programsQuota: 1,
-                      storageGb: 1,
-                    },
-                  },
-                )
-                .toArray()
-            : [];
-
-        const activeContract =
-          contracts.find(
-            (c) =>
-              c.status === 'ACTIVE' ||
-              c.status === 'Active' ||
-              c.status === 'SIGNED' ||
-              c.lifecycleStatus === 'COMPLETED' ||
-              c.activationStatus === 'COMPLETED',
-          );
-
-        if (activeContract) {
-          const screensQuota =
-            activeContract.scope?.screensQuota ??
-            activeContract.screensQuota ??
-            activeContract.maxScreens ??
-            activeContract.quotas?.screens ??
-            activeContract.contractCapacity?.screenCapacity ??
-            100;
-
-          const programsQuota =
-            activeContract.scope?.programsQuota ??
-            activeContract.programsQuota ??
-            activeContract.quotas?.programs ??
-            activeContract.contractCapacity?.programCapacity ??
-            50;
-
-          const storageGb =
-            activeContract.scope?.storageGb ??
-            activeContract.storageGb ??
-            activeContract.quotas?.storageGb ??
-            activeContract.contractCapacity?.storageGb ??
-            50;
-
-          const projectCapacity =
-            activeContract.scope?.projectsQuota ??
-            activeContract.contractCapacity?.projectCapacity ??
-            20;
-
-          const planName =
-            activeContract.plan ||
-            activeContract.packageTitle ||
-            activeContract.title ||
-            'Enterprise Core Modernization';
-
+    // Contracts are matched to this workspace only. A lookup failure must surface: reporting a paying
+    // customer as Trial (or the reverse) because a query failed is worse than an error.
+    let contractStatus: OrganizationQuotaProps['contractStatus'];
+    if (this.connection?.db && org) {
+      const resolved = await resolveWorkspaceContract(this.connection.db, org._id, org.toObject?.() ?? org);
+      const contract = resolved.contract;
+      if (contract && resolved.state !== 'NONE') {
+        contractStatus =
+          resolved.state !== 'EFFECTIVE'
+            ? resolved.state
+            : org.status === 'ACTIVE'
+              ? 'EFFECTIVE'
+              : (org.status as string) === 'SUSPENDED'
+                ? 'WORKSPACE_SUSPENDED'
+                : 'WORKSPACE_NOT_ACTIVATED';
+        // A contract that has not reached the workspace leaves it on its trial limits.
+        if (contractStatus !== 'PENDING_ACTIVATION' && contractStatus !== 'WORKSPACE_NOT_ACTIVATED') {
           return {
-            organizationId: org?._id?.toString() ?? organizationId,
+            organizationId: org._id.toString(),
             planTier: 'ENTERPRISE',
-            planName: planName,
-            contractNumber: activeContract.contractNumber,
-            maxScreens: screensQuota,
-            maxPrograms: programsQuota,
-            maxProjects: projectCapacity,
-            maxStorageGb: storageGb,
+            planName: contract.plan || contract.packageTitle || contract.title || 'Enterprise Core Modernization',
+            contractNumber: contract.contractNumber,
+            maxScreens:
+              contract.scope?.screensQuota ??
+              contract.screensQuota ??
+              contract.maxScreens ??
+              contract.quotas?.screens ??
+              contract.contractCapacity?.screenCapacity ??
+              100,
+            maxPrograms:
+              contract.scope?.programsQuota ??
+              contract.programsQuota ??
+              contract.quotas?.programs ??
+              contract.contractCapacity?.programCapacity ??
+              50,
+            maxProjects: contract.scope?.projectsQuota ?? contract.contractCapacity?.projectCapacity ?? 20,
+            maxStorageGb:
+              contract.scope?.storageGb ??
+              contract.storageGb ??
+              contract.quotas?.storageGb ??
+              contract.contractCapacity?.storageGb ??
+              50,
             isTrial: false,
+            contractStatus,
+            quotaPeriodStart: firstDate(contract.activatedAt, contract.effectiveDate, contract.createdAt),
           };
         }
-      } catch {
-        // Fallback gracefully on query error
       }
     }
 
@@ -432,6 +355,7 @@ export class MongoBillingUsageRepository implements IBillingUsageRepository {
         maxProjects: maxProjects,
         maxStorageGb: trialStorage,
         isTrial: true,
+        contractStatus,
       };
     }
 

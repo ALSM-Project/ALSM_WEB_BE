@@ -10,6 +10,7 @@ import {
 } from '../domain/ai-validator.port';
 import { AiValidatorError } from '../domain/ai-validator.error';
 import { SEMANTIC_COBOL_JAVA_PROMPT_VERSION } from './ai-validation.prompt';
+import { isAiOutboundControlError } from './ai-outbound-accounting.service';
 import { ValidationExecutionOutcome } from '../domain/validation-execution-metadata';
 import { GeminiAiValidatorAdapter } from './gemini-ai-validator.adapter';
 import { OpenAiValidatorAdapter } from './openai-ai-validator.adapter';
@@ -65,12 +66,10 @@ export class CobolAiValidatorAdapter implements AiValidatorPort {
     const provider = this.config.get<string>('AI_PROVIDER') || 'fake';
     const metadata = this.getMetadata();
 
-    // 1. Chạy Deterministic Rule Engine trước (< 5ms)
-    const sourceFile = input.sourceFiles[0];
-    const targetFile = input.targetFiles[0];
+    // 1. Chạy Deterministic Rule Engine trước (< 5ms) trên toàn bộ COBOL + Copybook (.cpy) và toàn bộ file Java
     const ruleResult =
-      sourceFile && targetFile
-        ? this.ruleEngine.validate(sourceFile, targetFile)
+      input.sourceFiles.length > 0 && input.targetFiles.length > 0
+        ? this.ruleEngine.validateBundle(input.sourceFiles, input.targetFiles)
         : { findings: [] };
 
     this.logger.log(
@@ -128,6 +127,7 @@ export class CobolAiValidatorAdapter implements AiValidatorPort {
         durationMs: Date.now() - startTime,
       };
     } catch (error: unknown) {
+      if (isAiOutboundControlError(error)) throw error;
       const code =
         error instanceof AiValidatorError
           ? error.code

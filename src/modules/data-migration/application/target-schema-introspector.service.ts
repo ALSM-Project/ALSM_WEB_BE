@@ -208,9 +208,9 @@ export class TargetSchemaIntrospectorService {
       return {
         name: c.name,
         sqlType: c.sqlType,
-        nullable: c.nullable ?? true,
+        nullable: !mapping.primaryKeyColumns.includes(c.name) && (c.nullable ?? true),
         defaultExpr: c.defaultExpr,
-        isPrimaryKey: c.name === mapping.primaryKey,
+        isPrimaryKey: mapping.primaryKeyColumns.includes(c.name),
         ...info,
       };
     });
@@ -225,7 +225,7 @@ export class TargetSchemaIntrospectorService {
       tableName: mapping.tableName,
       ddNames: [...mapping.ddNames],
       cobolCopybookHint: mapping.cobolCopybook,
-      primaryKeyColumns: [mapping.primaryKey],
+      primaryKeyColumns: [...mapping.primaryKeyColumns],
       columns,
       dependencies,
       fingerprint: '',
@@ -243,12 +243,14 @@ export class TargetSchemaIntrospectorService {
     const tableName = rawTable || cpy.name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
 
     const columns: TargetColumnSchema[] = [];
+    const fieldColumns = new Map<string, string>();
     const seenCols = new Set<string>();
     for (const f of cpy.fields) {
       if (f.isFiller) continue;
       let colName = f.normalizedColumnHint || f.name.toLowerCase().replace(/-/g, '_');
       if (seenCols.has(colName)) colName = `${colName}_${columns.length + 1}`;
       seenCols.add(colName);
+      fieldColumns.set(f.name, colName);
 
       let sqlType = `VARCHAR(${Math.max(1, Math.min(500, f.byteLength))})`;
       if (f.numeric) {
@@ -260,21 +262,27 @@ export class TargetSchemaIntrospectorService {
           sqlType = 'BIGINT';
         }
       }
-      const isFirst = columns.length === 0;
       columns.push({
         name: colName,
         sqlType,
-        nullable: !isFirst,
-        isPrimaryKey: isFirst,
+        nullable: true,
+        isPrimaryKey: false,
         ...parseSqlTypeInfo(sqlType),
       });
     }
 
+    const primaryKeyColumns = (cpy.recordKeyFields ?? []).map((name) => fieldColumns.get(name)!);
+    for (const column of columns) {
+      if (primaryKeyColumns.includes(column.name)) {
+        column.isPrimaryKey = true;
+        column.nullable = false;
+      }
+    }
     const base: TargetTableSchema = {
       tableName,
       ddNames: [...cpy.ddHints],
       cobolCopybookHint: cpy.id,
-      primaryKeyColumns: columns[0] ? [columns[0].name] : [],
+      primaryKeyColumns,
       columns,
       dependencies: [],
       fingerprint: '',
@@ -295,7 +303,7 @@ export class TargetSchemaIntrospectorService {
         ? pkMatch[1].split(',').map((s) => s.trim().toLowerCase())
         : [];
       const columns: TargetColumnSchema[] = [];
-      for (const rawLine of body.split(/,\r?\n/)) {
+      for (const rawLine of body.split(/,(?![^()]*\))/)) {
         const line = rawLine.trim();
         if (!line || /^(CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK)\b/i.test(line)) continue;
         const colMatch = line.match(/^([a-zA-Z0-9_]+)\s+([A-Z0-9_]+(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?)(.*)$/i);
@@ -311,7 +319,7 @@ export class TargetSchemaIntrospectorService {
         columns.push({
           name: colName,
           sqlType,
-          nullable,
+          nullable: nullable && !pkCols.includes(colName),
           defaultExpr: defaultMatch ? defaultMatch[1] : undefined,
           isPrimaryKey: pkCols.includes(colName),
           ...parseSqlTypeInfo(sqlType),
@@ -322,9 +330,9 @@ export class TargetSchemaIntrospectorService {
           tableName,
           ddNames: [],
           cobolCopybookHint: '',
-          primaryKeyColumns: pkCols.length > 0 ? pkCols : [columns[0].name],
+          primaryKeyColumns: pkCols,
           columns,
-          dependencies: [],
+          dependencies: [...new Set(Array.from(body.matchAll(/\bREFERENCES\s+([a-zA-Z0-9_]+)/gi), (reference) => reference[1].toLowerCase()))],
           fingerprint: '',
         };
         schema.fingerprint = computeTableFingerprint(schema);

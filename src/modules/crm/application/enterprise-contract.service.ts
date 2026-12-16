@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, HttpException, Logger, Optional } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { InjectConnection } from '@nestjs/mongoose';
 import { buildContractDocumentData, FormattedDocumentData } from './enterprise-contract-document.helper';
 import { Connection, Types } from 'mongoose';
@@ -39,6 +40,14 @@ import { EffectivePermissionsService } from '../../rbac/application/effective-pe
 import { syncSignedContractToCrmLead } from './contract-lead-sync.helper';
 import { ContractBillingService } from './contract-billing.service';
 import { buildPaymentSchedule, isVnd, paymentScheduleDocument, roundPercentVnd } from '../domain/contract-payment-schedule';
+import { contractState } from '../domain/contract-entitlement';
+import {
+  findContractWorkspace,
+  missingWorkspace,
+  provisionContractWorkspace,
+  ProvisionResult,
+  releaseContractWorkspace,
+} from './contract-provisioning';
 
 export const DEFAULT_LEGAL_CLAUSES = STANDARD_LEGAL_ARTICLES.map((a) => ({
   articleNumber: a.articleNumber,
@@ -64,6 +73,9 @@ const CUSTOMER_HIDDEN_LIFECYCLES = [
 
 @Injectable()
 export class EnterpriseContractService {
+  private readonly logger = new Logger(EnterpriseContractService.name);
+  private recovering = false;
+
   constructor(
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly mailService?: MailService,
@@ -682,12 +694,16 @@ export class EnterpriseContractService {
     const randomSuffix = randomUUID().replace(/-/g, '').slice(0, 4).toUpperCase();
     const contractNumber = `ALSM-CTR-${year}-${randomSuffix}`;
 
-    // Verify Organization exists
-    let orgName = dto.customer.companyName;
-    if (Types.ObjectId.isValid(dto.organizationId)) {
-      const org = await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) });
-      if (org && org.name) orgName = org.name;
+    const organization = Types.ObjectId.isValid(dto.organizationId)
+      ? await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) })
+      : null;
+    if (!organization) {
+      throw new BadRequestException({
+        code: 'CONTRACT_ORGANIZATION_NOT_FOUND',
+        message: 'Select an existing workspace before creating the contract.',
+      });
     }
+    const orgName = organization.name || dto.customer.companyName;
 
     // Compute Commercial Figures
     const subtotal = dto.commercialTerms.totalValue || 0;
@@ -708,13 +724,6 @@ export class EnterpriseContractService {
 
     const billingTerms = dto.billingTerms && buildPaymentSchedule(dto.billingTerms, finalTotal,
       dto.commercialTerms.currency || 'VND', dto.effectiveDate, dto.endDate, milestones.length);
-    if (billingTerms && (!Types.ObjectId.isValid(dto.organizationId) ||
-        !(await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) })))) {
-      throw new BadRequestException({
-        code: 'CONTRACT_ORGANIZATION_NOT_FOUND',
-        message: 'A scheduled contract requires an existing organization.',
-      });
-    }
     const scheduledTotals = billingTerms ? this.scheduledCommercialTotals(
       subtotal, dto.commercialTerms.discountPercent ?? 0, dto.commercialTerms.vatRate ?? 10,
     ) : undefined;
@@ -837,9 +846,7 @@ export class EnterpriseContractService {
       title: dto.title,
       serviceMode: dto.serviceMode,
       contractType: dto.contractType,
-      organizationId: Types.ObjectId.isValid(dto.organizationId)
-        ? new Types.ObjectId(dto.organizationId)
-        : dto.organizationId,
+      organizationId: organization._id,
       organizationName: orgName,
       leadId:
         dto.leadId && Types.ObjectId.isValid(dto.leadId)
@@ -1826,7 +1833,7 @@ export class EnterpriseContractService {
   async activateContractAndProvisionWeb3(
     contractId: string,
     actorUserId: string,
-    options?: { force?: boolean; reason?: string },
+    options?: { force?: boolean; resync?: boolean; reason?: string },
   ) {
     const query: any = {};
     if (Types.ObjectId.isValid(contractId)) {
@@ -1837,41 +1844,14 @@ export class EnterpriseContractService {
 
     let contract = await this.contractsCol.findOne(query);
     if (!contract) {
-      let inv = await this.invoicesCol.findOne({
-        $or: [
-          { invoiceNumber: contractId },
-          { invoice_number: contractId },
-        ],
+      // Activation only accepts an exact reference; guessing from part of one could open the wrong workspace.
+      const inv = await this.invoicesCol.findOne({
+        $or: [{ invoiceNumber: contractId }, { invoice_number: contractId }],
       });
-
-      // Normalized fallback if hyphens or prefixes (DEMO, ALSM) were omitted by bank
-      if (!inv) {
-        const cleanInput = contractId.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-        const allInvoices = await this.invoicesCol.find({}).toArray();
-        inv = allInvoices.find((candidate: any) => {
-          const cleanInv = (candidate.invoiceNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          const cleanCtr = (candidate.contractNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          const strippedInv = cleanInv.replace(/^(DEMO|ALSM)/, '');
-          const strippedCtr = cleanCtr.replace(/^(ALSM)/, '');
-          return (
-            cleanInv === cleanInput ||
-            cleanCtr === cleanInput ||
-            cleanInv.includes(cleanInput) ||
-            cleanInput.includes(cleanInv) ||
-            (cleanInput.length >= 6 && cleanInv.endsWith(cleanInput.slice(-6))) ||
-            (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
-          );
-        }) || null;
-        if (inv) {
-        }
-      }
-
-      if (inv) {
-        if (inv.contractId && Types.ObjectId.isValid(inv.contractId)) {
-          contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(inv.contractId) });
-        } else if (inv.contractNumber) {
-          contract = await this.contractsCol.findOne({ contractNumber: inv.contractNumber });
-        }
+      if (inv?.contractId && Types.ObjectId.isValid(inv.contractId)) {
+        contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(inv.contractId) });
+      } else if (inv?.contractNumber) {
+        contract = await this.contractsCol.findOne({ contractNumber: inv.contractNumber });
       }
     }
     if (!contract) throw new NotFoundException('Contract not found.');
@@ -1904,235 +1884,99 @@ export class EnterpriseContractService {
     });
 
     const isPaid = invoice && invoice.status === 'PAID';
-    if (!isPaid && !options?.force) {
+    const resyncActive = options?.resync && contractState(contract) === 'EFFECTIVE';
+    if (!isPaid && !options?.force && !resyncActive) {
       throw new BadRequestException('Contract invoice must be PAID before Web 3 activation.');
     }
 
-    // Idempotency: If already active & completed, return cleanly without duplicating
-    if (
-      contract.status === 'ACTIVE' &&
-      contract.activationStatus === 'COMPLETED' &&
-      !options?.force
-    ) {
-      return {
-        success: true,
-        alreadyActive: true,
-        contractId: contract._id.toString(),
-        contractNumber: contract.contractNumber,
-        organizationId: contract.organizationId ? contract.organizationId.toString() : null,
-        serviceMode: contract.serviceMode,
-        message: 'Contract and Web 3 workspace are already active and provisioned.',
-      };
+    const state = contractState(contract);
+    if (state === 'TERMINATED' || state === 'EXPIRED' || state === 'SUSPENDED') {
+      throw new ConflictException({
+        code: 'CONTRACT_NOT_ACTIVATABLE',
+        message: 'A suspended, expired or terminated contract cannot be activated.',
+      });
     }
-
     const now = new Date();
     const screensQuota = contract.scope?.screensQuota || 1000;
     const programsQuota = contract.scope?.programsQuota || 500;
     const storageGb = contract.scope?.storageGb || 50;
-    const concurrentJobs = contract.serviceMode === 'WE_CONVERT_FOR_YOU' ? 5 : 2;
-    const teamMembers = 30;
-
-    // 1. Provision / Update Organization in Web 3
-    let orgId = contract.organizationId;
     const customerEmail = contract.customer?.contactEmail || contract.signingProcess?.customerSigner?.email;
+    const id = contract._id;
 
-    // Find customer user to assign ORGANIZATION_OWNER
-    const matchedCustomerUser = customerEmail
-      ? await this.usersCol.findOne({ email: customerEmail.toLowerCase().trim() })
-      : null;
-    const customerUser = matchedCustomerUser?.isEmailVerified === true &&
-      (!contract.customerUserId || String(contract.customerUserId) === String(matchedCustomerUser._id))
-      ? matchedCustomerUser : null;
-
-    if (orgId && Types.ObjectId.isValid(orgId)) {
-      const orgUpdate: any = {
-        $set: {
-          tier: 'ENTERPRISE',
-          serviceMode: contract.serviceMode,
-          status: 'ACTIVE',
-          screensQuota,
-          programsQuota,
-          storageQuotaGb: storageGb,
-          concurrentJobsLimit: concurrentJobs,
-          teamMembersLimit: teamMembers,
-          activeContractNumber: contract.contractNumber,
-          activeContractId: contract._id.toString(),
-          modernizationStatus: 'PROVISIONED',
-          updatedAt: now,
-        },
-      };
-
-      if (customerUser) {
-        const org = await this.orgsCol.findOne({ _id: new Types.ObjectId(orgId) });
-        if (org) {
-          const members = org.members || [];
-          const existingMemberIndex = members.findIndex(
-            (m: any) => String(m.userId) === String(customerUser._id),
-          );
-          if (existingMemberIndex >= 0) {
-            members[existingMemberIndex].role = OrganizationRole.OWNER;
-          } else {
-            members.push({
-              userId: customerUser._id,
-              role: OrganizationRole.OWNER,
-              joinedAt: now,
-            });
+    // Contract, workspace, membership, subscription and managed project change together or not at all.
+    let outcome: (ProvisionResult & { alreadyActive: boolean }) | undefined;
+    try {
+      await this.connection.getClient().withSession((session) =>
+        session.withTransaction(async () => {
+          const current = await this.contractsCol.findOne({ _id: id }, { session });
+          if (!current) throw new NotFoundException('Contract not found.');
+          const alreadyActive = contractState(current, now) === 'EFFECTIVE';
+          if (alreadyActive && !options?.force && !options?.resync) {
+            const workspace = await findContractWorkspace(this.connection.db!, current, session);
+            if (!workspace) throw missingWorkspace();
+            if (workspace.status === 'ACTIVE') {
+              outcome = { organizationId: workspace._id, signer: null, primary: true, managedProjectId: null, alreadyActive };
+              return;
+            }
           }
-          orgUpdate.$set.members = members;
-        }
+          const provisioned = await provisionContractWorkspace(this.connection.db!, session, current, now, {
+            createdBy: Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : actorUserId,
+          });
+          await this.contractsCol.updateOne(
+            { _id: id },
+            {
+              $set: {
+                organizationId: provisioned.organizationId,
+                status: 'ACTIVE',
+                lifecycleStatus: 'COMPLETED',
+                activationStatus: 'COMPLETED',
+                activatedAt: current.activatedAt ?? now,
+                updatedAt: now,
+              },
+              $unset: { activationError: '' },
+              $push: {
+                auditTrail: {
+                  id: randomUUID(),
+                  action: alreadyActive ? 'WORKSPACE_ENTITLEMENT_SYNCHRONIZED' : 'AUTOMATIC_WEB3_ACTIVATION_COMPLETED',
+                  actorUserId,
+                  actorName: 'ALSM Web 3 Activation Engine',
+                  timestamp: now.toISOString(),
+                  details: `Workspace ${provisioned.organizationId} provisioned. Service Mode: ${contract!.serviceMode}. Screen Quota: ${screensQuota}.${options?.reason ? ` Reason: ${options.reason}.` : ''}`,
+                },
+              } as any,
+            },
+            { session },
+          );
+          outcome = { ...provisioned, alreadyActive };
+        }),
+      );
+    } catch (error) {
+      // Payment and signature stay recorded; the contract is shown as awaiting provisioning and retried.
+      const response = error instanceof HttpException ? (error.getResponse() as { code?: string }) : undefined;
+      if (contract.activationStatus !== 'COMPLETED') {
+        await this.contractsCol
+          .updateOne(
+            { _id: id, activationStatus: { $ne: 'COMPLETED' } },
+            { $set: { activationStatus: 'FAILED', activationError: { code: response?.code ?? 'PROVISIONING_FAILED', at: now } } },
+          )
+          .catch(() => undefined);
       }
-
-      await this.orgsCol.updateOne({ _id: new Types.ObjectId(orgId) }, orgUpdate);
-
-      if (customerUser) {
-        await this.usersCol.updateOne(
-          { _id: customerUser._id },
-          {
-            $set: {
-              organizationId: new Types.ObjectId(orgId),
-              role: 'PARTNER',
-              updatedAt: now,
-            },
-            $addToSet: {
-              roles: 'PARTNER',
-            },
-          },
-        );
-      }
-    } else {
-      // Create Organization if none was linked
-      const newOrgId = new Types.ObjectId();
-      orgId = newOrgId;
-      await this.orgsCol.insertOne({
-        _id: newOrgId,
-        name: contract.customer?.companyName || contract.organizationName || 'Enterprise Partner',
-        status: 'ACTIVE',
-        tier: 'ENTERPRISE',
-        serviceMode: contract.serviceMode,
-        screensQuota,
-        programsQuota,
-        storageQuotaGb: storageGb,
-        concurrentJobsLimit: concurrentJobs,
-        teamMembersLimit: teamMembers,
-        activeContractNumber: contract.contractNumber,
-        activeContractId: contract._id.toString(),
-        modernizationStatus: 'PROVISIONED',
-        members: customerUser
-          ? [{ userId: customerUser._id, role: OrganizationRole.OWNER, joinedAt: now }]
-          : [],
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      if (customerUser) {
-        await this.usersCol.updateOne(
-          { _id: customerUser._id },
-          {
-            $set: {
-              organizationId: newOrgId,
-              role: 'PARTNER',
-              updatedAt: now,
-            },
-            $addToSet: {
-              roles: 'PARTNER',
-            },
-          },
-        );
-      }
+      throw error;
     }
-
-    // 2. Provision / Update Subscription (ACTIVE)
-    const inOneYear = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
-    const endDate = contract.endDate ? new Date(contract.endDate) : inOneYear;
-
-    await this.subscriptionsCol.updateOne(
-      {
-        $or: [
-          { contractId: contract._id.toString() },
-          { organizationId: orgId },
-        ],
-      },
-      {
-        $set: {
-          organizationId: orgId,
-          contractId: contract._id.toString(),
-          contractNumber: contract.contractNumber,
-          tier: 'ENTERPRISE',
-          status: 'ACTIVE',
-          screensLimit: screensQuota,
-          projectsLimit: 20,
-          storageLimitGb: storageGb,
-          startDate: now,
-          currentPeriodEnd: endDate,
-          serviceMode: contract.serviceMode,
-          updatedAt: now,
-        },
-        $setOnInsert: {
-          _id: new Types.ObjectId(),
-          createdAt: now,
-        },
-      },
-      { upsert: true },
-    );
-
-    // 3. If WE_CONVERT_FOR_YOU or HYBRID, provision Managed Modernization Project in Web 2
-    let createdProjectId: string | null = null;
-    if (contract.serviceMode === 'WE_CONVERT_FOR_YOU' || contract.serviceMode === 'HYBRID') {
-      const existingProject = await this.projectsCol.findOne({
+    const orgId = outcome!.organizationId;
+    const createdProjectId = outcome!.managedProjectId;
+    if (outcome!.alreadyActive) {
+      return {
+        success: true,
+        alreadyActive: true,
+        contractId: id.toString(),
         contractNumber: contract.contractNumber,
-      });
-
-      if (!existingProject) {
-        const newProjId = new Types.ObjectId();
-        createdProjectId = newProjId.toString();
-
-        await this.projectsCol.insertOne({
-          _id: newProjId,
-          name: `${contract.customer?.companyName || contract.organizationName || 'Enterprise'} — Modernization Program`,
-          description: `Turnkey enterprise modernization program governed by contract ${contract.contractNumber}.`,
-          organizationId: orgId,
-          contractNumber: contract.contractNumber,
-          contractId: contract._id.toString(),
-          serviceMode: contract.serviceMode,
-          conversionType: 'BMS_DSPF_TO_FRONTEND',
-          status: 'ACTIVE',
-          screensCount: screensQuota,
-          milestones: contract.milestones || [],
-          createdBy: contract.createdByUserId || (Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : actorUserId),
-          createdAt: now,
-          updatedAt: now,
-        });
-      } else {
-        createdProjectId = existingProject._id.toString();
-      }
+        organizationId: orgId.toString(),
+        serviceMode: contract.serviceMode,
+        managedProjectId: createdProjectId,
+        message: 'Contract and Web 3 workspace are already active and provisioned.',
+      };
     }
-
-    // 4. Update Contract status to ACTIVE / COMPLETED
-    const auditEntry = {
-      id: randomUUID(),
-      action: 'AUTOMATIC_WEB3_ACTIVATION_COMPLETED',
-      actorUserId,
-      actorName: 'ALSM Web 3 Activation Engine',
-      timestamp: now.toISOString(),
-      details: `Electronic Contract fulfilled. Web 3 Partner Portal activated for ${contract.customer?.companyName || contract.organizationName
-        }. Service Mode: ${contract.serviceMode}. Screen Quota: ${screensQuota}. ${options?.reason ? `Reason: ${options.reason}.` : ''
-        }`,
-    };
-
-    await this.contractsCol.updateOne(
-      { _id: contract._id },
-      {
-        $set: {
-          organizationId: orgId,
-          status: 'ACTIVE',
-          lifecycleStatus: 'COMPLETED',
-          activationStatus: 'COMPLETED',
-          activatedAt: now,
-          updatedAt: now,
-        },
-        $push: { auditTrail: auditEntry } as any,
-      },
-    );
 
     try {
       await syncSignedContractToCrmLead(this.connection.db, {
@@ -2623,8 +2467,8 @@ export class EnterpriseContractService {
       if (!inv) {
         const cleanInput = contractId.replace(/[^A-Z0-9]/gi, '').toUpperCase();
         const allInvoices = await this.invoicesCol.find({}).toArray();
-        inv =
-          allInvoices.find((candidate: any) => {
+        // A partial bank reference is only usable when it identifies exactly one invoice.
+        const candidates = allInvoices.filter((candidate: any) => {
             const cleanInv = (candidate.invoiceNumber || '')
               .replace(/[^A-Z0-9]/gi, '')
               .toUpperCase();
@@ -2638,9 +2482,8 @@ export class EnterpriseContractService {
               cleanCtr === cleanInput ||
               (strippedInv.length >= 6 && cleanInput.includes(strippedInv))
             );
-          }) || null;
-        if (inv) {
-        }
+          });
+        inv = candidates.length === 1 ? candidates[0] : null;
       }
 
       if (inv) {
@@ -2857,6 +2700,7 @@ export class EnterpriseContractService {
 
     // Idempotency check: prevent duplicate payment confirmations and duplicate quota provisioning
     if (contract.paymentStatus === 'Payment Verified' && (contract.status === 'Active' || contract.status === 'ACTIVE') && contract.activationStatus === 'COMPLETED') {
+      if (!(await findContractWorkspace(this.connection.db!, contract))) throw missingWorkspace();
       return {
         success: true,
         alreadyConfirmed: true,
@@ -2872,7 +2716,7 @@ export class EnterpriseContractService {
       actorUserId: adminUserId,
       actorName: 'Admin / Finance Officer',
       timestamp: now.toISOString(),
-      details: `Payment verified and confirmed by Admin. Note: ${dto?.note || 'Bank transfer verified against statement'}. Web 3 Partner Portal activated and provisioned.`,
+      details: `Payment verified and confirmed by Admin. Note: ${dto?.note || 'Bank transfer verified against statement'}.`,
     };
 
     await this.invoicesCol.updateOne(
@@ -2882,7 +2726,7 @@ export class EnterpriseContractService {
       {
         $set: {
           status: 'PAID',
-          paidAt: now,
+          paidAt: invoice.paidAt ?? now,
           verifiedBy: adminUserId,
           updatedAt: now,
         },
@@ -2902,10 +2746,8 @@ export class EnterpriseContractService {
       { _id: contract._id },
       {
         $set: {
-          status: 'Active',
           paymentStatus: 'Payment Verified',
           lifecycleStatus: 'COMPLETED',
-          activationStatus: 'COMPLETED',
           'signingProcess.customerSigningStatus': 'SIGNED',
           'signingProcess.customerSigner': customerSigner,
           'signingStatus.customer': true,
@@ -3237,6 +3079,64 @@ export class EnterpriseContractService {
     return newInvoice;
   }
 
+  /** Carries a changed term or quota over to the workspace. The contract change itself is already saved. */
+  private async syncActiveWorkspace(contractId: Types.ObjectId, reason: string) {
+    const contract = await this.contractsCol.findOne({ _id: contractId });
+    if (!contract || contractState(contract) !== 'EFFECTIVE') return;
+    await this.activateContractAndProvisionWeb3(String(contractId), 'SYSTEM_PROVISIONING', { resync: true, reason }).catch(
+      (error: Error) => this.logger.error(`Workspace of contract ${contractId} was not synchronized: ${error.message}`),
+    );
+  }
+
+  /**
+   * Finishes activations interrupted between payment and provisioning, and workspaces left behind by an
+   * active contract. Only contracts whose own workspace exists and already has the signer as a member are
+   * touched; anything else needs a person (see scripts/contract-integrity-audit.cjs).
+   */
+  @Cron('30 */10 * * * *')
+  async recoverContractActivations(): Promise<{ recovered: number; failed: number }> {
+    const result = { recovered: 0, failed: 0 };
+    if (this.recovering || !this.connection.db) return result;
+    this.recovering = true;
+    try {
+      const paid = { paymentStatus: 'Payment Verified', 'signingProcess.customerSigningStatus': 'SIGNED' };
+      const contracts = await this.contractsCol
+        .find({
+          billingTerms: { $exists: false },
+          status: { $nin: ['TERMINATED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'SUSPENDED', 'INACTIVE'] },
+          $or: [{ ...paid, activationStatus: { $ne: 'COMPLETED' } }, { status: 'ACTIVE', activationStatus: 'COMPLETED' }],
+        })
+        .sort({ updatedAt: -1 })
+        .limit(200)
+        .toArray();
+      for (const contract of contracts) {
+        const state = contractState(contract);
+        if (state !== 'EFFECTIVE' && state !== 'PENDING_ACTIVATION') continue;
+        if (!Types.ObjectId.isValid(String(contract.organizationId ?? ''))) continue;
+        const workspace = await this.orgsCol.findOne({ _id: new Types.ObjectId(String(contract.organizationId)) });
+        if (!workspace || workspace.status === 'SUSPENDED') continue;
+        if (state === 'EFFECTIVE' && workspace.status !== 'TRIAL') continue;
+        const signerId = contract.signingProcess?.customerSigner?.authenticatedUserId;
+        if (!signerId || !(workspace.members ?? []).some((member: any) => String(member.userId) === String(signerId))) continue;
+        const invoice = await this.invoicesCol.findOne({ contractId: String(contract._id), status: 'PAID' });
+        if (!invoice) continue;
+        try {
+          await this.activateContractAndProvisionWeb3(String(contract._id), 'SYSTEM_RECOVERY', {
+            resync: true,
+            reason: 'Interrupted activation recovered',
+          });
+          result.recovered++;
+        } catch {
+          result.failed++;
+          this.logger.error(`Activation recovery failed for contract ${contract._id}`);
+        }
+      }
+    } finally {
+      this.recovering = false;
+    }
+    return result;
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
   // 14. RETRY PROVISIONING (ADMIN WEB 2)
   // ─────────────────────────────────────────────────────────────────────────────
@@ -3247,7 +3147,7 @@ export class EnterpriseContractService {
   ) {
     await this.requirePaymentConfirmationPermission(actorUserId);
     return this.activateContractAndProvisionWeb3(contractId, actorUserId, {
-      force: true,
+      resync: true,
       reason: 'Admin manual retry provisioning',
     });
   }
@@ -3314,6 +3214,7 @@ export class EnterpriseContractService {
         } as any,
       },
     );
+    await this.syncActiveWorkspace(contract._id, 'Contract amended');
 
     return this.getContractDetail(contractId);
   }
@@ -3332,6 +3233,9 @@ export class EnterpriseContractService {
     });
     if (!contract) throw new NotFoundException('Contract not found.');
     if (contract.billingTerms) throw new BadRequestException('Scheduled contracts must be renewed through a new signed agreement.');
+    if (contractState(contract) === 'TERMINATED') {
+      throw new BadRequestException('A terminated contract cannot be renewed. Create a new contract instead.');
+    }
 
     const now = new Date();
     const currentEnd = new Date(contract.endDate || now);
@@ -3361,7 +3265,10 @@ export class EnterpriseContractService {
       {
         $set: {
           endDate: newEndDate,
-          status: 'ACTIVE',
+          // Renewing extends the term; it neither activates an unpaid contract nor lifts a suspension.
+          ...(contract.activationStatus === 'COMPLETED' && contractState(contract) !== 'SUSPENDED'
+            ? { status: 'ACTIVE' }
+            : {}),
           updatedAt: now,
         },
         $push: {
@@ -3370,6 +3277,7 @@ export class EnterpriseContractService {
         } as any,
       },
     );
+    await this.syncActiveWorkspace(contract._id, 'Contract renewed');
 
     return this.getContractDetail(contractId);
   }
@@ -3398,46 +3306,25 @@ export class EnterpriseContractService {
       details: `Contract terminated on ${dto.effectiveTerminationDate}. Reason: ${dto.reason}`,
     };
 
-    await this.contractsCol.updateOne(
-      { _id: contract._id },
-      {
-        $set: {
-          status: 'TERMINATED',
-          lifecycleStatus: 'TERMINATED',
-          terminationReason: dto.reason,
-          terminatedAt: now,
-          updatedAt: now,
-        },
-        $push: { auditTrail: auditEntry } as any,
-      },
+    await this.connection.getClient().withSession((session) =>
+      session.withTransaction(async () => {
+        await this.contractsCol.updateOne(
+          { _id: contract._id },
+          {
+            $set: {
+              status: 'TERMINATED',
+              lifecycleStatus: 'TERMINATED',
+              terminationReason: dto.reason,
+              terminatedAt: now,
+              updatedAt: now,
+            },
+            $push: { auditTrail: auditEntry } as any,
+          },
+          { session },
+        );
+        await releaseContractWorkspace(this.connection.db!, session, contract, now);
+      }),
     );
-
-    if (contract.billingTerms) {
-      await this.subscriptionsCol.updateMany({ contractId: contract._id.toString() }, {
-        $set: { status: 'CANCELLED', updatedAt: now },
-      });
-    } else if (contract.organizationId && Types.ObjectId.isValid(contract.organizationId)) {
-      await this.orgsCol.updateOne(
-        {
-          _id: new Types.ObjectId(contract.organizationId),
-          $or: [
-            { activeContractId: contract._id.toString() },
-            { activeContractNumber: contract.contractNumber },
-          ],
-        },
-        {
-          $set: {
-            contractStatus: 'TERMINATED',
-            modernizationStatus: 'TERMINATED',
-            updatedAt: now,
-          },
-          $unset: {
-            activeContractId: 1,
-            activeContractNumber: 1,
-          },
-        },
-      );
-    }
 
     const notifications = this.getNotificationsService();
     if (notifications) {
@@ -3957,6 +3844,14 @@ export class EnterpriseContractService {
       return { contractStatus: 'Completed', paymentStatus: 'Payment Verified' };
     }
 
+    // 2b. No longer in force: having been paid or activated once does not make it active.
+    const state = contractState(doc);
+    if (state === 'TERMINATED') return { contractStatus: 'Terminated', paymentStatus: doc.paymentStatus || 'Not Required' };
+    if (state === 'SUSPENDED') return { contractStatus: 'Suspended', paymentStatus: doc.paymentStatus || 'Not Required' };
+    if (state === 'EXPIRED' && (doc.activationStatus === 'COMPLETED' || rawStatus.toUpperCase() === 'EXPIRED')) {
+      return { contractStatus: 'Expired', paymentStatus: doc.paymentStatus || 'Not Required' };
+    }
+
     // 3. Active / Payment Verified
     if (
       rawStatus === 'Active' ||
@@ -4120,16 +4015,27 @@ export class EnterpriseContractService {
       summary.contractStatus === 'Completed' ||
       doc.activationStatus === 'COMPLETED';
 
+    // Paid is not the same as provisioned: the portal is ready only once the workspace was activated.
+    const isProvisioned = contractState(doc) === 'EFFECTIVE';
     const web3Activation = {
-      isActivated: isPaymentVerified,
-      status: isPaymentVerified ? 'ACTIVE' : 'LOCKED',
-      activationStatus: isPaymentVerified ? 'COMPLETED' : 'PENDING_PAYMENT_VERIFICATION',
+      isActivated: isProvisioned,
+      status: isProvisioned ? 'ACTIVE' : 'LOCKED',
+      activationStatus: isProvisioned
+        ? 'COMPLETED'
+        : isPaymentVerified
+          ? doc.activationStatus === 'FAILED'
+            ? 'PROVISIONING_FAILED'
+            : 'PENDING_PROVISIONING'
+          : 'PENDING_PAYMENT_VERIFICATION',
+      errorCode: isProvisioned ? null : (doc.activationError?.code ?? null),
       web3PortalUrl: process.env.WEB3_URL || 'http://localhost:3003',
       organizationId: doc.organizationId ? doc.organizationId.toString() : null,
-      activatedAt: isPaymentVerified ? doc.updatedAt || new Date() : null,
-      message: isPaymentVerified
+      activatedAt: isProvisioned ? doc.activatedAt || doc.updatedAt || null : null,
+      message: isProvisioned
         ? 'Partner Portal Web 3 access is active and provisioned.'
-        : 'Partner Portal Web 3 access is locked. It will be activated once payment is confirmed and verified by Admin.',
+        : isPaymentVerified
+          ? 'Payment is confirmed. The workspace has not been provisioned for this contract yet; ALSM support has to complete it.'
+          : 'Partner Portal Web 3 access is locked. It will be activated once payment is confirmed and verified by Admin.',
     };
 
     let paymentConfirmationStatus = 'Pending Payment';

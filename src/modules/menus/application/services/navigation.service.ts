@@ -14,6 +14,7 @@ import {
   VALID_CAPABILITY_KEYS,
   isValidCapability,
 } from '../../domain/capabilities.constants';
+import { selectContract, tenantFilter, workspaceServiceMode } from '../../../crm/domain/contract-entitlement';
 
 export interface NavNode {
   id: string;
@@ -47,11 +48,21 @@ export interface AuthoritativeContractContext {
   organizationId: string | null;
   organizationName: string;
   serviceMode: 'SELF_SERVICE' | 'WE_CONVERT_FOR_YOU' | 'HYBRID';
-  contractType?: 'SELF_SERVICE' | 'WE_CONVERT_FOR_YOU';
+  contractType?: AuthoritativeContractContext['serviceMode'];
   contractStatus: 'ACTIVE' | 'SUSPENDED' | 'EXPIRED' | 'TRIAL' | 'NONE';
   contractNumber: string | null;
   role: string;
   permissions: string[];
+}
+
+function portalServiceMode(contract: {
+  serviceMode?: string;
+  contractType?: string;
+}): AuthoritativeContractContext['serviceMode'] {
+  const mode = String(contract.serviceMode || contract.contractType || '').toUpperCase();
+  if (mode === 'HYBRID') return 'HYBRID';
+  const managed = /WE_CONVERT|MANAGED|TURNKEY/.test(mode) || mode === 'TYPE_2';
+  return managed && !mode.includes('SELF_SERVICE') ? 'WE_CONVERT_FOR_YOU' : 'SELF_SERVICE';
 }
 
 @Injectable()
@@ -205,7 +216,7 @@ export class NavigationService {
 
     let orgId: string | null = null;
     let orgName = 'Enterprise Organization';
-    let serviceMode: 'SELF_SERVICE' | 'WE_CONVERT_FOR_YOU' = 'SELF_SERVICE';
+    let serviceMode: AuthoritativeContractContext['serviceMode'] = 'SELF_SERVICE';
     let contractStatus: 'ACTIVE' | 'SUSPENDED' | 'EXPIRED' | 'TRIAL' | 'NONE' = 'ACTIVE';
     let contractNumber: string | null = null;
     let detectedRole = userRoles[0] || 'MEMBER';
@@ -264,154 +275,50 @@ export class NavigationService {
           }
         }
 
-        const contractsCol = this.connection.db.collection('contracts');
-        const contractOrConditions: any[] = [];
-        if (email) {
-          contractOrConditions.push({ 'customer.contactEmail': email });
-          contractOrConditions.push({ 'signingProcess.customerSigner.email': email });
-        }
-        if (userObjId) {
-          contractOrConditions.push({ customerUserId: userObjId });
-          contractOrConditions.push({ createdByUserId: userObjId });
-          contractOrConditions.push({ customerUserId: userId });
-          contractOrConditions.push({ createdByUserId: userId });
-        }
-        if (userOrgId) {
-          if (Types.ObjectId.isValid(userOrgId)) {
-            contractOrConditions.push({ organizationId: new Types.ObjectId(userOrgId) });
-          }
-          contractOrConditions.push({ organizationId: userOrgId.toString() });
-        }
-        if (org) {
-          if (org._id) {
-            contractOrConditions.push({ organizationId: org._id });
-            contractOrConditions.push({ organizationId: org._id.toString() });
-          }
-          if (org.name) {
-            contractOrConditions.push({ 'customer.companyName': org.name });
-          }
-        }
+        // The workspace's own contracts decide the entitlement. Without a workspace, a contract is
+        // only shown to the person recorded as its customer or verified signer.
+        const workspaceId = orgId ?? (userOrgId ? String(userOrgId) : null);
+        const personIds = [userId, ...(userObjId ? [userObjId] : [])];
+        const contractFilter: Record<string, unknown> = workspaceId
+          ? tenantFilter(workspaceId)
+          : {
+              $or: [
+                { customerUserId: { $in: personIds } },
+                { 'signingProcess.customerSigner.authenticatedUserId': { $in: personIds } },
+              ],
+            };
+        const rawCursor: any = this.connection.db.collection('contracts').find(contractFilter, {
+          projection: {
+            status: 1,
+            lifecycleStatus: 1,
+            activationStatus: 1,
+            activatedAt: 1,
+            serviceMode: 1,
+            contractType: 1,
+            contractNumber: 1,
+            endDate: 1,
+            'customer.companyName': 1,
+            organizationId: 1,
+            createdAt: 1,
+          },
+        });
+        const sortedCursor =
+          typeof rawCursor.sort === 'function' ? rawCursor.sort({ createdAt: -1 }) : rawCursor;
+        const { contract, state } = selectContract(await sortedCursor.toArray(), org);
 
-        let contracts: any[] = [];
-        if (contractOrConditions.length > 0) {
-          const rawCursor: any = contractsCol.find(
-            { $or: contractOrConditions },
-            {
-              projection: {
-                status: 1,
-                lifecycleStatus: 1,
-                activationStatus: 1,
-                paymentStatus: 1,
-                serviceMode: 1,
-                contractType: 1,
-                contractNumber: 1,
-                endDate: 1,
-                'customer.contactEmail': 1,
-                'customer.companyName': 1,
-                'signingProcess.customerSigner.email': 1,
-                customerUserId: 1,
-                createdByUserId: 1,
-                organizationId: 1,
-                organizationName: 1,
-                createdAt: 1,
-              },
-            },
-          );
-          const sortedCursor = typeof rawCursor.sort === 'function' ? rawCursor.sort({ createdAt: -1 }) : rawCursor;
-          const limitedCursor = typeof sortedCursor.limit === 'function' ? sortedCursor.limit(20) : sortedCursor;
-          contracts = await limitedCursor.toArray();
-        }
-
-        contracts.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-
-        const activeContracts = contracts.filter(
-          (c) =>
-            c.status === 'ACTIVE' ||
-            c.status === 'Active' ||
-            c.activationStatus === 'COMPLETED' ||
-            c.paymentStatus === 'PAID' ||
-            c.paymentStatus === 'Payment Verified',
-        );
-
-        // Prioritize contract specifically assigned to or signed by this user
-        const userSpecificActive = activeContracts.find(
-          (c) =>
-            (email && (
-              c.customer?.contactEmail?.toLowerCase() === email ||
-              c.signingProcess?.customerSigner?.email?.toLowerCase() === email
-            )) ||
-            (userObjId && (
-              String(c.customerUserId) === String(userObjId) ||
-              String(c.createdByUserId) === String(userObjId)
-            ))
-        );
-
-        const primaryContract = userSpecificActive || activeContracts[0];
-
-        if (primaryContract) {
-          const rawMode = (primaryContract.serviceMode || primaryContract.contractType || '').toUpperCase();
-          const isWeConvert =
-            rawMode.includes('WE_CONVERT') ||
-            rawMode.includes('MANAGED') ||
-            rawMode.includes('TURNKEY') ||
-            rawMode === 'TYPE_2';
-          const isSelfService =
-            rawMode.includes('SELF_SERVICE') ||
-            rawMode.includes('PLATFORM') ||
-            rawMode === 'TYPE_1';
-
-          if (isWeConvert && !isSelfService) {
-            serviceMode = 'WE_CONVERT_FOR_YOU';
-          } else {
-            serviceMode = 'SELF_SERVICE';
-          }
-          contractStatus = (primaryContract.status as any) || 'ACTIVE';
-          contractNumber = primaryContract.contractNumber || null;
-          if (primaryContract.organizationId && !orgId) {
-            orgId = primaryContract.organizationId.toString();
-          }
-          if (primaryContract.customer?.companyName && orgName === 'Enterprise Organization') {
-            orgName = primaryContract.customer.companyName;
-          }
-        } else if (contracts.length > 0) {
-          const suspended = contracts.find(
-            (c) => c.status === 'SUSPENDED' || c.lifecycleStatus === 'SUSPENDED',
-          );
-          const expired = contracts.find(
-            (c) =>
-              c.status === 'EXPIRED' ||
-              (c.endDate && new Date(c.endDate) < new Date()),
-          );
-          const candidate = suspended || expired || contracts[0];
-          const rawMode = (candidate.serviceMode || candidate.contractType || '').toUpperCase();
-          const isWeConvert =
-            rawMode.includes('WE_CONVERT') ||
-            rawMode.includes('MANAGED') ||
-            rawMode.includes('TURNKEY') ||
-            rawMode === 'TYPE_2';
-          const isSelfService =
-            rawMode.includes('SELF_SERVICE') ||
-            rawMode.includes('PLATFORM') ||
-            rawMode === 'TYPE_1';
-
-          if (isWeConvert && !isSelfService) {
-            serviceMode = 'WE_CONVERT_FOR_YOU';
-          } else {
-            serviceMode = 'SELF_SERVICE';
-          }
-          if (suspended) {
-            contractStatus = 'SUSPENDED';
-            contractNumber = suspended.contractNumber || null;
-          } else if (expired) {
-            contractStatus = 'EXPIRED';
-            contractNumber = expired.contractNumber || null;
+        if (contract && state !== 'PENDING_ACTIVATION') {
+          serviceMode = portalServiceMode(contract);
+          // A terminated contract leaves the same read-only access as an expired one.
+          contractStatus =
+            state === 'EFFECTIVE' ? 'ACTIVE' : state === 'SUSPENDED' ? 'SUSPENDED' : 'EXPIRED';
+          contractNumber = contract.contractNumber || null;
+          if (contract.organizationId && !orgId) orgId = contract.organizationId.toString();
+          if (contract.customer?.companyName && orgName === 'Enterprise Organization') {
+            orgName = contract.customer.companyName;
           }
         } else if (org) {
-          if (org.serviceMode === 'ALSM_MANAGED' || org.serviceMode === 'WE_CONVERT_FOR_YOU') {
-            serviceMode = 'WE_CONVERT_FOR_YOU';
-          } else {
-            serviceMode = 'SELF_SERVICE';
-          }
+          serviceMode =
+            workspaceServiceMode(org.serviceMode) === 'ALSM_MANAGED' ? 'WE_CONVERT_FOR_YOU' : 'SELF_SERVICE';
           contractStatus = org.status === 'ACTIVE' ? 'ACTIVE' : 'TRIAL';
         }
       } catch {
@@ -818,11 +725,12 @@ export class NavigationService {
           const contractsCol = this.connection.db.collection('contracts');
           const contractDoc = await contractsCol.findOne(
             { contractNumber: contractContext.contractNumber },
-            { projection: { endDate: 1, screenLimit: 1, conversionsLimit: 1 } },
+            { projection: { endDate: 1, screenLimit: 1, 'scope.screensQuota': 1, conversionsLimit: 1 } },
           );
           if (contractDoc) {
             if (contractDoc.endDate) validUntil = new Date(contractDoc.endDate).toISOString();
-            if (contractDoc.screenLimit) screensLimit = contractDoc.screenLimit;
+            const contractScreens = contractDoc.scope?.screensQuota ?? contractDoc.screenLimit;
+            if (contractScreens) screensLimit = contractScreens;
             if (contractDoc.conversionsLimit) conversionsMonthlyLimit = contractDoc.conversionsLimit;
           }
         }
@@ -830,7 +738,7 @@ export class NavigationService {
         const projectsCol = this.connection.db.collection('projects');
         const projectQuery: any = {};
         if (contractContext.organizationId) {
-          projectQuery.organizationId = contractContext.organizationId;
+          Object.assign(projectQuery, tenantFilter(contractContext.organizationId));
         } else {
           projectQuery.ownerId = userId;
         }

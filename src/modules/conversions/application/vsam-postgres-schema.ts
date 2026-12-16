@@ -13,7 +13,8 @@ export interface VsamTableMapping {
   ddNames: string[];
   recordHints: string[];
   cobolCopybook: string;
-  primaryKey: string;
+  primaryKeyColumns: string[];
+  keyRoute?: string;
   indexes: { name: string; columns: string[] }[];
   apiPath: string;
   entityPath: string;
@@ -47,7 +48,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['ACCTFILE'],
     recordHints: ['AccountRecord', 'FdAcctfileRec'],
     cobolCopybook: 'CVACT01Y',
-    primaryKey: 'acct_id',
+    primaryKeyColumns: ['acct_id'],
     indexes: [
       { name: 'idx_accounts_active_status', columns: ['active_status'] },
       { name: 'idx_accounts_group_id', columns: ['group_id'] },
@@ -78,7 +79,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['CUSTFILE'],
     recordHints: ['CustomerRecord', 'FdCustfileRec'],
     cobolCopybook: 'CVCUS01Y',
-    primaryKey: 'cust_id',
+    primaryKeyColumns: ['cust_id'],
     indexes: [
       { name: 'idx_customers_last_name', columns: ['last_name'] },
       { name: 'idx_customers_ssn', columns: ['ssn'] },
@@ -115,7 +116,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['CARDFILE'],
     recordHints: ['CardRecord', 'FdCardfileRec'],
     cobolCopybook: 'CVACT02Y',
-    primaryKey: 'card_num',
+    primaryKeyColumns: ['card_num'],
     indexes: [{ name: 'idx_credit_cards_acct_id', columns: ['acct_id'] }],
     apiPath: '/api/credit-cards',
     entityPath: 'jp/co/alsm/entity/CreditCardEntity.java',
@@ -137,7 +138,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['XREFFILE', 'CARDXREF'],
     recordHints: ['CardXrefRecord', 'FdXreffileRec'],
     cobolCopybook: 'CVACT03Y',
-    primaryKey: 'card_num',
+    primaryKeyColumns: ['card_num'],
     indexes: [
       { name: 'idx_card_xref_cust_id', columns: ['cust_id'] },
       { name: 'idx_card_xref_acct_id', columns: ['acct_id'] },
@@ -158,7 +159,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['DALYTRAN', 'TRANSACT', 'TRANFILE', 'TRNXFILE'],
     recordHints: ['TranRecord', 'DalytranRecord', 'FdTranfileRec'],
     cobolCopybook: 'CVTRA05Y / CVTRA06Y',
-    primaryKey: 'tran_id',
+    primaryKeyColumns: ['tran_id'],
     indexes: [
       { name: 'idx_daily_transactions_card_num', columns: ['card_num'] },
       { name: 'idx_daily_transactions_type_cat', columns: ['tran_type_cd', 'tran_cat_cd'] },
@@ -190,7 +191,8 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['DISCGRP'],
     recordHints: ['DisGroupRecord', 'FdDiscgrpRec'],
     cobolCopybook: 'CVTRA02Y',
-    primaryKey: 'acct_group_id',
+    primaryKeyColumns: ['acct_group_id', 'tran_type_cd', 'tran_cat_cd'],
+    keyRoute: '{acctGroupId}/{tranTypeCd}/{tranCatCd}',
     indexes: [{ name: 'idx_disclosure_groups_type_cat', columns: ['tran_type_cd', 'tran_cat_cd'] }],
     apiPath: '/api/disclosure-groups',
     entityPath: 'jp/co/alsm/entity/DisclosureGroupEntity.java',
@@ -202,7 +204,6 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
       { name: 'tran_cat_cd', sqlType: 'INTEGER' },
       { name: 'interest_rate', sqlType: 'NUMERIC(19, 2)' },
     ],
-    notes: 'Original COBOL VSAM key combines (acct_group_id, tran_type_cd, tran_cat_cd); generated entity uses acct_group_id as single @Id.',
   },
   {
     id: 'transaction_category_balances',
@@ -210,7 +211,8 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['TCATBALF'],
     recordHints: ['TranCatBalRecord', 'FdTranCatBalRecord'],
     cobolCopybook: 'CVTRA01Y',
-    primaryKey: 'acct_id',
+    primaryKeyColumns: ['acct_id', 'tran_type_cd', 'tran_cat_cd'],
+    keyRoute: '{acctId}/{tranTypeCd}/{tranCatCd}',
     indexes: [{ name: 'idx_tran_cat_bal_type_cat', columns: ['tran_type_cd', 'tran_cat_cd'] }],
     apiPath: '/api/transaction-category-balances',
     entityPath: 'jp/co/alsm/entity/TransactionCategoryBalanceEntity.java',
@@ -222,7 +224,6 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
       { name: 'tran_cat_cd', sqlType: 'INTEGER' },
       { name: 'tran_cat_bal', sqlType: 'NUMERIC(19, 2)' },
     ],
-    notes: 'Original COBOL VSAM key combines (acct_id, tran_type_cd, tran_cat_cd); generated entity uses acct_id as single @Id.',
   },
   {
     id: 'transaction_categories',
@@ -230,7 +231,8 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['TRANCATG'],
     recordHints: ['TranCatRecord', 'FdTranCatRecord'],
     cobolCopybook: 'CVTRA04Y',
-    primaryKey: 'tran_type_cd',
+    primaryKeyColumns: ['tran_type_cd', 'tran_cat_cd'],
+    keyRoute: '{tranTypeCd}/{tranCatCd}',
     indexes: [],
     apiPath: '/api/transaction-categories',
     entityPath: 'jp/co/alsm/entity/TransactionCategoryEntity.java',
@@ -241,7 +243,6 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
       { name: 'tran_cat_cd', sqlType: 'INTEGER' },
       { name: 'tran_cat_desc', sqlType: 'VARCHAR(255)' },
     ],
-    notes: 'Original COBOL VSAM key combines (tran_type_cd, tran_cat_cd); generated entity uses tran_type_cd as single @Id.',
   },
   {
     id: 'transaction_types',
@@ -249,7 +250,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['TRANTYPE'],
     recordHints: ['TranTypeRecord', 'FdTranTypeRecord'],
     cobolCopybook: 'CVTRA03Y',
-    primaryKey: 'tran_type_cd',
+    primaryKeyColumns: ['tran_type_cd'],
     indexes: [],
     apiPath: '/api/transaction-types',
     entityPath: 'jp/co/alsm/entity/TransactionTypeEntity.java',
@@ -266,7 +267,7 @@ export const SUPPORTED_VSAM_MAPPINGS: VsamTableMapping[] = [
     ddNames: ['USRSEC', 'SECFILE'],
     recordHints: ['SecUserData', 'SecUserRecord'],
     cobolCopybook: 'CSUSR01Y',
-    primaryKey: 'user_id',
+    primaryKeyColumns: ['user_id'],
     indexes: [],
     apiPath: '/api/system-users',
     entityPath: 'jp/co/alsm/entity/SystemUserEntity.java',
@@ -545,11 +546,11 @@ export function vsamDomainSchemaSql(tables: VsamTableMapping[]): string {
   for (const table of tables) {
     const colLines = table.columns.map((col) => {
       const parts = [`  ${col.name} ${col.sqlType}`];
-      if (col.nullable === false) parts.push('NOT NULL');
+      if (col.nullable === false || table.primaryKeyColumns.includes(col.name)) parts.push('NOT NULL');
       if (col.defaultExpr) parts.push(`DEFAULT ${col.defaultExpr}`);
       return parts.join(' ');
     });
-    colLines.push(`  CONSTRAINT pk_${table.tableName} PRIMARY KEY (${table.primaryKey})`);
+    colLines.push(`  CONSTRAINT pk_${table.tableName} PRIMARY KEY (${table.primaryKeyColumns.join(', ')})`);
 
     statements.push(`-- Source DD(s): ${table.ddNames.join(', ')} (Copybook: ${table.cobolCopybook})`);
     statements.push(`CREATE TABLE IF NOT EXISTS ${table.tableName} (`);
@@ -610,7 +611,7 @@ export function buildMigrationReport(
     lines.push('| --- | --- | --- | --- | --- | --- |');
     for (const t of analysis.mappedTables) {
       const idxs = t.indexes.length ? t.indexes.map((i) => `\`${i.name}\``).join(', ') : 'none';
-      lines.push(`| \`${t.tableName}\` | ${t.ddNames.map((d) => `\`${d}\``).join(', ')} | \`${t.cobolCopybook}\` | \`${t.primaryKey}\` | ${idxs} | \`${t.apiPath}\` |`);
+      lines.push(`| \`${t.tableName}\` | ${t.ddNames.map((d) => `\`${d}\``).join(', ')} | \`${t.cobolCopybook}\` | \`${t.primaryKeyColumns.join(', ')}\` | ${idxs} | \`${t.apiPath}\` |`);
     }
 
     lines.push('', '### Column Data Types', '');
@@ -686,12 +687,12 @@ export function buildApiDocumentation(
     for (const table of mappedTables) {
       lines.push(`### \`${table.tableName}\` (\`${table.apiPath}\`)`);
       lines.push(`- \`GET ${table.apiPath}\` — List all records`);
-      lines.push(`- \`GET ${table.apiPath}/{id}\` — Get record by primary key (\`${table.primaryKey}\`)`);
+      lines.push(`- \`GET ${table.apiPath}/${table.keyRoute ?? '{id}'}\` — Get record by primary key (\`${table.primaryKeyColumns.join(', ')}\`)`);
       lines.push(`- \`GET ${table.apiPath}/count\` — Get total record count`);
       lines.push(`- \`POST ${table.apiPath}\` — Create record`);
       if (table.tableName !== 'accounts') {
-        lines.push(`- \`PUT ${table.apiPath}/{id}\` — Update record`);
-        lines.push(`- \`DELETE ${table.apiPath}/{id}\` — Delete record`);
+        lines.push(`- \`PUT ${table.apiPath}/${table.keyRoute ?? '{id}'}\` — Update record`);
+        lines.push(`- \`DELETE ${table.apiPath}/${table.keyRoute ?? '{id}'}\` — Delete record`);
       }
       lines.push('');
     }
