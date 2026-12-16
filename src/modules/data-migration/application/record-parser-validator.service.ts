@@ -265,7 +265,7 @@ export class RecordParserValidatorService {
     if (bytes.length === 0 || (typeof rawRow === 'string' && !rawRow.trim())) {
       return { columns, issues: [{ rowNumber, code: 'BLANK_RECORD', message: 'Record is empty' }] };
     }
-    if (typeof rawRow === 'string' && /[\uFFFD\x00-\x08\x0b-\x1f]/.test(rawRow)) {
+    if (typeof rawRow === 'string' && hasInvalidControlOrReplacementChar(rawRow)) {
       return { columns, issues: [{ rowNumber, code: 'INVALID_ENCODING', message: 'Record contains invalid UTF-8 or control bytes' }] };
     }
 
@@ -687,4 +687,15 @@ export class RecordParserValidatorService {
 
     return { ok: true, value: finalStr };
   }
+}
+
+
+function hasInvalidControlOrReplacementChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0xfffd || (code >= 0x00 && code <= 0x08) || (code >= 0x0b && code <= 0x1f)) {
+      return true;
+    }
+  }
+  return false;
 }
