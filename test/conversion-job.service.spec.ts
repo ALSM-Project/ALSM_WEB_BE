@@ -1,4 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ConversionJobService } from '../src/modules/conversions/application/conversion-job.service';
 import {
   ConversionJobRepository,
@@ -42,6 +43,9 @@ describe('ConversionJobService', () => {
     audit as unknown as AuditRepository,
     screens as unknown as ScreenRepository,
     { requireAssignment: jest.fn() } as unknown as ConversionProjectAccessService,
+    undefined,
+    undefined,
+    new ConfigService({ MAX_BULK_CONVERSION_ITEMS: 2 }),
   );
   beforeEach(() => {
     jest.clearAllMocks();
@@ -101,7 +105,20 @@ describe('ConversionJobService', () => {
       response: expect.objectContaining({ code: 'CONVERSION_QUEUE_UNAVAILABLE' }),
     });
   });
-  it('creates one job per screen for a bulk conversion request', async () => {
+  it('rejects a bulk request over the configured limit before creating or enqueueing jobs', async () => {
+    await expect(
+      service.createBulk('u1', 'org-a', 'p1', { screenIds: ['a', 'b', 'c'] }),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'MAX_BULK_CONVERSION_ITEMS_EXCEEDED',
+        details: { maxItems: 2, requestedItems: 3 },
+      },
+    });
+    expect(jobs.create).not.toHaveBeenCalled();
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('creates one job per screen for a bulk conversion request at the configured limit', async () => {
     jobs.create
       .mockResolvedValueOnce({ id: 'job-1', priority: ConversionPriority.NORMAL })
       .mockResolvedValueOnce({ id: 'job-2', priority: ConversionPriority.NORMAL });
@@ -127,7 +144,7 @@ describe('ConversionJobService', () => {
       'job-2',
       ConversionPriority.NORMAL,
       undefined,
-      expect.objectContaining({ fairnessRank: 0 }),
+      expect.objectContaining({ fairnessRank: 1 }),
     );
   });
   it("resolves each screen's own inputReference for bulk conversion instead of one shared value", async () => {

@@ -28,6 +28,7 @@ import { withAiResponseMetadata } from '../domain/ai-response-metadata';
 import { GeminiJsonClient } from './gemini-json.client';
 import { createGeminiValidationSchema } from './gemini-validation-schema';
 import { OpenAiResponsesClient } from './openai-responses.client';
+import { isAiOutboundControlError } from './ai-outbound-accounting.service';
 
 export type BmsAiValidationInput = AiValidationInput;
 
@@ -172,6 +173,7 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
         provider === 'gemini' ? response.modelVersion : undefined,
       );
     } catch (error: unknown) {
+      if (isAiOutboundControlError(error)) throw error;
       const code = controller.signal.aborted
         ? 'AI_PROVIDER_TIMEOUT'
         : error instanceof AiValidatorError

@@ -204,6 +204,10 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       };
 
       const mockConnection = {
+        getClient: () => ({
+          withSession: (work: (session: unknown) => Promise<unknown>) =>
+            work({ withTransaction: (run: () => Promise<unknown>) => run() }),
+        }),
         db: {
           collection: jest.fn((name: string) => {
             if (name === 'contracts') return contractsCol;
@@ -216,6 +220,20 @@ describe('EnterpriseContractController & Service Authorization Regression', () =
       };
 
       service = new EnterpriseContractService(mockConnection as never);
+    });
+
+    it('rejects a contract draft that points to a missing workspace before accessing its terms', async () => {
+      await expect(service.createContract({ organizationId: orgAId } as never, ownerUserId))
+        .rejects.toMatchObject({ response: { code: 'CONTRACT_ORGANIZATION_NOT_FOUND' } });
+    });
+
+    it.each([false, true])('rejects provisioning of a contract that points to a missing workspace (retry: %s)', async (force) => {
+      contractsCol.findOne.mockResolvedValue({ ...makeValidContract(), status: 'ACTIVE', activationStatus: 'COMPLETED' });
+      invoicesCol.findOne.mockResolvedValue({ status: 'PAID' });
+
+      await expect(service.activateContractAndProvisionWeb3(contractId.toHexString(), ownerUserId, { force }))
+        .rejects.toMatchObject({ response: { code: 'CONTRACT_WORKSPACE_MISSING' } });
+      expect(contractsCol.updateOne).not.toHaveBeenCalled();
     });
 
     it('denies signContract without authenticated actor', async () => {

@@ -14,6 +14,7 @@ import { SaveFieldMappingDto, SaveScreenCodeDto } from './field-mapping.dto';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
+import { ManagedWorkGuard } from './managed-work.guard';
 
 @ApiTags('Field Mapping')
 @ApiBearerAuth()
@@ -54,6 +55,7 @@ export class FieldMappingController {
   }
 
   @Put('projects/:projectId/screens/:screenId/field-mapping')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Save field mapping rules',
     description: 'Save updated field mapping definitions.',
@@ -78,6 +80,7 @@ export class FieldMappingController {
   }
 
   @Put('projects/:projectId/screens/:screenId/code')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Save updated screen component code (TSX)',
     description: 'Updates generated React code in conversion results to enable direct editing and custom AI validation.',

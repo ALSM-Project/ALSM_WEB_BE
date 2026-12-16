@@ -10,6 +10,7 @@ import {
   ConversionJobStatus,
 } from '../src/modules/conversions/domain/conversion-job.types';
 import type { ExportConfiguration } from '../src/modules/conversions/domain/export.types';
+import { ManagedWorkGuard } from '../src/modules/conversions/presentation/managed-work.guard';
 
 const mockJwtAuthGuard = { canActivate: () => true };
 
@@ -39,6 +40,8 @@ describe('ExportCodeService & ExportController', () => {
     })
       .overrideGuard(JwtAuthGuard)
       .useValue(mockJwtAuthGuard)
+      .overrideGuard(ManagedWorkGuard)
+      .useValue({ canActivate: () => true })
       .compile();
 
     service = module.get<ExportCodeService>(ExportCodeService);

@@ -13,6 +13,8 @@ export interface OrganizationAiPrivacySettings {
 
 export interface OrganizationPolicySubject {
   id: string;
+  aiConsent?: import('../../organizations/domain/organization.repository').OrganizationAiConsent;
+  status?: 'ACTIVE' | 'SUSPENDED' | 'TRIAL';
   aiPrivacyPolicy?: AiProcessingPolicy;
   aiPolicyUpdatedAt?: Date;
   aiPolicyUpdatedBy?: string;

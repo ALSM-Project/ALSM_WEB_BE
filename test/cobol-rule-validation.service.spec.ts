@@ -215,4 +215,43 @@ public class AccountProcess {
 
     expect(result.findings).toHaveLength(0);
   });
+
+  it('validates across copybook (.cpy) and multiple Java files without false FILE_IO_MISMATCH', () => {
+    const copybook = `
+       01  ACCT-RECORD.
+           05  ACCT-ID             PIC X(11).
+           05  ACCT-CURR-BAL       PIC S9(10)V99 COMP-3.
+    `;
+    const cobolMain = `
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ACCTVIEW.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY CVACT01Y.
+       PROCEDURE DIVISION.
+       0000-MAIN.
+           READ ACCT-FILE NEXT RECORD
+           PERFORM LIST-ALL-ACCOUNTS.
+       LIST-ALL-ACCOUNTS.
+           DISPLAY "OK".
+    `;
+    const javaJob = `public class AcctviewJob { public void main() {} }`;
+    const javaModel = `public class AcctviewModel { private String acctId; private BigDecimal acctCurrBal; }`;
+    const javaTasklet = `public class AcctviewTasklet { public void listAllAccounts() { acctFile.readRecord(); } }`;
+
+    const result = service.validateBundle(
+      [
+        { path: 'CVACT01Y.cpy', content: copybook },
+        { path: 'ACCTVIEW.cbl', content: cobolMain },
+      ],
+      [
+        { path: 'AcctviewJob.java', content: javaJob },
+        { path: 'AcctviewModel.java', content: javaModel },
+        { path: 'AcctviewTasklet.java', content: javaTasklet },
+      ],
+    );
+
+    expect(result.findings.find((f) => f.category === ValidationFindingCategory.FILE_IO_MISMATCH)).toBeUndefined();
+    expect(result.findings.find((f) => f.category === ValidationFindingCategory.MISSING_OPERATION)).toBeUndefined();
+  });
 });

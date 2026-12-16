@@ -179,7 +179,7 @@ export class SalesCrmController {
   @Post('leads/:id/demos')
   @UseGuards(CurrentSessionGuard, PermissionsGuard)
   @RequirePermissions('sales.leads.manage')
-  @ApiOperation({ summary: 'Schedule product demo with Meet link (3.11.5)' })
+  @ApiOperation({ summary: 'Record a scheduled product demo (3.11.5)' })
   async scheduleDemo(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,

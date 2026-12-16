@@ -40,6 +40,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
           projectId: new Types.ObjectId(input.projectId),
           conversionJobId: new Types.ObjectId(input.conversionJobId),
           activeExecutionKey,
+          dispatchCheckAt: new Date(),
         });
         return { run: this.map(document), created: true };
       } catch (error) {
@@ -104,6 +105,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             failureCode: undefined,
             failureMessage: undefined,
           },
+          $unset: { waitReason: 1, eligibleAt: 1 },
         },
         { new: true },
       )
@@ -111,10 +113,61 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
     return document ? this.map(document) : null;
   }
 
+  async markQueuedBeforeProviderExecution(
+    id: string,
+    projectId: string,
+    organizationId: string,
+    reason?: ValidationRunRecord['waitReason'],
+    eligibleAt?: Date,
+  ): Promise<void> {
+    await this.model.updateOne(
+      {
+        _id: id,
+        projectId,
+        organizationId,
+        status: { $in: [ValidationRunStatus.QUEUED, ValidationRunStatus.PROCESSING] },
+        providerExecutionStartedAt: { $exists: false },
+        resultsPersistedAt: { $exists: false },
+      },
+      { $set: { status: ValidationRunStatus.QUEUED, waitReason: reason, eligibleAt }, $unset: { startedAt: 1 } },
+    ).exec();
+  }
+
+  async confirmDispatch(run: ValidationRunRecord): Promise<void> {
+    await this.model.updateOne(
+      { _id: run.id, organizationId: run.organizationId, projectId: run.projectId, activeExecutionKey: { $exists: true } },
+      { $set: { dispatchConfirmedAt: new Date(), dispatchCheckAt: new Date(Date.now() + 30_000), dispatchFailures: 0 } },
+    ).exec();
+  }
+
+  async leaseDispatchCheck() {
+    const now = new Date();
+    const document = await this.model.findOneAndUpdate(
+      { dispatchCheckAt: { $lte: now }, activeExecutionKey: { $exists: true } },
+      { $set: { dispatchCheckAt: new Date(now.getTime() + 90_000) } },
+      { new: true, sort: { dispatchCheckAt: 1 } },
+    ).exec();
+    return document && {
+      run: this.map(document), providerStarted: Boolean(document.providerExecutionStartedAt),
+      failures: document.dispatchFailures ?? 0, confirmed: document.dispatchConfirmedAt,
+    };
+  }
+
+  async scheduleDispatchCheck(run: ValidationRunRecord, failed: boolean): Promise<void> {
+    await this.model.updateOne(
+      { _id: run.id, organizationId: run.organizationId, projectId: run.projectId, activeExecutionKey: { $exists: true } },
+      {
+        $set: { dispatchCheckAt: new Date(Date.now() + 30_000), ...(failed ? {} : { dispatchFailures: 0 }) },
+        ...(failed ? { $inc: { dispatchFailures: 1 } } : {}),
+      },
+    ).exec();
+  }
+
   async claimProviderExecution(
     id: string,
     projectId: string,
     organizationId: string,
+    claimId?: string,
   ): Promise<boolean> {
     const result = await this.model
       .updateOne(
@@ -126,10 +179,22 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
           providerExecutionStartedAt: { $exists: false },
           resultsPersistedAt: { $exists: false },
         },
-        { $set: { providerExecutionStartedAt: new Date() } },
+        { $set: { providerExecutionStartedAt: new Date(), ...(claimId ? { providerExecutionClaimId: claimId } : {}) } },
         { writeConcern: { w: 'majority', j: true } },
       )
       .exec();
+    return result.modifiedCount === 1;
+  }
+
+  async releaseUnsentProviderExecution(
+    id: string, projectId: string, organizationId: string, claimId: string,
+  ): Promise<boolean> {
+    const result = await this.model.updateOne({
+      _id: id, projectId, organizationId, providerExecutionClaimId: claimId,
+      status: ValidationRunStatus.PROCESSING, resultsPersistedAt: { $exists: false },
+    }, {
+      $unset: { providerExecutionStartedAt: 1, providerExecutionClaimId: 1 },
+    }, { writeConcern: { w: 'majority', j: true } }).exec();
     return result.modifiedCount === 1;
   }
 
@@ -154,6 +219,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             redactionCount: input.redactionCount,
             selectedFileCount: input.selectedFileCount,
             inputCharacterCount: input.inputCharacterCount,
+            ...(input.truncatedFileCount ? { truncatedFileCount: input.truncatedFileCount } : {}),
             resultsPersistedAt: input.resultsPersistedAt,
             executionOutcome: input.executionOutcome,
             resultProvider: input.resultProvider,
@@ -193,7 +259,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             failureMessage: undefined,
             completedAt: new Date(),
           },
-          $unset: { activeExecutionKey: 1 },
+          $unset: { activeExecutionKey: 1, dispatchCheckAt: 1, waitReason: 1, eligibleAt: 1 },
         },
       )
       .exec();
@@ -224,7 +290,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             inputCharacterCount: input.inputCharacterCount,
             completedAt: new Date(),
           },
-          $unset: { activeExecutionKey: 1 },
+          $unset: { activeExecutionKey: 1, dispatchCheckAt: 1, waitReason: 1, eligibleAt: 1 },
         },
       )
       .exec();
@@ -232,7 +298,8 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
 
   private activeExecutionKey(input: CreateValidationRunInput): string {
     return createHash('sha256')
-      .update(`${input.organizationId}\0${input.projectId}\0${input.conversionJobId}\0AI`)
+      .update(JSON.stringify([input.organizationId, input.projectId, input.conversionJobId,
+        input.targetFilePath ?? '', input.artifactFingerprint ?? '', input.provider, input.model, input.promptVersion]))
       .digest('hex');
   }
 
@@ -248,6 +315,10 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
       conversionJobId: document.conversionJobId.toString(),
       screenId: document.screenId,
       targetFilePath: document.targetFilePath,
+      requestedBy: document.requestedBy,
+      artifactFingerprint: document.artifactFingerprint,
+      waitReason: document.waitReason,
+      eligibleAt: document.eligibleAt,
       status: document.status,
       ruleValidationEnabled: document.ruleValidationEnabled,
       aiValidationEnabled: document.aiValidationEnabled,
@@ -263,6 +334,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
       redactionCount: document.redactionCount,
       selectedFileCount: document.selectedFileCount,
       inputCharacterCount: document.inputCharacterCount,
+      truncatedFileCount: document.truncatedFileCount,
       expectedFindingCount: document.expectedFindingCount,
       resultsPersistedAt: document.resultsPersistedAt,
       failureCode: document.failureCode,

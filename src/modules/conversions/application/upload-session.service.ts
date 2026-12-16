@@ -7,6 +7,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
@@ -21,6 +22,7 @@ import { ConversionType } from '../../projects/domain/project.types';
 import { ScreenService } from '../../screens/application/screen.service';
 import { ScreenRecord } from '../../screens/domain/screen.types';
 import { analyzeBundle } from '../domain/copybook-dependency-resolver';
+import { getConversionUploadLimits } from '../../../config/conversion-limits';
 import {
   UploadSession,
   UploadSessionBatchEntry,
@@ -39,6 +41,7 @@ export interface CreateUploadSessionFileInput {
 
 export interface UploadSessionView {
   sessionId: string;
+  maxFilesPerRequest: number;
   projectId: string;
   organizationId: string;
   conversionType: ConversionType;
@@ -79,6 +82,7 @@ export class UploadSessionService {
     private readonly screenService: ScreenService,
     @Optional() @Inject(UPLOAD_PROCESSING_DISPATCHER) private readonly dispatcher?: UploadProcessingDispatcher,
     @Optional() private readonly contractBilling?: ContractBillingService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   async createSession(
@@ -91,6 +95,14 @@ export class UploadSessionService {
       throw new BadRequestException({
         code: 'EMPTY_UPLOAD_MANIFEST',
         message: 'Upload session requires at least one file in manifest',
+      });
+    }
+    const { maxFilesPerSession } = getConversionUploadLimits(this.config);
+    if (files.length > maxFilesPerSession) {
+      throw new BadRequestException({
+        code: 'MAX_UPLOAD_FILES_PER_SESSION_EXCEEDED',
+        message: `Select up to ${maxFilesPerSession} files per upload session. You selected ${files.length}.`,
+        details: { maxFiles: maxFilesPerSession },
       });
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
@@ -450,6 +462,7 @@ export class UploadSessionService {
   private toView(doc: UploadSessionDocument): UploadSessionView {
     return {
       sessionId: doc.sessionId,
+      maxFilesPerRequest: getConversionUploadLimits(this.config).maxFilesPerRequest,
       projectId: doc.projectId.toString(),
       organizationId: doc.organizationId.toString(),
       conversionType: doc.conversionType,

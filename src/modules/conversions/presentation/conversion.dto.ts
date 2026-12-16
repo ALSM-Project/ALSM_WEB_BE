@@ -1,6 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
-  ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsEnum,
@@ -30,7 +29,6 @@ export class BulkCreateConversionJobDto {
   @ApiPropertyOptional({ type: [String], description: 'Legacy screen IDs to convert.' })
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(200)
   @IsString({ each: true })
   @MaxLength(200, { each: true })
   screenIds!: string[];
@@ -60,7 +58,6 @@ export class StartPartnerBulkConversionDto {
   @ApiProperty({ type: [String], description: 'Screens or programs to convert ("Run All").' })
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(200)
   @IsMongoId({ each: true })
   screenIds!: string[];
   @ApiPropertyOptional({ enum: ConversionPriority, default: ConversionPriority.NORMAL })

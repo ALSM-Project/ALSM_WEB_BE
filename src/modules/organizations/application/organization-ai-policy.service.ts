@@ -46,13 +46,13 @@ export class OrganizationAiPolicyService {
     return {
       organizationId: organization.id,
       aiProcessingPolicy:
-        organization.aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED'
+        organization.aiConsent?.policy === 'EXTERNAL_AI_ALLOWED'
           ? 'EXTERNAL_AI_ALLOWED'
           : 'RULE_BASED_ONLY',
-      aiValidationEnabled: organization.limits?.aiValidationEnabled === true,
-      aiSuggestedFixEnabled: organization.limits?.aiSuggestedFixEnabled === true,
-      aiPolicyUpdatedAt: organization.aiPolicyUpdatedAt,
-      aiPolicyUpdatedBy: organization.aiPolicyUpdatedBy,
+      aiValidationEnabled: organization.aiConsent?.validation === true,
+      aiSuggestedFixEnabled: organization.aiConsent?.suggestedFix === true,
+      aiPolicyUpdatedAt: organization.aiConsent?.updatedAt,
+      aiPolicyUpdatedBy: organization.aiConsent?.updatedBy,
     };
   }
 
@@ -113,7 +113,7 @@ export class OrganizationAiPolicyService {
         resourceType: 'organization',
         resourceId: organization.id,
         metadata: {
-          previousPolicy: organization.aiPrivacyPolicy ?? 'RULE_BASED_ONLY',
+          previousPolicy: organization.aiConsent?.policy ?? 'RULE_BASED_ONLY',
           nextPolicy: command.aiProcessingPolicy,
           aiValidationEnabled: String(effectiveValidation),
           aiSuggestedFixEnabled: String(effectiveSuggestedFix),
@@ -124,13 +124,13 @@ export class OrganizationAiPolicyService {
     return {
       organizationId: updated.id,
       aiProcessingPolicy:
-        updated.aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED'
+        updated.aiConsent?.policy === 'EXTERNAL_AI_ALLOWED'
           ? 'EXTERNAL_AI_ALLOWED'
           : 'RULE_BASED_ONLY',
-      aiValidationEnabled: updated.limits?.aiValidationEnabled === true,
-      aiSuggestedFixEnabled: updated.limits?.aiSuggestedFixEnabled === true,
-      aiPolicyUpdatedAt: updated.aiPolicyUpdatedAt,
-      aiPolicyUpdatedBy: updated.aiPolicyUpdatedBy,
+      aiValidationEnabled: updated.aiConsent?.validation === true,
+      aiSuggestedFixEnabled: updated.aiConsent?.suggestedFix === true,
+      aiPolicyUpdatedAt: updated.aiConsent?.updatedAt,
+      aiPolicyUpdatedBy: updated.aiConsent?.updatedBy,
     };
   }
 }

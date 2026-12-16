@@ -19,6 +19,7 @@ import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware
 import { BuildArtifactService } from '../application/build-artifact.service';
 import { ExportCodeService } from '../application/export-code.service';
 import { ExportConfigurationDto } from './export.dto';
+import { ManagedWorkGuard } from './managed-work.guard';
 
 @ApiTags('Export Code (UC-16)')
 @ApiBearerAuth()
@@ -27,7 +28,7 @@ import { ExportConfigurationDto } from './export.dto';
   required: false,
   description: 'Optional organization ID context',
 })
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, ManagedWorkGuard)
 @Controller('projects/:projectId/export')
 export class ExportController {
   constructor(
@@ -66,8 +67,6 @@ export class ExportController {
     @Res() res: Response,
   ) {
     const config = { ...dto, projectId };
-    const userRoles = user.roles ?? [];
-    this.buildArtifactService?.assertNotPartnerRole(userRoles);
 
     const result =
       config.exportMode === 'ready-to-run' && this.buildArtifactService
@@ -76,7 +75,6 @@ export class ExportController {
             organizationId,
             projectId,
             config,
-            userRoles,
           )
         : await this.exportCodeService.generateZipBuffer(
             user.userId,
@@ -127,7 +125,6 @@ export class ExportController {
     @Param('projectId') projectId: string,
     @Body() dto: ExportConfigurationDto,
   ) {
-    const userRoles = user.roles ?? [];
     if (!this.buildArtifactService) {
       return {
         readyToRunEnabled: false,
@@ -142,7 +139,6 @@ export class ExportController {
       organizationId,
       projectId,
       { ...dto, projectId },
-      userRoles,
     );
   }
 
@@ -155,13 +151,11 @@ export class ExportController {
     @Param('projectId') projectId: string,
     @Param('artifactId') artifactId: string,
   ) {
-    const userRoles = user.roles ?? [];
     return this.buildArtifactService?.cancelBuild(
       user.userId,
       organizationId,
       projectId,
       artifactId,
-      userRoles,
     );
   }
 

@@ -8,6 +8,7 @@ import {
   QuoteRequestStatus,
   SubscriptionStatus,
 } from './billing.types';
+import type { ContractState } from '../../crm/domain/contract-entitlement';
 
 export interface SubscriptionProps {
   id: string;
@@ -186,6 +187,18 @@ export interface OrganizationQuotaProps {
   maxProjects: number;
   maxStorageGb: number;
   isTrial: boolean;
+  /** Why the workspace's contract is or is not in force; undefined when it has no contract. */
+  contractStatus?: ContractPlanStatus;
+  /** Quota of a contract is consumed from its activation on, not from the trial that preceded it. */
+  quotaPeriodStart?: Date;
+}
+
+export type ContractPlanStatus = ContractState | 'WORKSPACE_NOT_ACTIVATED' | 'WORKSPACE_SUSPENDED';
+
+/** CONF-07: one unit is one screen or one program that was converted successfully at least once. */
+export interface ConvertedUnits {
+  screens: number;
+  programs: number;
 }
 
 export interface IBillingUsageRepository {
@@ -200,6 +213,9 @@ export interface IBillingUsageRepository {
     organizationId: string,
     sinceDate: Date,
   ): Promise<Array<{ month: string; count: number }>>;
+  countConvertedUnits?(organizationId: string, sinceDate: Date): Promise<ConvertedUnits>;
+  /** The requested workspace if the user belongs to it, otherwise their own; null when there is none. */
+  findMemberOrganizationId?(userId: string, requestedId?: string): Promise<string | null>;
   findOrganizationQuota?(organizationId: string, userId?: string): Promise<OrganizationQuotaProps | null>;
 }
 

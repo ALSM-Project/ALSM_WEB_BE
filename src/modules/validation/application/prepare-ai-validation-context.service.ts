@@ -17,6 +17,7 @@ const BMS_SOURCE_EXTENSIONS = new Set(['.bms', '.mac', '.txt', '.dspf', '.dds'])
 const REACT_TARGET_EXTENSIONS = new Set(['.tsx', '.jsx', '.ts', '.js']);
 
 export interface PreparedAiValidationContext {
+  truncatedFileCount?: number;
   input: AiValidationInput;
   redactionCount: number;
   selectedFileCount: number;
@@ -62,6 +63,7 @@ export class PrepareAiValidationContextService {
     }
 
     let redactionCount = 0;
+    let truncatedFileCount = 0;
     const prepare = (file: ValidationCodeFile): AiValidationCodeFile => {
       if (file.content.length > limits.maxFileCharacters) {
         this.contextTooLarge('A selected file exceeds the configured AI validation size limit');
@@ -89,6 +91,7 @@ export class PrepareAiValidationContextService {
           fullFileThresholdLines: 2_000,
         },
       );
+      if (minimized.wasMinimized) truncatedFileCount++;
 
       return {
         path: file.path,
@@ -109,6 +112,7 @@ export class PrepareAiValidationContextService {
     }
 
     return {
+      ...(truncatedFileCount ? { truncatedFileCount } : {}),
       input: {
         conversionJobId: context.conversionJobId,
         sourceFiles: preparedSourceFiles,

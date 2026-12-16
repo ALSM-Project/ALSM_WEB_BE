@@ -109,6 +109,7 @@ export class Organization {
   aiPrivacyPolicy?: 'RULE_BASED_ONLY' | 'EXTERNAL_AI_ALLOWED';
   @Prop() aiPolicyUpdatedAt?: Date;
   @Prop() aiPolicyUpdatedBy?: string;
+  @Prop({ type: Object }) aiConsent?: import('../domain/organization.repository').OrganizationAiConsent;
   @Prop() trialExpiresAt?: Date;
   @Prop({
     type: {

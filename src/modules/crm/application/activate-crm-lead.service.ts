@@ -209,7 +209,23 @@ export class ActivateCrmLeadService {
         const role = isManaged ? OrganizationRole.VIEWER : OrganizationRole.ADMIN;
         const members = [{ userId: customerUser._id, role }];
         const domain = email.split('@')[1];
-        const organization = existingOrganization || (await this.organizations.create([{
+        const trialWorkspace = existingOrganization
+          ? null
+          : await this.findTrialWorkspace(customerUser._id as Types.ObjectId, activeSession);
+        if (trialWorkspace) {
+          // Upgrading in place keeps the customer's trial projects, sources and results.
+          trialWorkspace.set({
+            status: 'ACTIVE',
+            engagementType: plan,
+            serviceMode,
+            contractId: signedContract._id,
+            activeContractNumber: signedContract.contractNumber,
+            contactEmail: trialWorkspace.contactEmail || email,
+            sourceLeadId,
+          });
+          await trialWorkspace.save({ session: activeSession });
+        }
+        const organization = existingOrganization || trialWorkspace || (await this.organizations.create([{
           name: company,
           type: OrganizationType.ENTERPRISE,
           status: 'ACTIVE',
@@ -337,5 +353,15 @@ export class ActivateCrmLeadService {
     } finally {
       await session?.endSession().catch(() => undefined);
     }
+  }
+
+  /** The signer's own trial workspace, only when there is exactly one; anything else is not guessed. */
+  private async findTrialWorkspace(userId: Types.ObjectId, session: ClientSession) {
+    const owned = await this.organizations
+      .find({ members: { $elemMatch: { userId, role: OrganizationRole.OWNER } } })
+      .limit(2)
+      .session(session)
+      .exec();
+    return owned.length === 1 && owned[0].status === 'TRIAL' && !owned[0].contractId ? owned[0] : null;
   }
 }

@@ -13,6 +13,7 @@ export interface CompleteValidationRunInput {
   redactionCount: number;
   selectedFileCount: number;
   inputCharacterCount: number;
+  truncatedFileCount?: number;
 }
 
 export interface PersistValidationResultsInput
@@ -48,8 +49,18 @@ export interface ValidationRunRepository {
     projectId: string,
     organizationId: string,
   ): Promise<ValidationRunRecord | null>;
+  markQueuedBeforeProviderExecution(
+    id: string, projectId: string, organizationId: string,
+    reason?: ValidationRunRecord['waitReason'], eligibleAt?: Date,
+  ): Promise<void>;
+  confirmDispatch?(run: ValidationRunRecord): Promise<void>;
+  leaseDispatchCheck?(): Promise<{
+    run: ValidationRunRecord; providerStarted: boolean; failures: number; confirmed?: Date;
+  } | null>;
+  scheduleDispatchCheck?(run: ValidationRunRecord, failed: boolean): Promise<void>;
   /** Claim the entire adapter execution once; never replay an uncertain provider outcome. */
-  claimProviderExecution(id: string, projectId: string, organizationId: string): Promise<boolean>;
+  claimProviderExecution(id: string, projectId: string, organizationId: string, claimId?: string): Promise<boolean>;
+  releaseUnsentProviderExecution?(id: string, projectId: string, organizationId: string, claimId: string): Promise<boolean>;
   markResultsPersisted(
     id: string,
     projectId: string,

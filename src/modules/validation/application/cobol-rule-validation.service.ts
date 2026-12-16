@@ -208,7 +208,7 @@ export class CobolRuleValidationService {
         content,
       );
     const hasFileIoOps =
-      /File|FileReader|BufferedReader|FileWriter|Files\.|FileOutputStream|FileInputStream/i.test(
+      /File|FileReader|BufferedReader|FileWriter|Files\.|FileOutputStream|FileInputStream|RandomAccessFile|ItemReader|ItemWriter|FlatFile|Vsam|IndexedFile|startGe|readNext|readRecord|writeRecord/i.test(
         content,
       );
 
@@ -261,16 +261,120 @@ export class CobolRuleValidationService {
   }
 
   /**
+   * Chạy đối chiếu các quy tắc xác thực cơ học trên toàn bộ bundle (COBOL + .cpy copybooks vs toàn bộ .java)
+   */
+  validateBundle(
+    sourceFiles: { path: string; content: string }[],
+    targetFiles: { path: string; content: string }[],
+  ): CobolRuleValidationResult {
+    if (sourceFiles.length === 0 || targetFiles.length === 0) {
+      return {
+        findings: [],
+        summary: {
+          cobolVariablesCount: 0,
+          cobolParagraphsCount: 0,
+          javaFieldsCount: 0,
+          javaMethodsCount: 0,
+        },
+      };
+    }
+
+    const primaryCobolFile =
+      sourceFiles.find((f) => /\.(cbl|cob)$/i.test(f.path)) ?? sourceFiles[0];
+    const primaryJavaFile =
+      targetFiles.find((f) => /Tasklet\.java$/i.test(f.path)) ??
+      targetFiles.find((f) => /Service\.java$/i.test(f.path)) ??
+      targetFiles[0];
+
+    const cobolVariables: Array<CobolRawVariable & { file: string }> = [];
+    const cobolParagraphs: Array<CobolRawParagraph & { file: string }> = [];
+    let hasExecSql = false;
+    let hasFileIo = false;
+
+    for (const src of sourceFiles) {
+      const parsed = this.parseCobol(src.content);
+      for (const v of parsed.variables) {
+        cobolVariables.push({ ...v, file: src.path });
+      }
+      if (/\.(cbl|cob)$/i.test(src.path) || src === primaryCobolFile) {
+        for (const p of parsed.paragraphs) {
+          cobolParagraphs.push({ ...p, file: src.path });
+        }
+        if (parsed.hasExecSql) hasExecSql = true;
+        if (parsed.hasFileIo) hasFileIo = true;
+      }
+    }
+
+    const javaFields: Array<JavaRawField & { file: string }> = [];
+    const javaMethods: Array<JavaRawMethod & { file: string }> = [];
+    let hasDatabaseOps = false;
+    let hasFileIoOps = false;
+
+    for (const tgt of targetFiles) {
+      const parsed = this.parseJava(tgt.content);
+      for (const f of parsed.fields) {
+        javaFields.push({ ...f, file: tgt.path });
+      }
+      for (const m of parsed.methods) {
+        javaMethods.push({ ...m, file: tgt.path });
+      }
+      if (parsed.hasDatabaseOps) hasDatabaseOps = true;
+      if (parsed.hasFileIoOps) hasFileIoOps = true;
+    }
+
+    return this.runValidationRules(
+      primaryCobolFile.path,
+      primaryJavaFile.path,
+      { variables: cobolVariables, paragraphs: cobolParagraphs, hasExecSql, hasFileIo },
+      { fields: javaFields, methods: javaMethods, hasDatabaseOps, hasFileIoOps },
+    );
+  }
+
+  /**
    * Chạy đối chiếu các quy tắc xác thực cơ học (Deterministic Rules)
    */
   validate(
     sourceFile: { path: string; content: string },
     targetFile: { path: string; content: string },
   ): CobolRuleValidationResult {
-    const findings: AiValidationFindingDraft[] = [];
-
     const cobol = this.parseCobol(sourceFile.content);
     const java = this.parseJava(targetFile.content);
+
+    return this.runValidationRules(
+      sourceFile.path,
+      targetFile.path,
+      {
+        variables: cobol.variables.map((v) => ({ ...v, file: sourceFile.path })),
+        paragraphs: cobol.paragraphs.map((p) => ({ ...p, file: sourceFile.path })),
+        hasExecSql: cobol.hasExecSql,
+        hasFileIo: cobol.hasFileIo,
+      },
+      {
+        fields: java.fields.map((f) => ({ ...f, file: targetFile.path })),
+        methods: java.methods.map((m) => ({ ...m, file: targetFile.path })),
+        hasDatabaseOps: java.hasDatabaseOps,
+        hasFileIoOps: java.hasFileIoOps,
+      },
+    );
+  }
+
+  private runValidationRules(
+    defaultSourcePath: string,
+    defaultTargetPath: string,
+    cobol: {
+      variables: Array<CobolRawVariable & { file: string }>;
+      paragraphs: Array<CobolRawParagraph & { file: string }>;
+      hasExecSql: boolean;
+      hasFileIo: boolean;
+    },
+    java: {
+      fields: Array<JavaRawField & { file: string }>;
+      methods: Array<JavaRawMethod & { file: string }>;
+      hasDatabaseOps: boolean;
+      hasFileIoOps: boolean;
+    },
+  ): CobolRuleValidationResult {
+    const findings: AiValidationFindingDraft[] = [];
 
     // 1. QUY TẮC: DATA_TYPE_MISMATCH & VARIABLE_MAPPING_MISMATCH
     for (const cobVar of cobol.variables) {
@@ -292,12 +396,12 @@ export class CobolRuleValidationService {
             explanation: `COBOL variable '${cobVar.name}' (Level ${cobVar.level}, ${cobVar.picClause}) was declared in DATA DIVISION but has no corresponding field mapped in Java class.`,
             suggestion: `Add a corresponding field in Java: private ${cobVar.isDecimalOrCurrency ? 'BigDecimal' : cobVar.isNumeric ? 'Long' : 'String'} ${this.toCamelCase(cobVar.name)};`,
             sourceLocation: {
-              file: sourceFile.path,
+              file: cobVar.file,
               startLine: cobVar.line,
               endLine: cobVar.line,
             },
             targetLocation: {
-              file: targetFile.path,
+              file: defaultTargetPath,
               startLine: 1,
               endLine: 1,
             },
@@ -322,12 +426,12 @@ export class CobolRuleValidationService {
             explanation: `COBOL variable '${cobVar.name}' is defined with fixed-point decimal '${cobVar.picClause}' (financial precision), but Java mapped it to '${matchingField.type}'. Binary floating-point causes rounding and precision loss in financial computations.`,
             suggestion: `Change type to java.math.BigDecimal: private BigDecimal ${matchingField.name};`,
             sourceLocation: {
-              file: sourceFile.path,
+              file: cobVar.file,
               startLine: cobVar.line,
               endLine: cobVar.line,
             },
             targetLocation: {
-              file: targetFile.path,
+              file: matchingField.file,
               startLine: matchingField.line,
               endLine: matchingField.line,
             },
@@ -343,12 +447,12 @@ export class CobolRuleValidationService {
             explanation: `COBOL numeric/decimal variable '${cobVar.name}' (${cobVar.picClause}) was mapped to Java String, disabling arithmetic computations.`,
             suggestion: `Map to BigDecimal or Long instead of String: private BigDecimal ${matchingField.name};`,
             sourceLocation: {
-              file: sourceFile.path,
+              file: cobVar.file,
               startLine: cobVar.line,
               endLine: cobVar.line,
             },
             targetLocation: {
-              file: targetFile.path,
+              file: matchingField.file,
               startLine: matchingField.line,
               endLine: matchingField.line,
             },
@@ -368,12 +472,12 @@ export class CobolRuleValidationService {
           explanation: `COBOL variable '${cobVar.name}' is alphanumeric (${cobVar.picClause}) but Java mapped it to numeric '${matchingField.type}', risking NumberFormatException if alphanumeric characters are encountered.`,
           suggestion: `Change field type to String: private String ${matchingField.name};`,
           sourceLocation: {
-            file: sourceFile.path,
+            file: cobVar.file,
             startLine: cobVar.line,
             endLine: cobVar.line,
           },
           targetLocation: {
-            file: targetFile.path,
+            file: matchingField.file,
             startLine: matchingField.line,
             endLine: matchingField.line,
           },
@@ -387,7 +491,7 @@ export class CobolRuleValidationService {
     // 2. QUY TẮC: MISSING_OPERATION (Paragraphs trong PROCEDURE DIVISION)
     for (const para of cobol.paragraphs) {
       // Bỏ qua các paragraph nhỏ dạng exit / return thuần túy
-      if (/EXIT|GOBACK|END/i.test(para.name)) continue;
+      if (/EXIT|GOBACK|END|CONTINUE/i.test(para.name)) continue;
 
       const matchingMethod = java.methods.find(
         (jm) => jm.normalizedName === para.normalizedName || jm.name.toLowerCase() === para.name.toLowerCase().replace(/[-_]/g, ''),
@@ -401,12 +505,12 @@ export class CobolRuleValidationService {
           explanation: `COBOL procedure paragraph '${para.name}' in PROCEDURE DIVISION has no corresponding method implementation in Java class.`,
           suggestion: `Implement method: public void ${this.toCamelCase(para.name)}() { /* logic from ${para.name} */ }`,
           sourceLocation: {
-            file: sourceFile.path,
+            file: para.file,
             startLine: para.line,
             endLine: para.line,
           },
           targetLocation: {
-            file: targetFile.path,
+            file: defaultTargetPath,
             startLine: 1,
             endLine: 1,
           },
@@ -426,12 +530,12 @@ export class CobolRuleValidationService {
         explanation: `COBOL source contains embedded EXEC SQL statements, but the converted Java code does not contain any database queries, Spring Data Repository, EntityManager, or JdbcTemplate operations.`,
         suggestion: `Inject a Repository or JdbcTemplate to execute equivalent SQL queries in Java.`,
         sourceLocation: {
-          file: sourceFile.path,
+          file: defaultSourcePath,
           startLine: 1,
           endLine: 1,
         },
         targetLocation: {
-          file: targetFile.path,
+          file: defaultTargetPath,
           startLine: 1,
           endLine: 1,
         },
@@ -450,12 +554,12 @@ export class CobolRuleValidationService {
         explanation: `COBOL program executes file operations (READ/WRITE/REWRITE on FD), but converted Java code lacks equivalent file stream or persistent storage processing.`,
         suggestion: `Add file processing logic using java.nio.file.Files or BufferedReader/BufferedWriter.`,
         sourceLocation: {
-          file: sourceFile.path,
+          file: defaultSourcePath,
           startLine: 1,
           endLine: 1,
         },
         targetLocation: {
-          file: targetFile.path,
+          file: defaultTargetPath,
           startLine: 1,
           endLine: 1,
         },

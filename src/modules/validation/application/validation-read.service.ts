@@ -16,6 +16,7 @@ import {
   ValidationRunRepository,
 } from '../domain/validation-run.repository';
 import { ValidationRunRecord } from '../domain/validation-run.types';
+import { validationArtifactFingerprint } from '../domain/validation-artifact-fingerprint';
 
 @Injectable()
 export class ValidationReadService {
@@ -45,7 +46,9 @@ export class ValidationReadService {
         message: 'Conversion job was not found for validation',
       });
     }
-    return this.validationRuns.listByConversionJob(conversionJobId, projectId, organizationId);
+    const fingerprint = validationArtifactFingerprint(conversion);
+    return (await this.validationRuns.listByConversionJob(conversionJobId, projectId, organizationId))
+      .map((run) => run.aiValidationEnabled ? { ...run, stale: run.artifactFingerprint !== fingerprint } : run);
   }
 
   async getRun(
@@ -55,7 +58,10 @@ export class ValidationReadService {
     validationRunId: string,
   ): Promise<ValidationRunRecord> {
     const organizationId = await this.resolveProjectAccess(userId, organizationHeader, projectId);
-    return this.requireRun(validationRunId, projectId, organizationId);
+    const run = await this.requireRun(validationRunId, projectId, organizationId);
+    if (!run.aiValidationEnabled) return run;
+    const conversion = await this.conversionJobs.findById(run.conversionJobId, organizationId);
+    return { ...run, stale: !conversion || run.artifactFingerprint !== validationArtifactFingerprint(conversion) };
   }
 
   async listFindings(

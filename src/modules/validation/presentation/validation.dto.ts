@@ -41,6 +41,9 @@ export class ValidationRunResponseDto {
   @ApiProperty() conversionJobId!: string;
   @ApiPropertyOptional() screenId?: string;
   @ApiPropertyOptional() targetFilePath?: string;
+  @ApiPropertyOptional() waitReason?: 'AI_QUOTA' | 'TENANT_CAPACITY';
+  @ApiPropertyOptional() eligibleAt?: Date;
+  @ApiPropertyOptional() stale?: boolean;
   @ApiProperty({ enum: ValidationRunStatus }) status!: ValidationRunStatus;
   @ApiProperty() ruleValidationEnabled!: boolean;
   @ApiProperty() aiValidationEnabled!: boolean;
@@ -57,6 +60,7 @@ export class ValidationRunResponseDto {
   @ApiPropertyOptional() redactionCount?: number;
   @ApiPropertyOptional() selectedFileCount?: number;
   @ApiPropertyOptional() inputCharacterCount?: number;
+  @ApiPropertyOptional() truncatedFileCount?: number;
   @ApiPropertyOptional() expectedFindingCount?: number;
   @ApiPropertyOptional() resultsPersistedAt?: Date;
   @ApiPropertyOptional() failureCode?: string;

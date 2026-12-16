@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -51,6 +52,9 @@ import { ValidationExecutionError } from '../domain/validation-execution.error';
 import { AiSecurityGatewayService } from './ai-security-gateway.service';
 import { BmsRuleValidationService } from './bms-rule-validation.service';
 import { CobolRuleValidationService } from './cobol-rule-validation.service';
+import { AiProjectAuthorizationService } from './ai-project-authorization.service';
+import { AiArtifactMutationService } from '../infrastructure/ai-artifact-mutation.service';
+import { validationArtifactFingerprint } from '../domain/validation-artifact-fingerprint';
 
 export interface GenerateSuggestionCommand {
   userId: string;
@@ -97,6 +101,8 @@ export class AiSuggestedFixService {
     @Optional()
     @Inject(AUDIT_REPOSITORY)
     private readonly auditRepository?: AuditRepository,
+    @Optional() private readonly aiAccess?: AiProjectAuthorizationService,
+    @Optional() private readonly mutation?: AiArtifactMutationService,
   ) {}
 
   async listByFinding(input: {
@@ -121,6 +127,7 @@ export class AiSuggestedFixService {
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
+    await this.aiAccess?.require(input.userId, organization.id, input.projectId, true);
 
     const { finding, conversionJob } = await this.loadFindingAndConversion(
       input.findingId,
@@ -169,6 +176,9 @@ export class AiSuggestedFixService {
         focusLineEnd: focusEnd,
         fieldName: finding.fieldName,
         reviewerInstruction: input.instruction,
+        authorizeProviderCall: async () => {
+          await this.aiAccess?.require(input.userId, organization.id, input.projectId, true);
+        },
       });
     } catch (error) {
       if (error instanceof ValidationExecutionError) {
@@ -222,6 +232,7 @@ export class AiSuggestedFixService {
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
+    await this.aiAccess?.require(input.userId, organization.id, input.projectId, true);
     const suggestion = await this.loadSuggestion(input.suggestionId, input.projectId, organization.id);
     if (suggestion.validationRunId !== input.validationRunId) {
       throw new NotFoundException({ code: 'AI_SUGGESTION_NOT_FOUND', message: 'Suggestion not found' });
@@ -309,10 +320,13 @@ export class AiSuggestedFixService {
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
+    await this.aiAccess?.require(input.userId, organization.id, input.projectId, true);
+    if (!this.mutation) throw new ServiceUnavailableException('Versioned artifact mutation is unavailable');
     const suggestion = await this.loadSuggestion(input.suggestionId, input.projectId, organization.id);
     if (suggestion.validationRunId !== input.validationRunId) {
       throw new NotFoundException({ code: 'AI_SUGGESTION_NOT_FOUND', message: 'Suggestion not found' });
     }
+    if (suggestion.status === 'APPROVED_APPLIED') return suggestion;
     if (suggestion.status !== 'VALIDATED') {
       throw new BadRequestException({
         code: 'AI_SUGGESTION_NOT_VALIDATED',
@@ -364,37 +378,9 @@ export class AiSuggestedFixService {
       updatedFiles,
     );
 
-    const now = new Date();
-    const marked = await this.suggestions.markApplied({
-      id: suggestion.id,
-      projectId: input.projectId,
-      organizationId: organization.id,
-      appliedBy: input.userId,
-      appliedAt: now,
-      previousResultReference,
-      appliedResultReference: newResultReference,
-    });
-    if (!marked) {
-      throw new ConflictException({
-        code: 'AI_SUGGESTION_CONFLICT',
-        message: 'Suggestion was modified concurrently before application completed',
-      });
-    }
-
-    await this.conversionJobs.updateResultReference(conversionJob.id, newResultReference);
-    await this.validationFindings.reviewFinding({
-      findingId: finding.id,
-      validationRunId: suggestion.validationRunId,
-      projectId: input.projectId,
-      organizationId: organization.id,
-      expectedStatus: ValidationFindingStatus.PENDING,
-      newStatus: ValidationFindingStatus.RESOLVED,
-      reviewedBy: input.userId,
-      reviewedAt: now,
-      reviewNote:
-        input.reviewNote?.trim() ||
-        `Applied validated AI suggestion ${suggestion.id}`,
-    });
+    await this.aiAccess?.require(input.userId, organization.id, input.projectId, true);
+    await this.mutation.apply(suggestion, input.userId, previousResultReference, newResultReference,
+      input.reviewNote?.trim() || `Applied validated AI suggestion ${suggestion.id}`);
 
     await this.safeAudit({
       actorUserId: input.userId,
@@ -411,7 +397,7 @@ export class AiSuggestedFixService {
       },
     });
 
-    return marked;
+    return this.loadSuggestion(suggestion.id, input.projectId, organization.id);
   }
 
   async rejectSuggestion(input: SuggestionActionCommand): Promise<AiFixSuggestionRecord> {
@@ -460,24 +446,18 @@ export class AiSuggestedFixService {
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
+    await this.aiAccess?.require(input.userId, organization.id, input.projectId, true);
+    if (!this.mutation) throw new ServiceUnavailableException('Versioned artifact mutation is unavailable');
     const suggestion = await this.loadSuggestion(input.suggestionId, input.projectId, organization.id);
-    if (suggestion.status !== 'APPROVED_APPLIED' || !suggestion.previousResultReference) {
+    if (suggestion.validationRunId !== input.validationRunId || suggestion.status !== 'APPROVED_APPLIED' ||
+        !suggestion.previousResultReference || !suggestion.appliedResultReference) {
       throw new BadRequestException({
         code: 'AI_SUGGESTION_ROLLBACK_UNAVAILABLE',
         message: 'Only an applied suggestion with a stored previous version can be rolled back',
       });
     }
 
-    await this.conversionJobs.updateResultReference(
-      suggestion.conversionJobId,
-      suggestion.previousResultReference,
-    );
-    const updated = await this.suggestions.markStatus(
-      suggestion.id,
-      input.projectId,
-      organization.id,
-      'STALE',
-    );
+    await this.mutation.rollback(suggestion);
 
     await this.safeAudit({
       actorUserId: input.userId,
@@ -492,7 +472,7 @@ export class AiSuggestedFixService {
       },
     });
 
-    return updated!;
+    return this.loadSuggestion(suggestion.id, input.projectId, organization.id);
   }
 
   private async authorizeScope(
@@ -540,6 +520,9 @@ export class AiSuggestedFixService {
         code: 'VALIDATION_CONVERSION_NOT_FOUND',
         message: 'Conversion output artifacts were not found',
       });
+    }
+    if (run.artifactFingerprint && run.artifactFingerprint !== validationArtifactFingerprint(conversionJob)) {
+      throw new ConflictException({ code: 'VALIDATION_ARTIFACT_OUTDATED', message: 'Validate the current code version first' });
     }
     return { finding, conversionJob };
   }

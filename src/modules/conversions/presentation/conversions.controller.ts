@@ -25,6 +25,7 @@ import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { PermissionsGuard } from '../../../shared/security/permissions.guard';
 import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
+import { ManagedWorkGuard } from './managed-work.guard';
 
 @ApiTags('Conversion Jobs')
 @ApiBearerAuth()
@@ -42,6 +43,7 @@ export class ConversionsController {
   ) {}
 
   @Post('projects/:projectId/conversions')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Submit single screen conversion job',
     description: 'Enqueues legacy screen source code for conversion.',
@@ -100,6 +102,7 @@ export class ConversionsController {
   }
 
   @Post('projects/:projectId/conversions/bulk')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Submit bulk screen conversion jobs',
     description: 'Enqueues multiple screens for batch processing.',
@@ -265,6 +268,7 @@ export class ConversionsController {
   }
 
   @Post('conversions/:id/retry')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Retry a failed conversion job',
     description: 'Re-enqueues failed conversion job.',
@@ -281,6 +285,7 @@ export class ConversionsController {
   }
 
   @Post('projects/:projectId/screens/:screenId/ai-remediate')
+  @UseGuards(ManagedWorkGuard)
   @ApiOperation({
     summary: 'Apply AI syntax patch to a failed COBOL program and re-run conversion',
     description:

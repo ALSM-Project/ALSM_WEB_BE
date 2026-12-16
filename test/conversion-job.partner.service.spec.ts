@@ -233,6 +233,21 @@ describe('ConversionJobService - convert on behalf of partner (UC-47)', () => {
     });
   });
 
+  it('applies the default bulk limit to staff Run All before creating jobs', async () => {
+    await expect(
+      service.startBulkForPartner('staff-1', 'org-a', PROJECT, {
+        screenIds: Array.from({ length: 201 }, () => SCREEN_A),
+      }),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'MAX_BULK_CONVERSION_ITEMS_EXCEEDED',
+        details: { maxItems: 200, requestedItems: 201 },
+      },
+    });
+    expect(jobs.create).not.toHaveBeenCalled();
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
+
   describe('bulk ("Run All")', () => {
     it('queues one job per screen, each with its own inputReference', async () => {
       const result = await service.startBulkForPartner('staff-1', 'org-a', PROJECT, {

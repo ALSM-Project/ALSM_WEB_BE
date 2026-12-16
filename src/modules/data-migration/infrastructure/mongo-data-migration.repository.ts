@@ -29,6 +29,14 @@ export class MongoDataMigrationDatasetRepository implements DataMigrationDataset
   ) {}
 
   private toRecord(doc: DataMigrationDatasetDocument): DataMigrationDatasetRecord {
+    const validation = doc.validation as unknown as ValidationSummary | undefined;
+    const legacyValueMessage = /^(?:Expected integer value, got|Invalid numeric characters in value|Invalid (?:calendar date|date format) "|Duplicate primary key "|Skipped duplicate primary key "|Value .* exceeds PostgreSQL INTEGER range)/i;
+    const safeValidation = validation && {
+      ...validation,
+      issues: (validation.issues ?? []).map((issue) => legacyValueMessage.test(issue.message)
+        ? { ...issue, message: issue.code.replace(/_/g, ' ').toLowerCase(), maskedValue: '[masked]' }
+        : issue),
+    };
     return {
       id: doc._id.toString(),
       organizationId: doc.organizationId.toString(),
@@ -44,7 +52,7 @@ export class MongoDataMigrationDatasetRepository implements DataMigrationDataset
       detectedLineLength: doc.detectedLineLength,
       estimatedRecordCount: doc.estimatedRecordCount,
       mapping: doc.mapping as unknown as DatasetMappingConfig | undefined,
-      validation: doc.validation as unknown as ValidationSummary | undefined,
+      validation: safeValidation,
       transformArtifact: doc.transformArtifact as unknown as DatasetTransformArtifactSummary | undefined,
       errorCode: doc.errorCode,
       errorMessage: doc.errorMessage,
@@ -184,6 +192,7 @@ export class MongoDataMigrationJobRepository implements DataMigrationJobReposito
       preparedRecordCount: doc.preparedRecordCount ?? 0,
       rejectedRecordCount: doc.rejectedRecordCount ?? 0,
       duplicatePolicy: doc.duplicatePolicy,
+      duplicatePolicyOverride: doc.duplicatePolicyOverride,
       manifestRelativePath: doc.manifestRelativePath,
       errorCode: doc.errorCode,
       errorMessage: doc.errorMessage,

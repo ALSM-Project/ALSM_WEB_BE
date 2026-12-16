@@ -1,5 +1,12 @@
 import { OrganizationRole, OrganizationType } from './organization.types';
 export type OrganizationAiProcessingPolicy = 'RULE_BASED_ONLY' | 'EXTERNAL_AI_ALLOWED';
+export interface OrganizationAiConsent {
+  policy: OrganizationAiProcessingPolicy;
+  validation: boolean;
+  suggestedFix: boolean;
+  updatedAt: Date;
+  updatedBy: string;
+}
 
 export interface OrganizationRecord {
   id: string;
@@ -9,6 +16,7 @@ export interface OrganizationRecord {
   status?: 'ACTIVE' | 'SUSPENDED' | 'TRIAL';
   activeContractNumber?: string;
   aiPrivacyPolicy?: OrganizationAiProcessingPolicy;
+  aiConsent?: OrganizationAiConsent;
   aiPolicyUpdatedAt?: Date;
   aiPolicyUpdatedBy?: string;
   limits?: {

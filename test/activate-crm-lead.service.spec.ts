@@ -40,7 +40,7 @@ describe('ActivateCrmLeadService (UC-64)', () => {
   let session: { withTransaction: MockFn; endSession: MockFn };
   let connection: { startSession: MockFn };
   let leads: { findById: MockFn; updateOne: MockFn };
-  let organizations: { findOne: MockFn; create: MockFn };
+  let organizations: { findOne: MockFn; find: MockFn; create: MockFn };
   let users: { findOne: MockFn };
   let audits: { create: MockFn };
   let contracts: { findOne: MockFn };
@@ -52,6 +52,7 @@ describe('ActivateCrmLeadService (UC-64)', () => {
     session: jest.fn().mockReturnThis(),
     select: jest.fn().mockReturnThis(),
     sort: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockReturnThis(),
     exec: jest.fn().mockResolvedValue(value),
   });
 
@@ -80,6 +81,7 @@ describe('ActivateCrmLeadService (UC-64)', () => {
     };
     organizations = {
       findOne: jest.fn().mockReturnValue(query(null)),
+      find: jest.fn().mockReturnValue(query([])),
       create: jest.fn().mockResolvedValue([{ _id: new Types.ObjectId(ORG_ID), name: 'Zenith Holdings' }]),
     };
     users = { findOne: jest.fn().mockReturnValue(query(null)) };
@@ -208,6 +210,31 @@ describe('ActivateCrmLeadService (UC-64)', () => {
     })], { session });
     expect(result).toMatchObject({ organizationId: ORG_ID, adminLinked: true, replayed: false, lead: { stage: 'WON' } });
     expect(session.endSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('upgrades the single trial workspace of the signer instead of creating another one', async () => {
+    users.findOne.mockReturnValue(query({ _id: new Types.ObjectId('6b8d90b0569ea93e27ad862c') }));
+    const trial = {
+      _id: new Types.ObjectId(ORG_ID), name: 'Clara Workspace', status: 'TRIAL',
+      set: jest.fn(), save: jest.fn().mockResolvedValue(undefined),
+    };
+    organizations.find.mockReturnValue(query([trial]));
+
+    const result = await service.execute(ACTOR_ID, LEAD_ID);
+
+    expect(result.organizationId).toBe(ORG_ID);
+    expect(organizations.create).not.toHaveBeenCalled();
+    expect(trial.set).toHaveBeenCalledWith(expect.objectContaining({ status: 'ACTIVE' }));
+    expect(trial.save).toHaveBeenCalledWith({ session });
+  });
+
+  it('does not guess between several workspaces of the signer', async () => {
+    users.findOne.mockReturnValue(query({ _id: new Types.ObjectId('6b8d90b0569ea93e27ad862c') }));
+    organizations.find.mockReturnValue(query([{ status: 'TRIAL' }, { status: 'TRIAL' }]));
+
+    await service.execute(ACTOR_ID, LEAD_ID);
+
+    expect(organizations.create).toHaveBeenCalledTimes(1);
   });
 
   it('requires the verified signer account before creating a customer organization', async () => {

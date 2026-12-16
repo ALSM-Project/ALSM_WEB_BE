@@ -206,7 +206,7 @@ describe('Enterprise VSAM-to-PostgreSQL Data Migration Engine', () => {
 
   const runIfCardDemo = HAS_CARDDEMO_FIXTURES ? it : it.skip;
 
-  runIfCardDemo('parses & transforms real CardDemo fixtures accurately across acctdata, custdata, carddata, cardxref (trimmed filler), and dailytran', async () => {
+  runIfCardDemo('parses & transforms real CardDemo fixtures accurately across all nine datasets', async () => {
     const cpyDir = path.join(CARDDEMO_ROOT, 'cpy');
     const cblDir = path.join(CARDDEMO_ROOT, 'cbl');
     const dataDir = path.join(CARDDEMO_ROOT, 'data');
@@ -237,6 +237,9 @@ describe('Enterprise VSAM-to-PostgreSQL Data Migration Engine', () => {
         { file: 'cardxref.txt', expectedTable: 'card_cross_references', expectedCount: 50 },
         { file: 'dailytran.txt', expectedTable: 'daily_transactions', expectedCount: 300 },
         { file: 'trantype.txt', expectedTable: 'transaction_types', expectedCount: 7 },
+        { file: 'discgrp.txt', expectedTable: 'disclosure_groups', expectedCount: 51 },
+        { file: 'tcatbal.txt', expectedTable: 'transaction_category_balances', expectedCount: 50 },
+        { file: 'trancatg.txt', expectedTable: 'transaction_categories', expectedCount: 18 },
       ];
 
       for (const sc of scenarios) {
@@ -251,6 +254,7 @@ describe('Enterprise VSAM-to-PostgreSQL Data Migration Engine', () => {
           copybooks,
           tables,
         );
+        expect(sample.estimatedRecordCount).toBe(sc.expectedCount);
         expect(mapping).toBeDefined();
         expect(mapping!.targetTableName).toBe(sc.expectedTable);
 
@@ -268,7 +272,7 @@ describe('Enterprise VSAM-to-PostgreSQL Data Migration Engine', () => {
         expect(validated.summary.passed).toBe(true);
 
         if (sc.file === 'custdata.txt') {
-          expect(validated.previewRows[0].parsedColumns.ssn).toMatch(/^\*+\d{4}$/);
+          expect(validated.previewRows[0].parsedColumns.ssn).toBe('[masked]');
         }
 
         const out = await transformer.transformDatasetToCsv({
@@ -306,69 +310,80 @@ describe('Enterprise VSAM-to-PostgreSQL Data Migration Engine', () => {
     }
   });
 
-  runIfCardDemo('enforces duplicate primary key policies honestly on discgrp.txt (REJECT_ON_CONFLICT vs SKIP_DUPLICATES)', async () => {
-    const cpyDir = path.join(CARDDEMO_ROOT, 'cpy');
-    const dataDir = path.join(CARDDEMO_ROOT, 'data');
-    const copybooks = parser.parseCopybookContent(
-      'CVTRA02Y',
-      'CVTRA02Y.cpy',
-      fs.readFileSync(path.join(cpyDir, 'CVTRA02Y.cpy'), 'utf8'),
-    );
-    const tables = introspector.getAllKnownVsamMappings();
-    const filePath = path.join(dataDir, 'discgrp.txt');
-    const sizeBytes = fs.statSync(filePath).size;
-    const mapping = introspector.suggestMapping('discgrp.txt', 50, 'FIXED_WIDTH_LINE', undefined, copybooks, tables)!;
-    const targetTable = tables.find((t) => t.tableName === 'disclosure_groups')!;
-
-    // Strict mode MUST flag the 48 single-PK duplicates cleanly
-    const strictRes = await validator.validateDatasetFile({
-      filePath,
-      sizeBytes,
-      mapping,
-      copybook: copybooks[0],
-      targetTable,
-    });
-    expect(strictRes.summary.totalRecords).toBe(51);
-    expect(strictRes.summary.duplicateKeyCount).toBe(48);
-    expect(strictRes.summary.passed).toBe(false);
-
-    // Explicit SKIP_DUPLICATES keeps the 3 distinct PK rows cleanly and reports 48 skipped
-    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'alsm-dup-'));
+  it('uses the entire declared key, keeps valid rows after an invalid one, and reports only masked values', async () => {
+    const table = introspector.parseCreateTableSql(
+      'CREATE TABLE category (part_a VARCHAR(6), part_b VARCHAR(6), amount NUMERIC(12, 3), PRIMARY KEY (part_a, part_b));',
+    )[0];
+    expect(table.primaryKeyColumns).toEqual(['part_a', 'part_b']);
+    expect(table.columns.slice(0, 2).every((column) => column.isPrimaryKey && !column.nullable)).toBe(true);
+    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'alsm-composite-key-'));
     try {
-      const skipRes = await transformer.transformDatasetToCsv({
+      const fileName = 'categories.csv';
+      const filePath = path.join(tmpOut, fileName);
+      fs.writeFileSync(filePath, 'part_a,part_b,amount\na|b,c,INVALIDTOKEN\na|b,c,1.125\na,b|c,2.375\na|b,c,3.625\na,d,4.6251\n\n');
+      const sizeBytes = fs.statSync(filePath).size;
+      const headers = ['part_a', 'part_b', 'amount'];
+      const mapping = introspector.suggestMapping(fileName, undefined, 'CSV', headers, [], [table])!;
+      const options = {
         dataset: {
-          id: 'ds-disc',
-          organizationId: 'org-1',
-          projectId: 'proj-card',
-          fileName: 'discgrp.txt',
-          extension: '.txt',
-          storageRelativePath: 'discgrp.txt',
-          sizeBytes,
-          sha256: 'h',
-          status: DataMigrationDatasetStatus.MAPPED,
-          detectedFormat: 'FIXED_WIDTH_LINE',
-          estimatedRecordCount: 51,
-          mapping: { ...mapping, duplicatePolicy: 'SKIP_DUPLICATES' },
-          uploadedBy: 'u1',
-          createdAt: new Date(),
-          updatedAt: new Date(),
+          id: 'dataset', organizationId: 'org', projectId: 'project', fileName,
+          extension: '.csv', storageRelativePath: 'categories.csv', sizeBytes, sha256: 'sha',
+          status: DataMigrationDatasetStatus.MAPPED, detectedFormat: 'CSV' as const,
+          estimatedRecordCount: 6, mapping, uploadedBy: 'user', createdAt: new Date(), updatedAt: new Date(),
         },
         sourceFilePath: filePath,
         outputDirAbs: tmpOut,
-        preparedRelPath: 'data/datasets/disclosure_groups.csv',
-        rejectedRelPath: 'data/reports/ds-disc-rejected.csv',
-        reportRelPath: 'data/reports/ds-disc-report.json',
-        mapping: { ...mapping, duplicatePolicy: 'SKIP_DUPLICATES' },
-        copybook: copybooks[0],
-        targetTable,
-        allowPartialRejections: true,
-      });
-      expect(skipRes.status).toBe('COMPLETED_WITH_REJECTIONS');
-      expect(skipRes.datasetSummary.preparedRecords).toBe(3);
-      expect(skipRes.datasetSummary.rejectedRecords).toBe(48);
+        preparedRelPath: 'prepared.csv',
+        rejectedRelPath: 'rejected.csv',
+        reportRelPath: 'report.json',
+        targetTable: table,
+      };
+
+      const skipMapping = { ...mapping, duplicatePolicy: 'SKIP_DUPLICATES' as const };
+      const scan = await validator.validateDatasetFile({ filePath, sizeBytes, targetTable: table, mapping: skipMapping });
+      expect(scan.summary).toMatchObject({ totalRecords: 6, validRecords: 2, invalidRecords: 3, duplicateKeyCount: 1 });
+      const result = await transformer.transformDatasetToCsv({ ...options, mapping: skipMapping });
+      expect(result.datasetSummary).toMatchObject({ sourceRecords: 6, preparedRecords: 2, rejectedRecords: 4, skippedDuplicateRecords: 1 });
+      const rejected = fs.readFileSync(path.join(tmpOut, 'reports/rejected.csv'), 'utf8');
+      expect(rejected).toContain('categories.csv,2,amount,amount,INVALID_NUMERIC');
+      expect(rejected).toContain('DUPLICATE_PRIMARY_KEY_SKIPPED');
+      expect(rejected).toContain('NUMERIC_OVERFLOW');
+      expect(rejected).toContain('BLANK_RECORD');
+      expect(rejected).toContain('suggested_resolution');
+      expect(rejected).not.toContain('INVALIDTOKEN');
+      expect(rejected).not.toContain('a|b');
+      expect(fs.readFileSync(path.join(tmpOut, 'prepared/prepared.csv'), 'utf8')).toContain('a|b,c,1.125\na,b|c,2.375');
+
+      await expect(transformer.transformDatasetToCsv({ ...options, mapping })).rejects.toThrow('4 rejected record(s)');
+      const upsert = await transformer.transformDatasetToCsv({ ...options, mapping: { ...mapping, duplicatePolicy: 'UPSERT' } });
+      expect(upsert.datasetSummary).toMatchObject({ preparedRecords: 2, rejectedRecords: 3, skippedDuplicateRecords: 1 });
+      expect(fs.readFileSync(path.join(tmpOut, 'prepared/prepared.csv'), 'utf8')).toContain('a|b,c,3.625');
     } finally {
       fs.rmSync(tmpOut, { recursive: true, force: true });
     }
+  });
+
+  it('detects the physical group key for an inline COBOL FD layout and slices UTF-8 fields by byte', () => {
+    const [copybook] = parser.parseSourceFiles([{
+      name: 'RATES.cbl',
+      content: [
+        'SELECT RATES-FILE ASSIGN TO RATES RECORD KEY IS RATE-KEY.',
+        'FD RATES-FILE.',
+        '01 RATE-RECORD.',
+        '  05 RATE-KEY.',
+        '    10 REGION PIC X(02).',
+        '    10 CODE PIC X(02).',
+        '  05 AMOUNT PIC S99V99.',
+        '  05 FILLER PIC X(1).',
+      ].join('\n'),
+    }]);
+    expect(copybook.recordKeyFields).toEqual(['REGION', 'CODE']);
+    const [table] = introspector.introspectProjectTables([], [copybook]);
+    expect(table.primaryKeyColumns).toEqual(['region', 'code']);
+    const rules = introspector.buildFieldMappings(copybook, table);
+    const row = validator.parseMappedRecord('é01019J', 1, rules, table, true, copybook);
+    expect(row).toMatchObject({ columns: { region: 'é', code: '01', amount: '-1.91' }, issues: [] });
+    expect(row.key).toBe('["é","01"]');
   });
 
   it('keeps Export Option A free of customer data and gates Option B until prepared artifacts exist', async () => {

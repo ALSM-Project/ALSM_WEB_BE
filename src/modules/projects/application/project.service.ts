@@ -17,6 +17,7 @@ import {
   ProjectRepository,
   ProjectStatus,
 } from '../domain/project.types';
+import { workspaceServiceMode } from '../../crm/domain/contract-entitlement';
 
 @Injectable()
 export class ProjectService {
@@ -52,11 +53,12 @@ export class ProjectService {
       OrganizationRole.MEMBER,
     ]);
 
+    // A workspace running on a contract follows that contract's service mode; only a workspace without
+    // one falls back to its organization type.
     const isPartnerOrManagedOrg =
-      organization.type === OrganizationType.PARTNER ||
-      organization.type === OrganizationType.ENTERPRISE ||
-      organization.serviceMode === 'ALSM_MANAGED' ||
-      (organization.serviceMode as string) === 'WE_CONVERT_FOR_YOU';
+      workspaceServiceMode(organization.serviceMode) === 'ALSM_MANAGED' ||
+      (!organization.activeContractNumber &&
+        (organization.type === OrganizationType.PARTNER || organization.type === OrganizationType.ENTERPRISE));
     const effectiveServiceType = input.serviceType || (isPartnerOrManagedOrg ? 'MANAGED' : 'SELF_SERVICE');
     const isManaged = effectiveServiceType === 'MANAGED';
     const scopedContractId = await this.contractBilling?.assertProjectCreation(organization.id, input.contractId, input.contractNumber, isManaged);

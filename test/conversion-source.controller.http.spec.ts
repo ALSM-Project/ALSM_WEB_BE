@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const request = require('supertest');
@@ -13,7 +14,10 @@ describe('POST /projects/:projectId/conversion-sources (HTTP)', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [ConversionSourceController],
-      providers: [{ provide: UploadConversionSourceService, useValue: upload }],
+      providers: [
+        { provide: UploadConversionSourceService, useValue: upload },
+        { provide: ConfigService, useValue: new ConfigService({ MAX_UPLOAD_FILES_PER_REQUEST: 2 }) },
+      ],
     })
       .overrideGuard(JwtAuthGuard)
       .useValue({
@@ -78,5 +82,17 @@ describe('POST /projects/:projectId/conversion-sources (HTTP)', () => {
       .post('/projects/6650aa00aa00aa00aa00aa01/conversion-sources')
       .expect((res: { status: number }) => expect(res.status).toBeGreaterThanOrEqual(400));
     expect(upload.execute.mock.calls[0][3]).toEqual([]);
+  });
+
+  it('rejects a multipart request over the configured limit before storing any files', async () => {
+    const response = await request(app.getHttpServer())
+      .post('/projects/6650aa00aa00aa00aa00aa01/conversion-sources')
+      .attach('files', Buffer.from('A'), 'A.bms')
+      .attach('files', Buffer.from('B'), 'B.bms')
+      .attach('files', Buffer.from('C'), 'C.bms');
+
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ code: 'MAX_FILES_EXCEEDED', details: { maxFiles: 2 } });
+    expect(upload.execute).not.toHaveBeenCalled();
   });
 });

@@ -387,7 +387,7 @@ export class CobolCopybookParserService {
         }
 
         if (item.usage === 'COMP-3' || item.usage === 'PACKED-DECIMAL') {
-          byteLength = Math.floor((picInfo.byteLength + 1) / 2) + 1;
+          byteLength = Math.ceil((picInfo.byteLength + 1) / 2);
           unsupportedReason = `Packed-decimal (${item.usage}) on field "${item.name}" requires prior ASCII/text unpacking`;
         } else if (item.usage === 'COMP' || item.usage === 'BINARY') {
           byteLength = picInfo.byteLength <= 4 ? 2 : picInfo.byteLength <= 9 ? 4 : 8;
@@ -468,6 +468,7 @@ export class CobolCopybookParserService {
     const lines = preprocessCobolLines(content);
     const clauses = collectClauses(lines);
     const selectToDd = new Map<string, string>();
+    const keyByFile = new Map<string, string>();
     const results: CopybookLayout[] = [];
 
     let currentFd: string | undefined;
@@ -483,6 +484,22 @@ export class CobolCopybookParserService {
         fdBlock.join('.\n') + '.',
         [dd],
       );
+      const keyName = keyByFile.get(currentFd);
+      if (keyName) {
+        const items = fdBlock.map(parseDataItemClause).filter((item): item is ParsedItem => item !== null);
+        const index = items.findIndex((item) => item.name === keyName);
+        const key = items[index];
+        if (key) {
+          const end = items.findIndex((item, i) => i > index && item.level <= key.level);
+          const keyFields = key.hasPic ? [key] : items.slice(index + 1, end === -1 ? undefined : end).filter((item) => item.hasPic);
+          const names = keyFields.map((item) => item.name);
+          for (const layout of parsed) {
+            if (names.length && names.every((name) => layout.fields.some((field) => field.name === name && !field.isFiller))) {
+              layout.recordKeyFields = names;
+            }
+          }
+        }
+      }
       results.push(...parsed);
       fdBlock = [];
     };
@@ -490,7 +507,10 @@ export class CobolCopybookParserService {
     for (const clause of clauses) {
       const selectMatch = clause.match(/\bSELECT\s+([A-Za-z0-9-]+)\s+ASSIGN\s+(?:TO\s+)?(?:[A-Z]+-)?([A-Za-z0-9-]+)/i);
       if (selectMatch) {
-        selectToDd.set(selectMatch[1].toUpperCase(), selectMatch[2].toUpperCase());
+        const file = selectMatch[1].toUpperCase();
+        selectToDd.set(file, selectMatch[2].toUpperCase());
+        const keyMatch = clause.match(/\bRECORD\s+KEY\s+(?:IS\s+)?([A-Za-z0-9-]+)/i);
+        if (keyMatch) keyByFile.set(file, keyMatch[1].toUpperCase());
         continue;
       }
 

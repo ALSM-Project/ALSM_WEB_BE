@@ -64,6 +64,7 @@ export class OrganizationContextService {
     userId: string,
     requestedOrganizationId?: string,
     projectId?: string,
+    options?: { provisionWorkspace?: boolean },
   ): Promise<OrganizationRecord> {
     const allocated = projectId ? await this.organizationOfAllocatedProject(userId, projectId) : null;
     if (allocated) return allocated;
@@ -85,7 +86,7 @@ export class OrganizationContextService {
 
     let organization = await this.organizations.findFirstForMember(userId);
     if (!organization) {
-      if (this.users) {
+      if (this.users && options?.provisionWorkspace !== false) {
         const user = await this.users.findById(userId);
         if (user && typeof this.organizations.create === 'function') {
           const orgName = user.fullName ? `${user.fullName}'s Workspace` : 'Personal Workspace';

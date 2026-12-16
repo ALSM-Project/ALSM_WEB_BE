@@ -174,7 +174,7 @@ describe('Internal Staff Portal & Platform Administration Workflows', () => {
       expect(mockLead.save).toHaveBeenCalled();
     });
 
-    it('3.11.5: schedules demo with generated Google Meet link', async () => {
+    it('3.11.5: records a demo with the meeting link pending', async () => {
       const updated = await salesCrmService.scheduleDemo('sales-user-1', 'lead-1', {
         title: 'Platform Architecture Walkthrough',
         scheduledAt: new Date(Date.now() + 86400000).toISOString(),
@@ -182,7 +182,7 @@ describe('Internal Staff Portal & Platform Administration Workflows', () => {
 
       expect(updated.stage).toBe('QUALIFIED');
       expect(mockLead.demos.length).toBe(1);
-      expect(mockLead.demos[0].meetLink).toContain('meet.google.com');
+      expect(mockLead.demos[0].meetLink).toBe('');
     });
 
     it('3.11.6: quote with a discount enters the persisted approval queue', async () => {

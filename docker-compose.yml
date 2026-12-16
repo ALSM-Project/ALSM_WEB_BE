@@ -55,23 +55,27 @@ services:
 
   redis:
     image: redis:8-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --maxmemory-policy
-      - noeviction
+      - /bin/sh
+      - -ec
+      - |
+        set -- redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction
+        if [ -n "$$REDIS_PASSWORD" ]; then
+          set -- "$$@" --requirepass "$$REDIS_PASSWORD"
+        fi
+        exec "$$@"
 
     volumes:
       - redis_data:/data
 
     healthcheck:
       test:
-        - CMD
-        - redis-cli
-        - ping
+        - CMD-SHELL
+        - 'if [ -n "$$REDIS_PASSWORD" ]; then export REDISCLI_AUTH="$$REDIS_PASSWORD"; fi; redis-cli ping'
       interval: 10s
       timeout: 5s
       retries: 5

@@ -8,6 +8,7 @@ import type {
   FieldMappingRule,
   MaskedPreviewRow,
   RecordFormatMode,
+  TargetColumnSchema,
   TargetTableSchema,
   ValidationIssue,
   ValidationSummary,
@@ -48,6 +49,22 @@ const OVERPUNCH_MAP: Record<string, { sign: '+' | '-'; digit: string }> = {
 };
 
 const MAX_RECORDED_ISSUES = 200;
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const sensitiveColumn = /card.*(?:num|number)|\bpan\b|cvv|\bcvc\b|ssn|password|secret|phone|email|birth|\bdob\b|govt|tax|first.?name|last.?name|middle.?name|embossed.?name|addr|customer.?name/i;
+
+export function reportResolution(code: string): string {
+  if (code.startsWith('DUPLICATE_')) return 'Verify every primary key column and correct duplicate source records if needed.';
+  if (code === 'INVALID_MAPPING') return 'Confirm the mapping for this column against the source layout and target schema.';
+  if (code.includes('NUMERIC')) return 'Check the numeric field, sign, decimal scale and target precision.';
+  if (code === 'INVALID_DATE') return 'Check the source date and its mapped format.';
+  if (code === 'FOREIGN_KEY_VIOLATION') return 'Load the referenced parent record or correct the foreign key.';
+  if (code === 'UNIQUE_CONSTRAINT_VIOLATION') return 'Check the named unique constraint and conflicting records.';
+  if (code === 'CHECK_CONSTRAINT_VIOLATION') return 'Correct the value that violates the named check constraint.';
+  if (code === 'BLANK_RECORD') return 'Remove the empty record from the extract.';
+  if (code.includes('ENCODING')) return 'Export the source as valid UTF-8 and check fixed-width byte boundaries.';
+  if (code.includes('LONG') || code.includes('SHORT')) return 'Check the copybook and field widths against the source extract.';
+  return 'Check the required field and confirm its mapping.';
+}
 
 export function maskSensitiveValue(value: string | null | undefined, hintName?: string): string {
   if (!value) return '';
@@ -80,7 +97,7 @@ export function decodeCobolDisplayNumeric(
     const unsigned = trimmed.replace(/^[+-]/, '');
     if (explicitMode === 'INTEGER') {
       if (unsigned.includes('.')) {
-        return { ok: false, error: `Expected integer value, got "${trimmed}"` };
+        return { ok: false, error: 'Expected an integer without a decimal point' };
       }
       const normInt = unsigned.replace(/^0+(?=\d)/, '') || '0';
       return { ok: true, value: `${sign === '-' && normInt !== '0' ? '-' : ''}${normInt}` };
@@ -88,13 +105,17 @@ export function decodeCobolDisplayNumeric(
     const [intRaw, fracRaw = ''] = unsigned.split('.');
     const intClean = intRaw.replace(/^0+(?=\d)/, '') || '0';
     if (decimalScale > 0) {
+      if (/[1-9]/.test(fracRaw.slice(decimalScale))) {
+        return { ok: false, error: 'Fractional digits exceed the source decimal scale' };
+      }
       const paddedFrac = fracRaw.padEnd(decimalScale, '0').slice(0, decimalScale);
       return {
         ok: true,
         value: `${sign === '-' && (intClean !== '0' || !/^0+$/.test(paddedFrac)) ? '-' : ''}${intClean}.${paddedFrac}`,
       };
     }
-    return { ok: true, value: fracRaw ? `${sign}${intClean}.${fracRaw}` : `${sign}${intClean}` };
+    const finalSign = intClean === '0' && !/[1-9]/.test(fracRaw) ? '' : sign;
+    return { ok: true, value: fracRaw ? `${finalSign}${intClean}.${fracRaw}` : `${finalSign}${intClean}` };
   }
 
   let sign: '+' | '-' = '+';
@@ -113,7 +134,7 @@ export function decodeCobolDisplayNumeric(
   }
 
   if (!/^\d+$/.test(work)) {
-    return { ok: false, error: `Invalid numeric characters in value "${rawInput}"` };
+    return { ok: false, error: 'Invalid numeric characters' };
   }
 
   if (decimalScale <= 0) {
@@ -152,21 +173,30 @@ export function normalizeDateValue(rawInput: string): { ok: true; value: string 
     day = Number(compactMatch[3]);
     iso = `${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`;
   } else {
-    return { ok: false, error: `Invalid date format "${trimmed}" (expected YYYY-MM-DD or YYYYMMDD)` };
+    return { ok: false, error: 'Invalid date format (expected YYYY-MM-DD or YYYYMMDD)' };
   }
 
   const d = new Date(Date.UTC(year, month - 1, day));
   if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
-    return { ok: false, error: `Invalid calendar date "${iso}"` };
+    return { ok: false, error: 'Invalid calendar date' };
   }
   return { ok: true, value: iso };
 }
 
 /** Splits an RFC-4180 CSV line cleanly (supports quoted fields and escaped quotes `""`). */
 export function parseCsvLine(line: string): string[] {
-  const result: string[] = [];
+  return parseCsvCells(line).map((cell) => cell.value);
+}
+
+export function parsePreparedCsvLine(line: string): (string | null)[] {
+  return parseCsvCells(line).map(({ value, quoted }) => !quoted && value === '\\N' ? null : value);
+}
+
+function parseCsvCells(line: string): { value: string; quoted: boolean }[] {
+  const result: { value: string; quoted: boolean }[] = [];
   let current = '';
   let inQuotes = false;
+  let quoted = false;
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
@@ -182,15 +212,17 @@ export function parseCsvLine(line: string): string[] {
     } else {
       if (ch === '"') {
         inQuotes = true;
+        quoted = true;
       } else if (ch === ',') {
-        result.push(current);
+        result.push({ value: current, quoted });
         current = '';
+        quoted = false;
       } else {
         current += ch;
       }
     }
   }
-  result.push(current);
+  result.push({ value: current, quoted });
   return result;
 }
 
@@ -203,8 +235,119 @@ export interface DetectedFileSample {
   diagnosticMessage?: string;
 }
 
+export function migrationRowPreview(
+  columns: Record<string, string | null>,
+  rules: FieldMappingRule[],
+  maskAll = false,
+): Record<string, string | null> {
+  return Object.fromEntries(rules.map((rule) => {
+    const column = rule.targetColumnName;
+    const value = columns[column] ?? null;
+    const sensitive = rule.sensitive || sensitiveColumn.test(column) || sensitiveColumn.test(rule.sourceFieldName);
+    return [column, value !== null && (maskAll || sensitive) ? '[masked]' : value];
+  }));
+}
+
 @Injectable()
 export class RecordParserValidatorService {
+  parseMappedRecord(
+    rawRow: string | Buffer,
+    rowNumber: number,
+    rules: FieldMappingRule[],
+    table: TargetTableSchema,
+    allowTrimmedFiller: boolean,
+    copybook?: CopybookLayout,
+    csv?: { values: string[]; headerIndex: Map<string, number> },
+  ): { columns: Record<string, string | null>; issues: ValidationIssue[]; key?: string } {
+    const columns: Record<string, string | null> = Object.create(null);
+    const issues: ValidationIssue[] = [];
+    const bytes = Buffer.isBuffer(rawRow) ? rawRow : Buffer.from(rawRow, 'utf8');
+    if (bytes.length === 0 || (typeof rawRow === 'string' && !rawRow.trim())) {
+      return { columns, issues: [{ rowNumber, code: 'BLANK_RECORD', message: 'Record is empty' }] };
+    }
+    if (typeof rawRow === 'string' && hasInvalidControlOrReplacementChar(rawRow)) {
+      return { columns, issues: [{ rowNumber, code: 'INVALID_ENCODING', message: 'Record contains invalid UTF-8 or control bytes' }] };
+    }
+
+    if (!csv && copybook) {
+      const min = allowTrimmedFiller ? copybook.minMeaningfulLength : copybook.recordLength;
+      const max = copybook.recordLength;
+      if (bytes.length < min || bytes.length > max) {
+        return { columns, issues: [{
+          rowNumber,
+          code: bytes.length < min ? 'RECORD_TOO_SHORT' : 'RECORD_TOO_LONG',
+          message: `Record length ${bytes.length} bytes is outside the copybook range ${min}–${max}`,
+        }] };
+      }
+    }
+    for (const rule of rules) {
+      const col = table.columns.find((candidate) => candidate.name === rule.targetColumnName);
+      const field = copybook?.fields.find((candidate) => candidate.name === rule.sourceFieldName);
+      const issue = (code: string, message: string) => issues.push({
+        rowNumber, fieldName: rule.sourceFieldName, targetColumn: rule.targetColumnName, code, message,
+      });
+      if (!col) {
+        issue('INVALID_MAPPING', 'Mapped target column does not exist');
+        continue;
+      }
+      if (rule.transform === 'CONSTANT_DEFAULT') continue;
+      let raw: string;
+      if (csv) {
+        const index = csv.headerIndex.get(rule.sourceFieldName.toLowerCase());
+        if (index === undefined) {
+          issue('INVALID_MAPPING', 'Mapped source header does not exist');
+          continue;
+        }
+        if (index >= csv.values.length) {
+          issue('RECORD_TOO_SHORT', 'CSV row is missing a mapped field');
+          continue;
+        }
+        raw = csv.values[index];
+      } else {
+        const { sourceByteOffset: offset, sourceByteLength: length } = rule;
+        if (offset === undefined || length === undefined || !Number.isInteger(offset) || !Number.isInteger(length) ||
+            offset < 0 || length <= 0 || !field || field.isFiller || offset !== field.byteOffset || length !== field.byteLength) {
+          issue('INVALID_MAPPING', 'Mapped byte range does not match a copybook field');
+          continue;
+        }
+        if (offset + length > bytes.length) {
+          issue('RECORD_TOO_SHORT', 'Record ends before the mapped field');
+          continue;
+        }
+        try {
+          raw = utf8Decoder.decode(bytes.subarray(offset, offset + length));
+        } catch {
+          issue('INVALID_ENCODING', 'Mapped field splits a character or contains invalid UTF-8');
+          continue;
+        }
+      }
+      if (field?.numeric && !field.signed && !/^\d*$/.test(raw.trim()) &&
+          (rule.transform === 'INTEGER' || rule.transform === 'DECIMAL')) {
+        issue('INVALID_NUMERIC', 'Unsigned DISPLAY field must contain digits');
+        continue;
+      }
+      if (field?.signed && field.signPosition === 'LEADING' && !field.signSeparate && OVERPUNCH_MAP[raw[0]]) {
+        const leading = OVERPUNCH_MAP[raw[0]];
+        raw = leading.sign + leading.digit + raw.slice(1);
+      }
+      const decoded = this.decodeFieldValue(raw, rule, field?.decimalScale ?? 0, col);
+      if (decoded.ok) columns[col.name] = decoded.value;
+      else issue(decoded.code, decoded.message);
+    }
+
+    const keyColumns = table.primaryKeyColumns;
+    if (issues.length === 0 && keyColumns.some((name) => columns[name] == null || columns[name] === '')) {
+      issues.push({
+        rowNumber, targetColumn: keyColumns.join(', '), code: 'NULL_PRIMARY_KEY',
+        message: 'Every primary key column must be mapped and nonblank', constraint: 'PRIMARY KEY',
+      });
+    }
+    return {
+      columns, issues,
+      key: issues.length === 0 && keyColumns.length ? JSON.stringify(keyColumns.map((name) => columns[name])) : undefined,
+    };
+  }
+
   detectFileSample(filePath: string, totalSizeBytes: number): DetectedFileSample {
     const sampleSize = Math.min(65536, totalSizeBytes);
     const fd = fs.openSync(filePath, 'r');
@@ -215,15 +358,16 @@ export class RecordParserValidatorService {
       fs.closeSync(fd);
     }
 
-    // Check binary / EBCDIC density before assuming ASCII text
-    let controlOrNonAsciiCount = 0;
-    for (let i = 0; i < buf.length; i++) {
-      const b = buf[i];
-      if (b === 0x00 || (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) || b >= 0x80) {
-        controlOrNonAsciiCount++;
-      }
+    const sampledPart = sampleSize < totalSizeBytes;
+    let textSample: string;
+    try {
+      textSample = new TextDecoder('utf-8', { fatal: true }).decode(buf, { stream: sampledPart });
+    } catch {
+      textSample = buf.toString('utf8');
     }
-    if (buf.length > 0 && controlOrNonAsciiCount / buf.length > 0.08) {
+    const controls = buf.filter((b) => b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d).length;
+    const invalidCharacters = (textSample.match(/\uFFFD/g) ?? []).length;
+    if (buf.length > 0 && (controls + invalidCharacters) / buf.length > 0.08) {
       return {
         format: 'AUTO',
         encodingStatus: 'UNSUPPORTED_BINARY_OR_EBCDIC',
@@ -233,41 +377,44 @@ export class RecordParserValidatorService {
       };
     }
 
-    const textSample = buf.toString('utf8');
+    const encodingStatus = controls || invalidCharacters ? 'MIXED_CONTROL_BYTES' : 'UTF8_ASCII_OK';
     const ext = path.extname(filePath).toLowerCase();
-    const lines = textSample.split(/\r?\n/).filter((l) => l.length > 0);
+    const lastNewline = textSample.lastIndexOf('\n');
+    const hasLineBreak = lastNewline >= 0;
+    const countableText = sampledPart && hasLineBreak ? textSample.slice(0, lastNewline + 1) : textSample;
+    const lines = countableText ? countableText.split(/\r?\n/) : [];
+    if (countableText.endsWith('\n')) lines.pop();
+    const firstDataLine = lines.find((line) => line.length > 0);
+    const sampledBytes = sampledPart ? Buffer.byteLength(countableText) : totalSizeBytes;
+    const estimate = sampledPart && lines.length
+      ? Math.max(lines.length, Math.round((totalSizeBytes * lines.length) / Math.max(1, sampledBytes)))
+      : lines.length;
 
     if (ext === '.csv') {
       const headers = lines[0] ? parseCsvLine(lines[0]).map((h) => h.trim()) : [];
-      const avgLineBytes = lines.length > 0 ? Math.max(1, Math.round(sampleSize / lines.length)) : 1;
       return {
         format: 'CSV',
-        encodingStatus: 'UTF8_ASCII_OK',
-        detectedLineLength: lines[0]?.length,
+        encodingStatus,
+        detectedLineLength: lines[0] === undefined ? undefined : Buffer.byteLength(lines[0]),
         csvHeaders: headers,
-        estimatedRecordCount: Math.max(0, Math.round(totalSizeBytes / avgLineBytes) - 1),
+        estimatedRecordCount: Math.max(0, estimate - 1),
       };
     }
 
-    if (lines.length > 1 || (lines.length === 1 && /\r?\n/.test(textSample))) {
-      const detectedLineLength = lines[0]?.length;
-      const avgBytesPerLine = lines.length > 0 ? sampleSize / lines.length : totalSizeBytes;
-      const estimatedRecordCount =
-        sampleSize === totalSizeBytes
-          ? lines.length
-          : Math.max(lines.length, Math.round(totalSizeBytes / Math.max(1, avgBytesPerLine)));
+    if (hasLineBreak) {
+      const detectedLineLength = firstDataLine === undefined ? undefined : Buffer.byteLength(firstDataLine);
       return {
         format: 'FIXED_WIDTH_LINE',
-        encodingStatus: 'UTF8_ASCII_OK',
+        encodingStatus,
         detectedLineLength,
-        estimatedRecordCount,
+        estimatedRecordCount: estimate,
       };
     }
 
     return {
       format: 'FIXED_WIDTH_CONTINUOUS',
-      encodingStatus: 'UTF8_ASCII_OK',
-      detectedLineLength: lines[0]?.length,
+      encodingStatus,
+      detectedLineLength: lines[0] === undefined ? undefined : Buffer.byteLength(lines[0]),
       estimatedRecordCount: totalSizeBytes > 0 ? 1 : 0,
     };
   }
@@ -354,94 +501,35 @@ export class RecordParserValidatorService {
     const previewRows: MaskedPreviewRow[] = [];
     const maxPreview = options.maxPreviewRows ?? 25;
 
-    const pkColNames = options.targetTable.primaryKeyColumns;
     const csvHeaderIndex = new Map<string, number>();
-
-    const processRawRow = (rawRow: string, rowNum: number, csvValues?: string[]) => {
+    const processRawRow = (rawRow: string | Buffer, rowNum: number, csvValues?: string[]) => {
       totalRecords++;
-      const rowIssues: ValidationIssue[] = [];
-      const parsedCols: Record<string, string | null> = {};
+      const { columns, issues: rowIssues, key } = this.parseMappedRecord(
+        rawRow, rowNum, options.mapping.fieldMappings, options.targetTable,
+        options.mapping.allowTrimmedTrailingFiller, options.copybook,
+        csvValues ? { values: csvValues, headerIndex: csvHeaderIndex } : undefined,
+      );
 
-      if (options.mapping.formatMode !== 'CSV' && options.copybook) {
-        const expectedLen = options.copybook.recordLength;
-        const minLen = options.mapping.allowTrimmedTrailingFiller
-          ? options.copybook.minMeaningfulLength
-          : expectedLen;
-        if (rawRow.length < minLen) {
-          truncationRiskCount++;
+      if (rowIssues.some(({ code }) => code === 'RECORD_TOO_SHORT' || code === 'RECORD_TOO_LONG')) truncationRiskCount++;
+      if (key !== undefined && seenPks.has(key)) {
+        duplicateKeyCount++;
+        duplicateKeys.add(key);
+        if (options.mapping.duplicatePolicy !== 'UPSERT') {
+          const skipped = options.mapping.duplicatePolicy === 'SKIP_DUPLICATES';
           rowIssues.push({
             rowNumber: rowNum,
-            code: 'RECORD_TOO_SHORT',
-            message: `Record length ${rawRow.length} is shorter than minimum required length ${minLen} (declared ${expectedLen})`,
+            targetColumn: options.targetTable.primaryKeyColumns.join(', '),
+            constraint: 'PRIMARY KEY',
+            code: skipped ? 'DUPLICATE_PRIMARY_KEY_SKIPPED' : 'DUPLICATE_PRIMARY_KEY',
+            message: skipped ? 'Duplicate full primary key skipped' : 'Duplicate full primary key',
           });
-        } else if (rawRow.length > expectedLen) {
-          truncationRiskCount++;
-          rowIssues.push({
-            rowNumber: rowNum,
-            code: 'RECORD_TOO_LONG',
-            message: `Record length ${rawRow.length} exceeds copybook record length ${expectedLen}`,
-          });
-        }
-      }
-
-      for (const rule of options.mapping.fieldMappings) {
-        if (rule.transform === 'CONSTANT_DEFAULT') {
-          parsedCols[rule.targetColumnName] = null;
-          continue;
-        }
-
-        let rawSlice = '';
-        if (options.mapping.formatMode === 'CSV' && csvValues) {
-          const colIdx = csvHeaderIndex.get(rule.sourceFieldName.toLowerCase());
-          rawSlice = colIdx !== undefined ? (csvValues[colIdx] ?? '') : '';
-        } else {
-          const offset = rule.sourceByteOffset ?? 0;
-          const length = rule.sourceByteLength ?? 0;
-          rawSlice = rawRow.slice(offset, offset + length);
-        }
-
-        const cpyField = options.copybook?.fields.find((f) => f.name === rule.sourceFieldName);
-        const colSpec = options.targetTable.columns.find((c) => c.name === rule.targetColumnName);
-        const decoded = this.decodeFieldValue(rawSlice, rule, cpyField?.decimalScale ?? 0, colSpec);
-
-        if (!decoded.ok) {
-          rowIssues.push({
-            rowNumber: rowNum,
-            fieldName: rule.sourceFieldName,
-            targetColumn: rule.targetColumnName,
-            code: decoded.code,
-            message: decoded.message,
-            maskedValue: rule.sensitive ? maskSensitiveValue(rawSlice, rule.sourceFieldName) : undefined,
-          });
-        } else {
-          parsedCols[rule.targetColumnName] = decoded.value;
-        }
-      }
-
-      // Check primary key presence + duplicate key tracking
-      const pkVal = pkColNames.map((k) => parsedCols[k] ?? '').join('|');
-      if (pkColNames.length > 0 && pkColNames.some((k) => parsedCols[k] === null || parsedCols[k] === '')) {
-        rowIssues.push({
-          rowNumber: rowNum,
-          targetColumn: pkColNames.join(','),
-          code: 'NULL_PRIMARY_KEY',
-          message: `Primary key column(s) (${pkColNames.join(', ')}) cannot be empty`,
-        });
-      } else if (pkColNames.length > 0) {
-        if (seenPks.has(pkVal)) {
-          duplicateKeyCount++;
-          duplicateKeys.add(pkVal);
-          if (options.mapping.duplicatePolicy === 'REJECT_ON_CONFLICT') {
-            rowIssues.push({
-              rowNumber: rowNum,
-              targetColumn: pkColNames.join(','),
-              code: 'DUPLICATE_PRIMARY_KEY',
-              message: `Duplicate primary key "${pkVal}" conflicts with target PK (${pkColNames.join(', ')})`,
-            });
+          if (skipped) {
+            rowIssues.forEach(recordIssue);
+            return;
           }
-        } else {
-          seenPks.add(pkVal);
         }
+      } else if (key !== undefined) {
+        seenPks.add(key);
       }
 
       if (rowIssues.length > 0) {
@@ -452,19 +540,11 @@ export class RecordParserValidatorService {
       }
 
       if (previewRows.length < maxPreview) {
-        const maskedCols: Record<string, string | null> = {};
-        for (const rule of options.mapping.fieldMappings) {
-          const val = parsedCols[rule.targetColumnName] ?? null;
-          maskedCols[rule.targetColumnName] =
-            val !== null && rule.sensitive ? maskSensitiveValue(val, rule.targetColumnName) : val;
-        }
-        const safeSnippet = rawRow.slice(0, 64).replace(/[^\x20-\x7e]/g, '?');
-        const hasSensitiveRule = options.mapping.fieldMappings.some((r) => r.sensitive);
         previewRows.push({
           rowNumber: rowNum,
-          rawMaskedSnippet: hasSensitiveRule ? `${safeSnippet.slice(0, 20)}... [masked preview]` : safeSnippet,
-          parsedColumns: maskedCols,
-          issues: rowIssues.map((i) => `${i.code}: ${i.message}`),
+          rawMaskedSnippet: '[masked record]',
+          parsedColumns: migrationRowPreview(columns, options.mapping.fieldMappings),
+          issues: rowIssues.map((i) => i.code + ': ' + i.message),
         });
       }
     };
@@ -479,7 +559,7 @@ export class RecordParserValidatorService {
           const bytesRead = fs.readSync(fd, chunk, 0, lrecl, rowNum * lrecl);
           if (bytesRead === 0) break;
           rowNum++;
-          processRawRow(chunk.slice(0, bytesRead).toString('utf8'), rowNum);
+          processRawRow(chunk.subarray(0, bytesRead), rowNum);
           if (options.rowCap && totalRecords >= options.rowCap) break;
         }
       } finally {
@@ -492,14 +572,13 @@ export class RecordParserValidatorService {
       });
       let lineIndex = 0;
       for await (const line of rl) {
-        if (!line) continue;
         lineIndex++;
         if (options.mapping.formatMode === 'CSV' && lineIndex === 1) {
           const headers = parseCsvLine(line);
           headers.forEach((h, idx) => csvHeaderIndex.set(h.trim().toLowerCase(), idx));
           continue;
         }
-        const rowNum = options.mapping.formatMode === 'CSV' ? lineIndex - 1 : lineIndex;
+        const rowNum = lineIndex;
         const csvVals = options.mapping.formatMode === 'CSV' ? parseCsvLine(line) : undefined;
         processRawRow(line, rowNum, csvVals);
         if (options.rowCap && totalRecords >= options.rowCap) {
@@ -535,13 +614,13 @@ export class RecordParserValidatorService {
     rawSlice: string,
     rule: FieldMappingRule,
     decimalScale: number,
-    colSpec?: { maxLength?: number; nullable?: boolean },
+    colSpec?: Pick<TargetColumnSchema, 'maxLength' | 'nullable' | 'precision' | 'scale' | 'sqlType'>,
   ): { ok: true; value: string | null } | { ok: false; code: string; message: string } {
     const trimmed = rule.trimPadding ? rawSlice.trim() : rawSlice;
     const isEmpty = trimmed.length === 0;
 
     if (isEmpty) {
-      if (!rule.nullable && colSpec?.nullable === false) {
+      if (!rule.nullable || colSpec?.nullable === false) {
         return {
           ok: false,
           code: 'REQUIRED_FIELD_EMPTY',
@@ -560,15 +639,28 @@ export class RecordParserValidatorService {
       if (!decoded.ok) {
         return { ok: false, code: 'INVALID_NUMERIC', message: decoded.error };
       }
+      const sqlType = (colSpec?.sqlType || rule.targetSqlType).toUpperCase();
       if (rule.transform === 'INTEGER') {
         const asBig = BigInt(decoded.value);
-        if (rule.targetSqlType.startsWith('INTEGER') && (asBig > 2147483647n || asBig < -2147483648n)) {
+        const max = sqlType === 'BIGINT' ? 9223372036854775807n : sqlType === 'SMALLINT' ? 32767n : 2147483647n;
+        if (asBig > max || asBig < -max - 1n) {
           return {
             ok: false,
             code: 'NUMERIC_OVERFLOW',
-            message: `Value ${decoded.value} exceeds PostgreSQL INTEGER range for "${rule.targetColumnName}"`,
+            message: `Value exceeds PostgreSQL ${sqlType} range`,
           };
         }
+      }
+      if (colSpec?.precision !== undefined && colSpec.scale !== undefined) {
+        const { precision, scale } = colSpec;
+        const [whole, fraction = ''] = decoded.value.replace(/^-/, '').split('.');
+        const integerDigits = whole.replace(/^0+/, '').length;
+        if (integerDigits > precision - scale || /[1-9]/.test(fraction.slice(scale))) {
+          return { ok: false, code: 'NUMERIC_OVERFLOW', message: `Value cannot fit NUMERIC(${precision}, ${scale}) exactly` };
+        }
+        const paddedFraction = fraction.slice(0, scale).padEnd(scale, '0');
+        const sign = decoded.value.startsWith('-') && /[1-9]/.test(whole + paddedFraction) ? '-' : '';
+        return { ok: true, value: sign + whole + (scale ? '.' + paddedFraction : '') };
       }
       return { ok: true, value: decoded.value };
     }
@@ -577,6 +669,9 @@ export class RecordParserValidatorService {
       const normalized = normalizeDateValue(trimmed);
       if (!normalized.ok) {
         return { ok: false, code: 'INVALID_DATE', message: normalized.error };
+      }
+      if (normalized.value === null && (!rule.nullable || colSpec?.nullable === false)) {
+        return { ok: false, code: 'REQUIRED_FIELD_EMPTY', message: 'Required date cannot be blank or zero' };
       }
       return { ok: true, value: normalized.value };
     }
@@ -592,4 +687,15 @@ export class RecordParserValidatorService {
 
     return { ok: true, value: finalStr };
   }
+}
+
+
+function hasInvalidControlOrReplacementChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0xfffd || (code >= 0x00 && code <= 0x08) || (code >= 0x0b && code <= 0x1f)) {
+      return true;
+    }
+  }
+  return false;
 }

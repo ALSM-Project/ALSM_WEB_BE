@@ -14,6 +14,8 @@ import {
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
+import { ConfigService } from '@nestjs/config';
+import { DEFAULT_MAX_BULK_CONVERSION_ITEMS } from '../../../config/conversion-limits';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
@@ -198,6 +200,7 @@ export class ConversionJobService {
     private readonly access: ConversionProjectAccessService,
     @Optional() @Inject(COBOL_BATCH_SOURCE) private readonly cobolSource?: CobolBatchSourcePort,
     @Optional() private readonly contractBilling?: ContractBillingService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   async create(
@@ -230,6 +233,7 @@ export class ConversionJobService {
     projectId: string,
     requested: { screenIds: string[]; priority?: ConversionPriority; inputReference?: string },
   ): Promise<ConversionJobRecord[]> {
+    this.assertBulkSize(requested.screenIds.length);
     // Customers cannot jump the shared queue: only staff endpoints may choose a priority.
     const input = { ...requested, priority: CUSTOMER_PRIORITY };
     const organization = await this.organizationContext.resolve(
@@ -263,32 +267,51 @@ export class ConversionJobService {
       ) {
         const batch = await this.prepareBulkExecution(organization.id, project, screens);
         if (batch) {
-          const jobs: ConversionJobRecord[] = [];
+          const fairnessRank = await this.fairnessRank(organization.id);
+          const chunks: ScreenRecord[][] = [];
           for (let i = 0; i < screens.length; i += batch.size) {
-            jobs.push(
-              ...(await this.createJobBatch(
-                organization,
-                project,
-                userId,
-                screens.slice(i, i + batch.size),
-                input.priority,
-                batch.reference,
-              )),
+            chunks.push(screens.slice(i, i + batch.size));
+          }
+          const jobs: ConversionJobRecord[] = [];
+          const concurrency = 5;
+          for (let i = 0; i < chunks.length; i += concurrency) {
+            const slice = chunks.slice(i, i + concurrency);
+            const batchResults = await Promise.all(
+              slice.map((chunk, offset) =>
+                this.createJobBatch(
+                  organization,
+                  project,
+                  userId,
+                  chunk,
+                  input.priority,
+                  batch.reference,
+                  fairnessRank + i + offset,
+                ),
+              ),
             );
+            for (const res of batchResults) {
+              jobs.push(...res);
+            }
           }
           return jobs;
         }
       }
     }
     const jobs: ConversionJobRecord[] = [];
-    for (const screenId of input.screenIds) {
-      jobs.push(
-        await this.createJobRecord(organization, project, userId, {
-          screenId,
-          priority: input.priority,
-          inputReference: input.inputReference,
-        }),
+    const fallbackConcurrency = 8;
+    const initialRank = await this.fairnessRank(organization.id);
+    for (let i = 0; i < input.screenIds.length; i += fallbackConcurrency) {
+      const slice = input.screenIds.slice(i, i + fallbackConcurrency);
+      const created = await Promise.all(
+        slice.map((screenId, offset) =>
+          this.createJobRecord(organization, project, userId, {
+            screenId,
+            priority: input.priority,
+            inputReference: input.inputReference,
+          }, undefined, initialRank + i + offset),
+        ),
       );
+      jobs.push(...created);
     }
     return jobs;
   }
@@ -337,6 +360,7 @@ export class ConversionJobService {
     projectId: string,
     input: { screenIds: string[]; priority?: ConversionPriority },
   ): Promise<BulkConversionStartResult> {
+    this.assertBulkSize(input.screenIds.length);
     const { organization, project } = await this.resolveWritableProject(
       userId,
       organizationHeader,
@@ -426,6 +450,18 @@ export class ConversionJobService {
     return { jobs, skipped };
   }
 
+  private assertBulkSize(count: number): void {
+    const maxItems = this.config?.get<number>('MAX_BULK_CONVERSION_ITEMS') ??
+      DEFAULT_MAX_BULK_CONVERSION_ITEMS;
+    if (count > maxItems) {
+      throw new BadRequestException({
+        code: 'MAX_BULK_CONVERSION_ITEMS_EXCEEDED',
+        message: `Select up to ${maxItems} programs or screens per bulk conversion. You selected ${count}.`,
+        details: { maxItems, requestedItems: count },
+      });
+    }
+  }
+
   private async prepareBulkExecution(
     organizationId: string,
     project: ProjectRecord,
@@ -464,9 +500,10 @@ export class ConversionJobService {
     screens: ScreenRecord[],
     priority: ConversionPriority | undefined,
     sourceSnapshotReference: string,
+    precomputedFairnessRank?: number,
   ): Promise<ConversionJobRecord[]> {
     const deliveryBatchId = 'batch-' + randomUUID();
-    const fairnessRank = await this.fairnessRank(organization.id);
+    const fairnessRank = precomputedFairnessRank ?? (await this.fairnessRank(organization.id));
     const created = await Promise.allSettled(
       screens.map((screen) =>
         this.persistJob(organization, project, userId, { screenId: screen.id, priority }, screen, {
@@ -637,8 +674,9 @@ export class ConversionJobService {
     userId: string,
     input: { screenId?: string; priority?: ConversionPriority; inputReference?: string },
     loadedScreen?: ScreenRecord | null,
+    precomputedFairnessRank?: number,
   ): Promise<ConversionJobRecord> {
-    const fairnessRank = await this.fairnessRank(organization.id);
+    const fairnessRank = precomputedFairnessRank ?? await this.fairnessRank(organization.id);
     const job = await this.persistJob(organization, project, userId, input, loadedScreen);
     await this.dispatchJobs([job], () =>
       this.queue.enqueue(job.id, job.priority, undefined, {
@@ -1157,6 +1195,7 @@ export class ConversionJobService {
       if (!existing) throw this.notFound();
       await this.access.requireAssignment(userId, organization.id, existing.projectId);
       await this.projects.getForOrganization(existing.projectId, organization.id);
+      await this.contractBilling?.assertProjectAction(existing.projectId, organization.id, 'CONVERSION_START');
       await this.requireSourceAccess(
         organization.id,
         existing.projectId,
@@ -1264,13 +1303,10 @@ export class ConversionJobService {
     projectId: string,
     screenId: string,
   ): Promise<ConversionJobRecord> {
-    const organization = await this.organizationContext.resolve(
-      userId,
-      organizationHeader,
-      projectId,
-    );
+    // Checked before the stored source is patched, not only when the new job is created.
+    const { organization } = await this.resolveWritableProject(userId, organizationHeader, projectId);
     const screen = await this.screens.findById(screenId, organization.id);
-    if (!screen) throw new NotFoundException('Screen not found');
+    if (!screen || screen.projectId !== projectId) throw new NotFoundException('Screen not found');
 
     const storageRoot = process.env.STORAGE_ROOT || './storage';
     const projectSourcesDir = path.resolve(storageRoot, `sources/${projectId}`);

@@ -25,14 +25,7 @@ export function selectAiValidator(
 
 export const aiValidatorProvider: Provider = {
   provide: AI_VALIDATOR,
-  inject: [
-    ConfigService,
-    FakeAiValidatorAdapter,
-    OpenAiValidatorAdapter,
-    GeminiAiValidatorAdapter,
-    CobolAiValidatorAdapter,
-  ],
-  useFactory: selectAiValidator,
+  useExisting: CobolAiValidatorAdapter,
 };
 
 export const bmsAiValidatorProvider: Provider = {

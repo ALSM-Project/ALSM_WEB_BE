@@ -9,14 +9,12 @@ import { EffectivePermissionsService } from '../../rbac/application/effective-pe
 import { NotificationsService } from '../../notifications/notifications.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import { buildPaymentSchedule, ContractPaymentSchedule, DAY_MS, isVnd, PaymentStage, PaymentStageStatus, RESTRICTABLE_ACTIONS, stageTiming } from '../domain/contract-payment-schedule';
+import { contractState, coversManaged, coversSelfService, rankContracts, selectContract, tenantFilter } from '../domain/contract-entitlement';
+import { provisionContractWorkspace, stableId } from './contract-provisioning';
 
 const closed = ['TERMINATED', 'CANCELLED', 'EXPIRED', 'REJECTED'];
 const contractReference = /(?:^|[^A-Z0-9])(ALSMP[A-F0-9]{16})(?=$|[^A-Z0-9])/gi;
 const PAYMENT_CONFIRM = 'billing.payments.confirm';
-
-function stableId(value: string) {
-  return new Types.ObjectId(createHash('sha256').update(value).digest('hex').slice(0, 24));
-}
 
 function eligibleContract(contract: any) {
   return contract.signedBillingTerms && contract.billingSignedAt &&
@@ -303,45 +301,11 @@ export class ContractBillingService {
         $push: { auditTrail: this.audit('INITIAL_PAYMENT_ACTIVATION', 'SYSTEM_BILLING', id, 'Signed activation stages paid in full. SIGNED → ACTIVE') } as any,
       }, { session });
       if (!changed.modifiedCount) return false;
-      const organizations = this.db.collection('organizations');
-      const org = await organizations.findOne({ _id: new Types.ObjectId(String(contract.organizationId)) }, { session });
-      if (!org) throw new ConflictException('The signed contract organization must exist.');
-      const signerId = contract.billingSignerUserId;
-      const signer = Types.ObjectId.isValid(String(signerId)) ? await this.db.collection('users').findOne({
-        _id: new Types.ObjectId(String(signerId)), isEmailVerified: true, isActive: true, isLocked: { $ne: true },
-      }, { session }) : null;
-      if (!signer || String(signer.email).toLowerCase().trim() !== String(contract.signingProcess?.customerSigner?.email).toLowerCase().trim()) {
+      const { signer, organizationId } = await provisionContractWorkspace(this.db, session, contract, now, { requireSigner: true });
+      if (String(signer.email).toLowerCase().trim() !== String(contract.signingProcess?.customerSigner?.email).toLowerCase().trim()) {
         throw new ConflictException('Verified contract signer is required for activation.');
       }
-      const activeContract = org.activeContractId && String(org.activeContractId) !== id;
-      const member = org.members?.some((item: any) => String(item.userId) === String(signer._id));
-      if (!activeContract) await organizations.updateOne({ _id: org._id }, { $set: {
-        status: 'ACTIVE', tier: 'ENTERPRISE', activeContractId: id, activeContractNumber: contract.contractNumber,
-        serviceMode: contract.serviceMode, screensQuota: contract.scope?.screensQuota,
-        programsQuota: contract.scope?.programsQuota, storageQuotaGb: contract.scope?.storageGb, updatedAt: now,
-      } }, { session });
-      if (!member) {
-        await organizations.updateOne({ _id: org._id, 'members.userId': { $ne: signer._id } }, { $push: {
-          members: { userId: signer._id, role: 'OWNER', joinedAt: now },
-        } as any }, { session });
-      }
-      await this.db.collection('users').updateOne({ _id: signer._id }, { $set: {
-        organizationId: org._id, updatedAt: now,
-        ...(['WE_CONVERT_FOR_YOU', 'HYBRID'].includes(contract.serviceMode) ? { role: 'PARTNER' } : {}),
-      }, ...(['WE_CONVERT_FOR_YOU', 'HYBRID'].includes(contract.serviceMode) ? { $addToSet: { roles: 'PARTNER' } } : {}) }, { session });
-      await this.db.collection('subscriptions').updateOne({ _id: stableId(`subscription:${id}`) }, { $setOnInsert: {
-        organizationId: org._id, contractId: id, tier: 'ENTERPRISE', status: 'ACTIVE',
-        serviceMode: contract.serviceMode, startDate: now, currentPeriodEnd: new Date(contract.endDate),
-        screensLimit: contract.scope?.screensQuota, projectsLimit: 20, storageLimitGb: contract.scope?.storageGb,
-        createdAt: now, updatedAt: now,
-      } }, { upsert: true, session });
-      if (['WE_CONVERT_FOR_YOU', 'HYBRID'].includes(contract.serviceMode) && !(await this.db.collection('projects').findOne({ contractId: id }, { session }))) {
-        await this.db.collection('projects').updateOne({ _id: stableId(`managed-project:${id}`) }, { $setOnInsert: {
-          name: `${contract.organizationName} — Modernization Program`, organizationId: org._id, contractId: id,
-          contractNumber: contract.contractNumber, serviceMode: contract.serviceMode, conversionType: 'BMS_DSPF_TO_FRONTEND',
-          status: 'ACTIVE', createdAt: now, updatedAt: now,
-        } }, { upsert: true, session });
-      }
+      if (!contract.organizationId) await contracts.updateOne({ _id: contract._id }, { $set: { organizationId } }, { session });
       return true;
     }));
   }
@@ -712,20 +676,78 @@ export class ContractBillingService {
     return { status: 'EFFECTIVE', version: pending.version };
   }
 
-  async assertProjectAction(projectId: string, organizationId: string, action: typeof RESTRICTABLE_ACTIONS[number]) {
-    if (!Types.ObjectId.isValid(projectId) || !Types.ObjectId.isValid(organizationId)) return;
-    const project = await this.db.collection('projects').findOne({ _id: new Types.ObjectId(projectId),
-      organizationId: { $in: [organizationId, new Types.ObjectId(organizationId)] } });
-    if (!project) return;
-    const contract = Types.ObjectId.isValid(String(project.contractId ?? ''))
+  /**
+   * Decides whether the project's workspace may start an operation. A project that names a contract is
+   * held to that contract; any other project is covered by the workspace's contracts in force.
+   * Reading and downloading existing results never goes through here.
+   */
+  async assertProjectAction(projectId: string, organizationId: string, action: typeof RESTRICTABLE_ACTIONS[number],
+    aiEntitlement?: { contractNumber?: string; managed: boolean }) {
+    const denyAi = (state = 'NONE') => {
+      if (aiEntitlement) throw new ForbiddenException({
+        code: 'AI_CONTRACT_ENTITLEMENT_REQUIRED', message: 'An active project contract must cover this AI operation',
+        details: [{ contractState: state }],
+      });
+    };
+    if (!Types.ObjectId.isValid(projectId) || !Types.ObjectId.isValid(organizationId)) return denyAi();
+    const tenant = tenantFilter(organizationId);
+    const project = await this.db.collection('projects').findOne({ _id: new Types.ObjectId(projectId), ...tenant });
+    if (!project) return denyAi();
+    const managed = aiEntitlement?.managed;
+    const covers = (contract: any) => managed === undefined ||
+      (managed ? coversManaged(contract.serviceMode) : coversSelfService(contract.serviceMode));
+
+    const pinned = Types.ObjectId.isValid(String(project.contractId ?? ''))
       ? await this.getContract(String(project.contractId))
       : project.contractNumber
-        ? await this.db.collection('contracts').findOne({ contractNumber: project.contractNumber,
-          organizationId: { $in: [organizationId, new Types.ObjectId(organizationId)] } })
+        ? await this.db.collection('contracts').findOne({ contractNumber: project.contractNumber, ...tenant })
         : null;
-    if (!contract) return;
-    if (String(contract.organizationId) !== organizationId) throw new ForbiddenException();
-    await this.assertAction(contract, action);
+    if (pinned && String(pinned.organizationId) !== organizationId) throw new ForbiddenException();
+    if (!pinned && project.contractNumber) return denyAi();
+
+    const organization = await this.db.collection('organizations').findOne({ _id: new Types.ObjectId(organizationId) });
+    const contracts = await this.db.collection('contracts').find(tenant).toArray();
+    const resolved = selectContract(contracts, organization, { managed });
+    if (pinned) {
+      const state = contractState(pinned);
+      // A renewal is a new agreement. Self-service work pinned to the expired one continues under it;
+      // managed work is scoped to its own contract, and a suspended or ended contract never falls through.
+      const renewed = state === 'EXPIRED' && project.serviceType !== 'MANAGED' && coversSelfService(pinned.serviceMode)
+        ? resolved.effective.find(item => coversSelfService(item.serviceMode)) : undefined;
+      if (!renewed) {
+        if (state !== 'EFFECTIVE' || (aiEntitlement && !covers(pinned))) {
+          denyAi(state);
+          // An unsigned or unpaid contract does not take away what the trial workspace already allows.
+          if (!(state === 'PENDING_ACTIVATION' && !pinned.billingTerms)) this.denyContractState(state);
+          return;
+        }
+        return this.assertAction(pinned, action);
+      }
+    }
+    if (resolved.effective.length) return this.assertAnyContract(resolved.effective, action);
+    denyAi(resolved.state);
+    if (['EXPIRED', 'SUSPENDED', 'TERMINATED'].includes(resolved.state) && organization?.status !== 'TRIAL') {
+      this.denyContractState(resolved.state);
+    }
+  }
+
+  private denyContractState(state: string): never {
+    throw new ForbiddenException({ code: 'CONTRACT_ACCESS_RESTRICTED',
+      message: 'This contract does not currently permit the operation.', details: [{ contractState: state }] });
+  }
+
+  private async assertAnyContract(contracts: any[], action: typeof RESTRICTABLE_ACTIONS[number]) {
+    let denial: unknown;
+    for (const contract of contracts) {
+      try {
+        await this.assertAction(contract, action);
+        return contract;
+      } catch (error) {
+        if (!(error instanceof ForbiddenException)) throw error;
+        denial ??= error;
+      }
+    }
+    throw denial;
   }
 
   async assertAction(contract: any, action: typeof RESTRICTABLE_ACTIONS[number]) {
@@ -752,26 +774,25 @@ export class ContractBillingService {
       if (contractNumber && contractNumber !== contract.contractNumber) throw new ForbiddenException('Contract reference does not match.');
       if (contract.billingTerms && ((managed && !['WE_CONVERT_FOR_YOU','HYBRID'].includes(contract.serviceMode)) ||
           (!managed && contract.serviceMode === 'WE_CONVERT_FOR_YOU'))) throw new ForbiddenException('The contract does not cover this service.');
+      const state = contractState(contract);
+      if (!contract.billingTerms && state !== 'EFFECTIVE' && state !== 'PENDING_ACTIVATION') this.denyContractState(state);
       await this.assertAction(contract, 'PROJECT_CREATE');
       return contract.billingTerms ? String(contract._id) : undefined;
     }
     const scoped = await contracts.find(tenant).toArray();
-    const scheduled = scoped.filter(item => item.billingTerms && (managed
-      ? ['WE_CONVERT_FOR_YOU','HYBRID'].includes(item.serviceMode) : item.serviceMode !== 'WE_CONVERT_FOR_YOU'));
-    if (!scheduled.length) return;
-    const legacyAccess = scoped.some(item => !item.billingTerms && item.status === 'ACTIVE' &&
-      (!item.endDate || new Date(item.endDate) >= new Date()) &&
-      (managed ? ['WE_CONVERT_FOR_YOU','HYBRID'].includes(item.serviceMode) : item.serviceMode !== 'WE_CONVERT_FOR_YOU'));
-    if (legacyAccess) return;
-    for (const item of scheduled) {
-      try {
-        await this.assertAction(item, 'PROJECT_CREATE');
-        return String(item._id);
-      } catch (error) {
-        if (!(error instanceof ForbiddenException)) throw error;
-      }
+    const organization = await this.db.collection('organizations').findOne({ _id: new Types.ObjectId(organizationId) });
+    const service = managed === undefined ? {} : { managed };
+    const resolved = selectContract(scoped, organization, service);
+    if (resolved.effective.length) {
+      const contract = await this.assertAnyContract(resolved.effective, 'PROJECT_CREATE');
+      return contract.billingTerms ? String(contract._id) : undefined;
     }
-    throw new ForbiddenException('No eligible contract allows this project to be created.');
+    // No contract, or one that has not been activated yet: the workspace's trial rules apply.
+    const ended = ['EXPIRED', 'SUSPENDED', 'TERMINATED'].includes(resolved.state);
+    const otherService = rankContracts(scoped, organization).some(item => contractState(item) === 'EFFECTIVE');
+    if (organization?.status === 'TRIAL' || (!ended && !otherService && !scoped.some(item => item.billingTerms))) return;
+    throw new ForbiddenException({ code: 'CONTRACT_ACCESS_RESTRICTED',
+      message: 'No eligible contract allows this project to be created.', details: [{ contractState: resolved.state }] });
   }
 
   private async processNotices(contract: any, now: Date) {

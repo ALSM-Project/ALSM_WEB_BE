@@ -260,6 +260,7 @@ import { MongoErrorLogRepository } from './modules/conversions/infrastructure/mo
 import { ErrorLogService } from './modules/conversions/application/error-log.service';
 import { ErrorLogController } from './modules/conversions/presentation/error-log.controller';
 import { ValidationController } from './modules/validation/presentation/validation.controller';
+import { AiValidationOperationsService } from './modules/validation/application/ai-validation-operations.service';
 import { ERROR_LOG_REPOSITORY } from './modules/conversions/domain/error-log.types';
 import { VALIDATION_RUN_REPOSITORY } from './modules/validation/domain/validation-run.repository';
 import { VALIDATION_FINDING_REPOSITORY } from './modules/validation/domain/validation-finding.repository';
@@ -275,9 +276,10 @@ import { ValidationReadService } from './modules/validation/application/validati
 import { ExecuteAiValidationService } from './modules/validation/application/execute-ai-validation.service';
 import { PrepareAiValidationContextService } from './modules/validation/application/prepare-ai-validation-context.service';
 import { ValidationSecretRedactorService } from './modules/validation/application/validation-secret-redactor.service';
-import { FakeAiValidatorAdapter } from './modules/validation/infrastructure/fake-ai-validator.adapter';
 import { OpenAiValidatorAdapter } from './modules/validation/infrastructure/openai-ai-validator.adapter';
 import { GeminiJsonClient } from './modules/validation/infrastructure/gemini-json.client';
+import { AiOutboundAccountingService } from './modules/validation/infrastructure/ai-outbound-accounting.service';
+import { AiArtifactMutationService } from './modules/validation/infrastructure/ai-artifact-mutation.service';
 import { GeminiAiValidatorAdapter } from './modules/validation/infrastructure/gemini-ai-validator.adapter';
 import { aiValidatorProvider, bmsAiValidatorProvider } from './modules/validation/infrastructure/ai-validator.provider';
 import { AiValidationRuntimeGuard } from './modules/validation/application/ai-validation-runtime.guard';
@@ -287,6 +289,7 @@ import { ReviewValidationFindingService } from './modules/validation/application
 import { ApplyAiFixService } from './modules/validation/application/apply-ai-fix.service';
 import { AiSuggestedFixService } from './modules/validation/application/ai-suggested-fix.service';
 import { AiSecurityGatewayService } from './modules/validation/application/ai-security-gateway.service';
+import { AiProjectAuthorizationService } from './modules/validation/application/ai-project-authorization.service';
 import { ContextMinimizationService } from './modules/validation/application/context-minimization.service';
 import { UniversalAiSanitizerService } from './modules/validation/application/universal-ai-sanitizer.service';
 import { OpenAiResponsesClient } from './modules/validation/infrastructure/openai-responses.client';
@@ -508,7 +511,11 @@ import {
 @Module({
   imports: [
     ScheduleModule.forRoot(),
-    ConfigModule.forRoot({ isGlobal: true, validationSchema: environmentValidationSchema }),
+    ConfigModule.forRoot({
+      isGlobal: true,
+      envFilePath: process.env.ALSM_RUNTIME_ENV_FILE || '.env',
+      validationSchema: environmentValidationSchema,
+    }),
     JwtModule.register({ global: true }),
     MongooseModule.forRootAsync({ useFactory: () => ({ uri: process.env.MONGODB_URI }) }),
     SessionAssuranceModule,
@@ -849,13 +856,16 @@ import {
     ContextMinimizationService,
     OpenAiResponsesClient,
     AiSecurityGatewayService,
+    AiProjectAuthorizationService,
     AiSuggestedFixService,
     MongoAiFixSuggestionRepository,
     { provide: AI_FIX_SUGGESTION_REPOSITORY, useExisting: MongoAiFixSuggestionRepository },
     ValidationWorkerRunner,
-    FakeAiValidatorAdapter,
     OpenAiValidatorAdapter,
     GeminiJsonClient,
+    AiOutboundAccountingService,
+    AiArtifactMutationService,
+    AiValidationOperationsService,
     GeminiAiValidatorAdapter,
     BmsSanitizerService,
     BmsRuleValidationService,

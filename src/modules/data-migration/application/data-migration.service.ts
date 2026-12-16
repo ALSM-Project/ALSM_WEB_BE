@@ -48,10 +48,12 @@ import {
 } from '../domain/data-migration.types';
 import { MongoDataMigrationDatasetRepository } from '../infrastructure/mongo-data-migration.repository';
 import { CobolCopybookParserService } from './cobol-copybook-parser.service';
-import { DataMigrationTransformerService } from './data-migration-transformer.service';
+import { DataMigrationTransformerService, sanitizeLegacyRejectionReport } from './data-migration-transformer.service';
 import { PostgresConnectionConfig, PostgresImportReconcileService } from './postgres-import-reconcile.service';
 import { RecordParserValidatorService } from './record-parser-validator.service';
 import { TargetSchemaIntrospectorService } from './target-schema-introspector.service';
+import { ContractBillingService } from '../../crm/application/contract-billing.service';
+import { isManagedWork } from '../../crm/domain/contract-entitlement';
 
 export interface UploadedDataFile {
   originalname: string;
@@ -125,6 +127,7 @@ export class DataMigrationService {
     @Optional() private readonly usage?: UsageService,
     @Optional() private readonly permissions?: EffectivePermissionsService,
     @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly contracts?: ContractBillingService,
   ) {}
 
   private async resolveContext(
@@ -132,6 +135,7 @@ export class DataMigrationService {
     organizationHeader: string | undefined,
     projectId: string,
     requireWrite = false,
+    operation?: 'UPLOAD' | 'PROCESS',
   ) {
     const organization = await this.orgContext.resolve(userId, organizationHeader, projectId);
     await this.projectAccess.requireAssignment(userId, organization.id, projectId);
@@ -161,6 +165,19 @@ export class DataMigrationService {
           OrganizationRole.ADMIN,
           OrganizationRole.MEMBER,
         ]);
+        if (operation === 'PROCESS' && isManagedWork(organization, project)) {
+          throw new ForbiddenException({
+            code: 'MANAGED_SERVICE_STAFF_ONLY',
+            message: 'Data migration of a managed project is performed by ALSM staff',
+          });
+        }
+      }
+      if (operation) {
+        await this.contracts?.assertProjectAction(
+          projectId,
+          organization.id,
+          operation === 'UPLOAD' ? 'SOURCE_UPLOAD' : 'CONVERSION_START',
+        );
       }
     }
 
@@ -256,6 +273,7 @@ export class DataMigrationService {
     const introspected = this.introspector.introspectProjectTables(
       convertedFiles.map((f) => ({ relativePath: f.name, content: f.content })),
       copybooks,
+      [...sourceFiles, ...convertedFiles].filter((file) => /(?:^|\/)V\d+(?:[._]\d+)*__[^/]+\.sql$/i.test(file.name)),
     );
     const targetTables =
       introspected.length > 0 ? introspected : this.introspector.getAllKnownVsamMappings();
@@ -308,7 +326,8 @@ export class DataMigrationService {
     const manifestAbs = this.storage.resolvePath(manifestRel);
     if (fs.existsSync(manifestAbs)) {
       try {
-        manifest = JSON.parse(fs.readFileSync(manifestAbs, 'utf8')) as ImportManifest;
+        const candidate = JSON.parse(fs.readFileSync(manifestAbs, 'utf8')) as ImportManifest;
+        if (this.manifestMatchesCurrentSchema(candidate, datasets, targetTables)) manifest = candidate;
       } catch {
         manifest = undefined;
       }
@@ -334,7 +353,7 @@ export class DataMigrationService {
       datasets,
       jobs,
       manifest,
-      lastReconciliationReport: state.lastReconciliationReport,
+      lastReconciliationReport: manifest ? state.lastReconciliationReport : undefined,
     };
   }
 
@@ -384,7 +403,7 @@ export class DataMigrationService {
       throw new BadRequestException({ code: 'EMPTY_UPLOAD', message: 'Select at least one legacy dataset file or ZIP archive' });
     }
 
-    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true, 'UPLOAD');
     const isTrial = await this.isTrialOrganization(
       userId,
       organization.id,
@@ -520,7 +539,7 @@ export class DataMigrationService {
       fieldMappings?: DatasetMappingConfig['fieldMappings'];
     },
   ): Promise<DataMigrationDatasetRecord> {
-    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true, 'PROCESS');
     const dataset = await this.datasets.findById(datasetId, organization.id);
     if (!dataset || dataset.projectId !== projectId) {
       throw new NotFoundException({ code: 'DATASET_NOT_FOUND', message: 'Dataset not found' });
@@ -565,7 +584,7 @@ export class DataMigrationService {
     projectId: string,
     duplicatePolicy: DuplicatePolicy,
   ): Promise<{ updatedCount: number; overview: ProjectDataMigrationOverview }> {
-    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true, 'PROCESS');
     const all = await this.datasets.listByProject(projectId, organization.id);
 
     const unmapped = all.filter((d) => !d.mapping);
@@ -576,15 +595,16 @@ export class DataMigrationService {
       });
     }
 
+    const { copybooks, targetTables } = this.loadProjectSourceAndTargetContext(projectId);
     const toUpdate = all.filter(
       (d) =>
         d.status === DataMigrationDatasetStatus.PENDING_MAPPING ||
         d.status === DataMigrationDatasetStatus.UPLOADED ||
+        this.introspector.evaluateMappingStaleness(d.mapping, copybooks, targetTables).stale ||
         d.mapping!.duplicatePolicy !== duplicatePolicy,
     );
 
     if (toUpdate.length > 0) {
-      const { copybooks, targetTables } = this.loadProjectSourceAndTargetContext(projectId);
       // Build every mapping first so one bad dataset fails the request before anything is saved.
       const planned = toUpdate.map((dataset) => {
         const current = dataset.mapping!;
@@ -676,6 +696,17 @@ export class DataMigrationService {
       const absPath = this.storage.resolvePath(dataset.storageRelativePath);
       const sample = this.validator.detectFileSample(absPath, dataset.sizeBytes);
       fieldMappings = this.introspector.buildCsvFieldMappings(sample.csvHeaders ?? [], table);
+    }
+
+    const keyRules = fieldMappings.filter((rule) => table.primaryKeyColumns.includes(rule.targetColumnName) &&
+      rule.transform !== 'CONSTANT_DEFAULT');
+    if (keyRules.length !== table.primaryKeyColumns.length ||
+        new Set(keyRules.map((rule) => rule.targetColumnName)).size !== keyRules.length ||
+        new Set(keyRules.map((rule) => rule.sourceFieldName.toUpperCase())).size !== keyRules.length) {
+      throw new BadRequestException({
+        code: 'INVALID_PRIMARY_KEY_MAPPING',
+        message: `Map each primary key column of "${table.tableName}" to a separate source field (${table.primaryKeyColumns.join(', ')}).`,
+      });
     }
 
     const mapping: DatasetMappingConfig = {
@@ -823,7 +854,7 @@ export class DataMigrationService {
     projectId: string,
     input: { datasetIds?: string[]; duplicatePolicy?: DuplicatePolicy },
   ): Promise<DataMigrationJobRecord> {
-    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true, 'PROCESS');
     const isTrial = await this.isTrialOrganization(
       userId,
       organization.id,
@@ -859,6 +890,11 @@ export class DataMigrationService {
     }
 
     const { copybooks, targetTables } = this.loadProjectSourceAndTargetContext(projectId);
+    const targetCounts = new Map<string, number>();
+    for (const dataset of allDatasets) {
+      const tableName = dataset.mapping?.targetTableName;
+      if (tableName) targetCounts.set(tableName, (targetCounts.get(tableName) ?? 0) + 1);
+    }
     for (const ds of targetDatasets) {
       if (!ds.mapping) {
         throw new BadRequestException({
@@ -871,6 +907,12 @@ export class DataMigrationService {
         throw new BadRequestException({
           code: 'MAPPING_STALE',
           message: staleness.staleReason ?? `Mapping for "${ds.fileName}" is stale`,
+        });
+      }
+      if ((targetCounts.get(ds.mapping.targetTableName) ?? 0) > 1) {
+        throw new BadRequestException({
+          code: 'DUPLICATE_TARGET_MAPPING',
+          message: `Multiple datasets map to "${ds.mapping.targetTableName}". Combine their records into one extract before preparing CSV.`,
         });
       }
     }
@@ -888,6 +930,7 @@ export class DataMigrationService {
       preparedRecordCount: 0,
       rejectedRecordCount: 0,
       duplicatePolicy: input.duplicatePolicy ?? targetDatasets[0].mapping?.duplicatePolicy ?? 'REJECT_ON_CONFLICT',
+      duplicatePolicyOverride: input.duplicatePolicy,
       triggeredBy: userId,
     });
 
@@ -964,7 +1007,7 @@ export class DataMigrationService {
     organizationHeader: string | undefined,
     projectId: string,
   ): Promise<{ skipped: boolean; skippedAt: Date }> {
-    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true, 'PROCESS');
     const skippedAt = new Date();
     if (this.datasets instanceof MongoDataMigrationDatasetRepository) {
       await this.datasets.upsertProjectState(projectId, organization.id, {
@@ -1016,16 +1059,19 @@ export class DataMigrationService {
     if (!ds || ds.projectId !== projectId) {
       throw new NotFoundException({ code: 'DATASET_NOT_FOUND', message: 'Dataset not found' });
     }
-    if (!ds.transformArtifact?.rejectedCsvRelativePath) {
+    const reportPath = ds.errorCode === 'STRICT_VALIDATION_REJECTIONS'
+      ? `data-migration/${projectId}/reports/${ds.id}-rejected.csv`
+      : ds.transformArtifact?.rejectedCsvRelativePath;
+    if (!reportPath) {
       throw new NotFoundException({ code: 'NO_REJECTED_ROWS', message: 'No rejected records report exists for this dataset' });
     }
-    const abs = this.storage.resolvePath(ds.transformArtifact.rejectedCsvRelativePath);
+    const abs = this.storage.resolvePath(reportPath);
     if (!fs.existsSync(abs)) {
       throw new NotFoundException({ code: 'NO_REJECTED_ROWS', message: 'Rejected records file is not available' });
     }
     return {
       fileName: `${path.basename(ds.fileName, path.extname(ds.fileName))}-rejected.csv`,
-      content: fs.readFileSync(abs, 'utf8'),
+      content: sanitizeLegacyRejectionReport(fs.readFileSync(abs, 'utf8'), ds.fileName),
     };
   }
 
@@ -1036,7 +1082,7 @@ export class DataMigrationService {
     connection: PostgresConnectionConfig,
     conflictMode?: DuplicatePolicy,
   ) {
-    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true);
+    const { organization } = await this.resolveContext(userId, organizationHeader, projectId, true, 'PROCESS');
     const isTrial = await this.isTrialOrganization(
       userId,
       organization.id,
@@ -1044,7 +1090,7 @@ export class DataMigrationService {
     );
     this.assertNotTrialMutation(isTrial, 'Direct PostgreSQL import');
 
-    const { manifest, targetTables } = await this.requirePreparedManifest(projectId, organization.id);
+    const { manifest, targetTables, datasets } = await this.requirePreparedManifest(projectId, organization.id);
     const items = manifest.tables.map((entry) => {
       const table = targetTables.find((t) => t.tableName === entry.tableName);
       if (!table) {
@@ -1053,8 +1099,13 @@ export class DataMigrationService {
           message: `Table "${entry.tableName}" missing from project schema`,
         });
       }
+      const sourceRowsPath = datasets.find((ds) => ds.id === entry.datasetId)?.transformArtifact?.sourceRowNumbersRelativePath;
       return {
         table,
+        sourceFileName: entry.sourceFileName,
+        sourceRowNumbersPath: sourceRowsPath ? this.storage.resolvePath(sourceRowsPath) : undefined,
+        expectedSha256: entry.sha256,
+        expectedPreparedRows: entry.preparedRecords,
         csvAbsPath: this.storage.resolvePath(`data-migration/${projectId}/prepared/${path.basename(entry.csvRelativePath)}`),
         conflictMode: conflictMode ?? entry.conflictMode,
       };
@@ -1187,6 +1238,13 @@ export class DataMigrationService {
 
     const manifestRaw = fs.readFileSync(manifestAbs, 'utf8');
     const manifest = JSON.parse(manifestRaw) as ImportManifest;
+    const targetTables = this.loadProjectSourceAndTargetContext(projectId).targetTables;
+    if (!this.manifestMatchesCurrentSchema(manifest, datasets, targetTables)) {
+      return {
+        ready: false, hasDatasets: true, skipped: state.skipped, files: [],
+        incompleteReason: 'Target schema or prepared datasets changed. Confirm the mappings and prepare CSV again.',
+      };
+    }
     const files: { path: string; content: Buffer | string }[] = [
       { path: 'data/import-manifest.json', content: manifestRaw },
     ];
@@ -1195,12 +1253,14 @@ export class DataMigrationService {
       const csvAbs = this.storage.resolvePath(
         `data-migration/${projectId}/prepared/${path.basename(tableEntry.csvRelativePath)}`,
       );
-      if (fs.existsSync(csvAbs)) {
-        files.push({
-          path: tableEntry.csvRelativePath,
-          content: fs.readFileSync(csvAbs),
-        });
+      const content = fs.existsSync(csvAbs) ? fs.readFileSync(csvAbs) : undefined;
+      if (!content || createHash('sha256').update(content).digest('hex') !== tableEntry.sha256) {
+        return {
+          ready: false, hasDatasets: true, skipped: state.skipped, files: [],
+          incompleteReason: `Prepared CSV for ${tableEntry.tableName} is missing or changed. Prepare CSV again.`,
+        };
       }
+      files.push({ path: tableEntry.csvRelativePath, content });
     }
 
     const shAbs = this.storage.resolvePath(`data-migration/${projectId}/scripts/import-data.sh`);
@@ -1290,7 +1350,30 @@ export class DataMigrationService {
     }
     const manifest = JSON.parse(fs.readFileSync(manifestAbs, 'utf8')) as ImportManifest;
     const { targetTables } = this.loadProjectSourceAndTargetContext(projectId);
-    return { manifest, targetTables };
+    const datasets = await this.datasets.listByProject(projectId, organizationId);
+    if (!this.manifestMatchesCurrentSchema(manifest, datasets, targetTables)) {
+      throw new BadRequestException({
+        code: 'PREPARED_MANIFEST_STALE',
+        message: 'Target schema or prepared datasets changed. Confirm the mappings and prepare CSV again.',
+      });
+    }
+    return { manifest, targetTables, datasets };
+  }
+
+  private manifestMatchesCurrentSchema(
+    manifest: ImportManifest, datasets: DataMigrationDatasetRecord[], tables: TargetTableSchema[],
+  ): boolean {
+    return manifest.tables.length > 0 && manifest.tables.every((entry) => {
+      const dataset = datasets.find((candidate) => candidate.id === entry.datasetId);
+      const table = tables.find((candidate) => candidate.tableName === entry.tableName);
+      return table !== undefined &&
+        dataset?.mapping?.targetTableName === table.tableName &&
+        dataset.mapping.targetSchemaFingerprint === table.fingerprint && !dataset.mapping.stale &&
+        dataset.transformArtifact?.sha256 === entry.sha256 &&
+        (dataset.status === DataMigrationDatasetStatus.DATA_PREPARED ||
+          dataset.status === DataMigrationDatasetStatus.COMPLETED_WITH_REJECTIONS) &&
+        JSON.stringify(entry.primaryKeyColumns) === JSON.stringify(table.primaryKeyColumns);
+    });
   }
 
   private async expandDataUploads(uploads: UploadedDataFile[]): Promise<{

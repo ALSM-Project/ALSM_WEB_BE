@@ -64,7 +64,11 @@ async function bootstrap(): Promise<void> {
   );
   SwaggerModule.setup('api/docs', app, document);
 
-  await app.listen(process.env.PORT ?? 3000);
+  if (process.env.HTTP_BIND_HOST) {
+    await app.listen(process.env.PORT ?? 3000, process.env.HTTP_BIND_HOST);
+  } else {
+    await app.listen(process.env.PORT ?? 3000);
+  }
 
   // Initialize CRM Chat WebSocket gateway
   try {
