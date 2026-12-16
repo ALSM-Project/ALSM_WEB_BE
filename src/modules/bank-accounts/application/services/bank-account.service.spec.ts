@@ -236,4 +236,66 @@ describe('BankAccountService', () => {
       );
     });
   });
+
+  describe('getApprovedDefaultReceivingConfig', () => {
+    it('returns decrypted approved config for a single active default VND account with admin audit trail', async () => {
+      const rawNumber = '0899886249';
+      const encrypted = encryption.encryptAccountNumber(rawNumber);
+      const updatedAt = new Date('2026-11-08T13:46:45.529Z');
+
+      const fakeDoc = {
+        _id: { toString: () => '6aebe92f287852e12ac59a8b' },
+        bankName: 'MBBank',
+        bin: '970422',
+        accountHolderName: 'NGUYỄN ĐỨC HUY HOÀNG',
+        accountNumberEncrypted: encrypted,
+        currency: 'VND',
+        status: 'active',
+        isDefault: true,
+        updatedBy: { toString: () => '6aa56976359baff1ffd6061f' },
+        updatedAt,
+      };
+
+      const limitMock = { exec: jest.fn().mockResolvedValue([fakeDoc]) };
+      mockModel.find.mockReturnValue({ limit: jest.fn().mockReturnValue(limitMock) });
+
+      const result = await service.getApprovedDefaultReceivingConfig('VND');
+
+      expect(result).toEqual({
+        id: '6aebe92f287852e12ac59a8b',
+        bankId: '970422',
+        bankName: 'MBBank',
+        accountNumber: '0899886249',
+        accountName: 'NGUYỄN ĐỨC HUY HOÀNG',
+        isActive: true,
+        approvedBy: '6aa56976359baff1ffd6061f',
+        approvedAt: updatedAt,
+      });
+    });
+
+    it('fails closed (returns null) when multiple active default accounts exist or admin audit fields are missing', async () => {
+      const encrypted = encryption.encryptAccountNumber('0899886249');
+      const unapprovedDoc = {
+        _id: { toString: () => '6aebe92f287852e12ac59a8b' },
+        bankName: 'MBBank',
+        bin: '970422',
+        accountHolderName: 'SYNTHETIC BENEFICIARY',
+        accountNumberEncrypted: encrypted,
+        currency: 'VND',
+        status: 'active',
+        isDefault: true,
+        createdAt: new Date(),
+      };
+
+      mockModel.find.mockReturnValue({
+        limit: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([unapprovedDoc]) }),
+      });
+      await expect(service.getApprovedDefaultReceivingConfig('VND')).resolves.toBeNull();
+
+      mockModel.find.mockReturnValue({
+        limit: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([unapprovedDoc, unapprovedDoc]) }),
+      });
+      await expect(service.getApprovedDefaultReceivingConfig('VND')).resolves.toBeNull();
+    });
+  });
 });

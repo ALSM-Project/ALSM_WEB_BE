@@ -62,6 +62,17 @@ export interface BankAccountsListResult {
   };
 }
 
+export interface ApprovedReceivingBankConfig {
+  id: string;
+  bankId: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  isActive: boolean;
+  approvedBy: string;
+  approvedAt: Date;
+}
+
 @Injectable()
 export class BankAccountService {
   private readonly logger = new Logger(BankAccountService.name);
@@ -638,41 +649,90 @@ export class BankAccountService {
   }
 
   /**
+   * Resolves the single active default receiving account for a currency (e.g. VND)
+   * when backed by valid BIN, encrypted account number, and admin audit trail.
+   */
+  async getApprovedDefaultReceivingConfig(
+    currency = 'VND',
+  ): Promise<ApprovedReceivingBankConfig | null> {
+    const normalizedCurrency = currency.trim().toUpperCase();
+    const docs = await this.bankAccountModel
+      .find({
+        currency: normalizedCurrency,
+        status: 'active',
+        isDefault: true,
+      })
+      .limit(2)
+      .exec();
+
+    if (docs.length !== 1) {
+      return null;
+    }
+
+    return this.buildReceivingConfig(docs[0], false);
+  }
+
+  /**
    * Resolves the active receiving bank account (preferring the default VND account)
    * with decrypted account number for VietQR / payment instruction generation.
    */
-  async getActiveReceivingConfig(currency: string = 'VND'): Promise<{
-    id: string;
-    bankId: string;
-    bankName: string;
-    accountNumber: string;
-    accountName: string;
-    isActive: boolean;
-    approvedBy: string;
-    approvedAt: Date;
-  } | null> {
+  async getActiveReceivingConfig(
+    currency = 'VND',
+  ): Promise<ApprovedReceivingBankConfig | null> {
     const doc = await this.bankAccountModel
-      .findOne({ status: 'active', currency: currency.toUpperCase() })
+      .findOne({ status: 'active', currency: currency.trim().toUpperCase() })
       .sort({ isDefault: -1, updatedAt: -1 })
       .exec();
 
-    if (!doc || !doc.bin || !/^\d{6}$/.test(doc.bin) || !doc.accountNumberEncrypted) {
+    if (!doc) {
+      return null;
+    }
+
+    return this.buildReceivingConfig(doc, true);
+  }
+
+  private buildReceivingConfig(
+    doc: BankAccountDocument,
+    allowFallbackApprover: boolean,
+  ): ApprovedReceivingBankConfig | null {
+    const approvedBy =
+      doc.updatedBy?.toString() ||
+      doc.createdBy?.toString() ||
+      (allowFallbackApprover ? 'PLATFORM_ADMIN' : '');
+    const approvedAt = doc.updatedAt || doc.createdAt || (allowFallbackApprover ? new Date() : undefined);
+    const bankId = (doc.bin || '').trim();
+    const bankName = (doc.bankName || '').trim();
+    const accountName = (doc.accountHolderName || '').trim();
+
+    if (
+      !approvedBy ||
+      !approvedAt ||
+      !/^\d{6}$/.test(bankId) ||
+      !bankName ||
+      !accountName ||
+      !doc.accountNumberEncrypted
+    ) {
       return null;
     }
 
     try {
-      const accountNumber = this.encryption.decryptAccountNumber(doc.accountNumberEncrypted);
-      if (!accountNumber) return null;
+      const accountNumber = this.encryption
+        .decryptAccountNumber(doc.accountNumberEncrypted)
+        .replace(/\s+/g, '')
+        .trim();
+      if (!/^\d{4,34}$/.test(accountNumber)) {
+        return null;
+      }
 
       return {
         id: doc._id.toString(),
-        bankId: doc.bin,
-        bankName: doc.bankName,
+        bankId,
+        bankName,
         accountNumber,
-        accountName: doc.accountHolderName,
+        accountName,
         isActive: true,
-        approvedBy: doc.updatedBy?.toString() || doc.createdBy?.toString() || 'PLATFORM_ADMIN',
-        approvedAt: doc.updatedAt || doc.createdAt || new Date(),
+        approvedBy,
+        approvedAt,
       };
     } catch (err) {
       this.logger.warn(

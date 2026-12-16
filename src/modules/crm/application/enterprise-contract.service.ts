@@ -1,13 +1,25 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, HttpException, Logger, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  Logger,
+  ServiceUnavailableException,
+  Optional,
+} from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectConnection } from '@nestjs/mongoose';
 import { buildContractDocumentData, FormattedDocumentData } from './enterprise-contract-document.helper';
 import { Connection, Types } from 'mongoose';
 import { ModuleRef } from '@nestjs/core';
 import { PaymentService } from '../../billing/application/payment.service';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import * as bcrypt from 'bcrypt';
 import { ConfigService } from '@nestjs/config';
 import { MailService } from '../../../shared/mail/mail.service';
+import { PhoneVerificationService } from '../../auth/application/phone-verification.service';
 import { InvoicePaymentService } from '../../billing/application/invoice-payment.service';
 import {
   invoiceFinancials,
@@ -38,6 +50,7 @@ import { computeQueryFingerprint } from '../../../shared/pagination/keyset-pagin
 import { executeNativeCollectionKeyset } from '../../../shared/database/mongo-keyset-pagination';
 import { EffectivePermissionsService } from '../../rbac/application/effective-permissions.service';
 import { syncSignedContractToCrmLead } from './contract-lead-sync.helper';
+import { ContractPaymentReminderJob } from './contract-payment-reminder.job';
 import { ContractBillingService } from './contract-billing.service';
 import { buildPaymentSchedule, isVnd, paymentScheduleDocument, roundPercentVnd } from '../domain/contract-payment-schedule';
 import { contractState } from '../domain/contract-entitlement';
@@ -83,6 +96,8 @@ export class EnterpriseContractService {
     @Optional() private readonly moduleRef?: ModuleRef,
     @Optional() private readonly paymentPermissions?: EffectivePermissionsService,
     @Optional() private readonly invoicePayments?: InvoicePaymentService,
+    @Optional() private readonly paymentReminderJob?: ContractPaymentReminderJob,
+    @Optional() private readonly phoneVerification?: PhoneVerificationService,
     @Optional() private readonly contractBilling?: ContractBillingService,
   ) { }
 
@@ -124,6 +139,33 @@ export class EnterpriseContractService {
 
   private get usersCol() {
     return this.connection.db!.collection('users');
+  }
+
+  private get signingOtpsCol() {
+    return this.connection.db!.collection('contract_signing_otps');
+  }
+
+  private normalizeVietnamesePhone(raw?: string): string | null {
+    if (!raw || typeof raw !== 'string') return null;
+    const compact = raw.trim().replace(/[\s.-]+/g, '');
+    const normalized = compact.startsWith('0')
+      ? `+84${compact.slice(1)}`
+      : compact.startsWith('84') && !compact.startsWith('+')
+        ? `+${compact}`
+        : compact;
+    return /^\+84\d{9,10}$/.test(normalized) ? normalized : null;
+  }
+
+  private maskPhone(phone: string): string {
+    if (phone.length <= 5) return '***';
+    return `${phone.slice(0, 3)}******${phone.slice(-3)}`;
+  }
+
+  private maskEmail(email: string): string {
+    const [local, domain] = email.split('@');
+    if (!domain) return '***';
+    const prefix = local.slice(0, Math.min(3, local.length));
+    return `${prefix}***@${domain}`;
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -647,6 +689,13 @@ export class EnterpriseContractService {
         accessConditions.push({ customerUserId: params.userId });
         accessConditions.push({ createdByUserId: params.userId });
       }
+      const userOrgId = await this.resolveUserOrganizationId({ userId: params.userId });
+      if (userOrgId) {
+        accessConditions.push({ organizationId: userOrgId });
+        if (Types.ObjectId.isValid(userOrgId)) {
+          accessConditions.push({ organizationId: new Types.ObjectId(userOrgId) });
+        }
+      }
 
       if (accessConditions.length > 0) {
         // Hide contracts that have not been dispatched yet, unless the viewer created them.
@@ -806,12 +855,20 @@ export class EnterpriseContractService {
       orgDoc = await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) });
     }
     const orgLegal = orgDoc?.legalProfile;
-    const customerLegalName = dto.customer.companyName || orgLegal?.legalCompanyName || orgDoc?.name;
-    const customerTaxId = dto.customer.taxId || orgLegal?.taxId;
-    const customerAddress = dto.customer.businessAddress || orgLegal?.registeredAddress;
-    const customerRepName = dto.customer.representativeName || orgLegal?.legalRepresentative;
-    const customerRepTitle = dto.customer.representativeTitle || orgLegal?.representativeTitle;
-    const customerEmail = dto.customer.contactEmail || orgLegal?.contactEmail || orgDoc?.contactEmail;
+    const customerLegalName = orgLegal?.legalCompanyName || dto.customer.companyName || orgDoc?.name;
+    const customerTaxId = orgLegal?.taxId || dto.customer.taxId;
+    const customerAddress = orgLegal?.registeredAddress || dto.customer.businessAddress;
+    const customerRepName = orgLegal?.legalRepresentative || dto.customer.representativeName;
+    const customerRepTitle = orgLegal?.representativeTitle || dto.customer.representativeTitle;
+    const customerEmail = orgLegal?.contactEmail || dto.customer.contactEmail || orgDoc?.contactEmail;
+    const customerPhone = orgLegal?.contactPhone || dto.customer.contactPhone || '';
+    const customerEmailLower = (customerEmail || '').toLowerCase().trim();
+    const matchedCustomerUser = customerEmailLower && this.usersCol
+      ? await this.usersCol.findOne(
+          { email: customerEmailLower },
+          { projection: { _id: 1 } },
+        )
+      : null;
 
     const defaultBankInfo =
       receivingBank?.status === 'READY'
@@ -848,6 +905,7 @@ export class EnterpriseContractService {
       contractType: dto.contractType,
       organizationId: organization._id,
       organizationName: orgName,
+      ...(matchedCustomerUser?._id ? { customerUserId: matchedCustomerUser._id } : {}),
       leadId:
         dto.leadId && Types.ObjectId.isValid(dto.leadId)
           ? new Types.ObjectId(dto.leadId)
@@ -868,13 +926,13 @@ export class EnterpriseContractService {
         summaryVi: validation.summaryVi,
       },
       customer: {
-        companyName: dto.customer.companyName,
-        taxId: dto.customer.taxId,
-        businessAddress: dto.customer.businessAddress,
-        representativeName: dto.customer.representativeName,
-        representativeTitle: dto.customer.representativeTitle,
-        contactEmail: dto.customer.contactEmail,
-        contactPhone: dto.customer.contactPhone || '',
+        companyName: customerLegalName,
+        taxId: customerTaxId,
+        businessAddress: customerAddress,
+        representativeName: customerRepName,
+        representativeTitle: customerRepTitle,
+        contactEmail: customerEmail,
+        contactPhone: customerPhone,
         powerOfAttorneyRef: dto.customer.powerOfAttorneyRef || '',
       },
       parties: {
@@ -953,6 +1011,7 @@ export class EnterpriseContractService {
       },
       ...(billingTerms ? { billingTerms } : {}),
       totalValue: finalTotal,
+      ...(dto.billingTerms ? { billingTerms: dto.billingTerms } : {}),
       currency: dto.commercialTerms.currency || 'VND',
       clauses,
       milestones,
@@ -1039,6 +1098,7 @@ export class EnterpriseContractService {
     if (updates.scope) setFields.scope = { ...contract.scope, ...updates.scope };
     if (updates.clauses) setFields.clauses = updates.clauses;
     if (updates.milestones) setFields.milestones = updates.milestones;
+    if (updates.billingTerms !== undefined) setFields.billingTerms = updates.billingTerms;
     if (updates.commercialTerms) {
       const subtotal = updates.commercialTerms.totalValue ?? contract.commercialTerms.subtotal;
       const discountRate = (updates.commercialTerms.discountPercent ?? contract.commercialTerms.discountPercent) / 100;
@@ -1431,6 +1491,186 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 10. ELECTRONIC SIGNING (STEP 9)
   // ─────────────────────────────────────────────────────────────────────────────
+  async requestCustomerSigningOtp(
+    contractId: string,
+    actor?: {
+      userId?: string;
+      email?: string;
+      isPlatformAdmin?: boolean;
+      roles?: string[];
+      organizationId?: string;
+    },
+  ): Promise<{
+    sent: boolean;
+    channel: 'SMS' | 'EMAIL';
+    maskedTarget: string;
+    registeredPhone?: string;
+    retryAfterSeconds: number;
+    expiresInSeconds: number;
+  }> {
+    if (!actor?.userId) {
+      throw new ForbiddenException('Yêu cầu xác thực danh tính người ký hợp đồng.');
+    }
+    if (!Types.ObjectId.isValid(contractId)) {
+      throw new NotFoundException('Contract not found.');
+    }
+
+    const contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(contractId) });
+    if (!contract) throw new NotFoundException('Contract not found.');
+
+    const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
+    if (!ownsContract) {
+      throw new ForbiddenException('Bạn không có quyền ký hợp đồng này.');
+    }
+    if (contract.signingProcess?.customerSigningStatus === 'SIGNED') {
+      throw new BadRequestException('Hợp đồng này đã được khách hàng ký trước đó.');
+    }
+
+    const validation = EnterpriseContractValidator.validate(contract);
+    if (!validation.canIssueOfficialContract) {
+      throw new BadRequestException({
+        code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
+        message: 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
+        errors: validation.errors,
+      });
+    }
+
+    let orgDoc: any = null;
+    if (contract.organizationId && Types.ObjectId.isValid(String(contract.organizationId))) {
+      orgDoc = await this.orgsCol.findOne({ _id: new Types.ObjectId(String(contract.organizationId)) });
+    }
+
+    const rawPhone =
+      contract.customer?.contactPhone ||
+      contract.parties?.customer?.contactPhone ||
+      orgDoc?.legalProfile?.contactPhone ||
+      orgDoc?.contactPhone;
+    const normalizedPhone = this.normalizeVietnamesePhone(rawPhone);
+
+    const targetEmail = String(
+      contract.customer?.contactEmail ||
+        contract.parties?.customer?.contactEmail ||
+        actor.email ||
+        '',
+    )
+      .trim()
+      .toLowerCase();
+
+    const smsProvider = (
+      this.config?.get<string>('SMS_PROVIDER') ||
+      process.env.SMS_PROVIDER ||
+      'DISABLED'
+    )
+      .trim()
+      .toUpperCase();
+
+    const now = new Date();
+    const ttlSeconds = 300;
+    const cooldownSeconds = 60;
+
+    if (smsProvider !== 'DISABLED' && this.phoneVerification && normalizedPhone) {
+      const res = await this.phoneVerification.requestOtp(actor.userId, normalizedPhone);
+      if (res.sent) {
+        await this.signingOtpsCol.updateMany(
+          { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
+          { $set: { consumedAt: now } },
+        );
+        await this.signingOtpsCol.insertOne({
+          contractId: String(contract._id),
+          userId: actor.userId,
+          channel: 'SMS',
+          target: normalizedPhone,
+          failedAttempts: 0,
+          expiresAt: new Date(now.getTime() + ttlSeconds * 1000),
+          consumedAt: null,
+          createdAt: now,
+        });
+      }
+      return {
+        sent: res.sent,
+        channel: 'SMS',
+        maskedTarget: this.maskPhone(normalizedPhone),
+        retryAfterSeconds: res.retryAfterSeconds,
+        expiresInSeconds: ttlSeconds,
+      };
+    }
+
+    if (!targetEmail || !this.mailService) {
+      throw new ServiceUnavailableException({
+        code: 'CONTRACT_OTP_DELIVERY_UNAVAILABLE',
+        message: 'Hệ thống chưa cấu hình cổng SMS hoặc email để gửi mã OTP xác thực ký.',
+      });
+    }
+
+    const latest = await this.signingOtpsCol.findOne(
+      { contractId: String(contract._id), userId: actor.userId, channel: 'EMAIL', consumedAt: null },
+      { sort: { createdAt: -1 } },
+    );
+    if (latest?.createdAt && now.getTime() - new Date(latest.createdAt).getTime() < cooldownSeconds * 1000) {
+      const retryAfterSeconds = Math.ceil(
+        (cooldownSeconds * 1000 - (now.getTime() - new Date(latest.createdAt).getTime())) / 1000,
+      );
+      return {
+        sent: false,
+        channel: 'EMAIL',
+        maskedTarget: this.maskEmail(targetEmail),
+        ...(normalizedPhone ? { registeredPhone: this.maskPhone(normalizedPhone) } : {}),
+        retryAfterSeconds,
+        expiresInSeconds: ttlSeconds,
+      };
+    }
+
+    const code = randomInt(100_000, 1_000_000).toString();
+    const codeHash = await bcrypt.hash(code, 10);
+
+    await this.signingOtpsCol.updateMany(
+      { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
+      { $set: { consumedAt: now } },
+    );
+    await this.signingOtpsCol.insertOne({
+      contractId: String(contract._id),
+      userId: actor.userId,
+      channel: 'EMAIL',
+      target: targetEmail,
+      codeHash,
+      failedAttempts: 0,
+      expiresAt: new Date(now.getTime() + ttlSeconds * 1000),
+      consumedAt: null,
+      createdAt: now,
+    });
+
+    try {
+      await this.mailService.sendContractSigningOtpEmail({
+        to: targetEmail,
+        customerName:
+          contract.customer?.representativeName ||
+          contract.customer?.companyName ||
+          'Quý khách hàng',
+        contractNumber: contract.contractNumber,
+        code,
+        expiresMinutes: 5,
+      });
+    } catch (mailErr: any) {
+      await this.signingOtpsCol.updateMany(
+        { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
+        { $set: { consumedAt: new Date() } },
+      );
+      throw new ServiceUnavailableException({
+        code: 'CONTRACT_OTP_DELIVERY_FAILED',
+        message: mailErr?.message || 'Không thể gửi mã OTP xác nhận ký hợp đồng.',
+      });
+    }
+
+    return {
+      sent: true,
+      channel: 'EMAIL',
+      maskedTarget: this.maskEmail(targetEmail),
+      ...(normalizedPhone ? { registeredPhone: this.maskPhone(normalizedPhone) } : {}),
+      retryAfterSeconds: cooldownSeconds,
+      expiresInSeconds: ttlSeconds,
+    };
+  }
+
   async signContract(
     contractId: string,
     dto: SignContractDto,
@@ -1544,6 +1784,85 @@ export class EnterpriseContractService {
     );
 
     const now = new Date();
+    let otpVerifiedChannel: 'SMS' | 'EMAIL' | undefined;
+    if (!isAlsm && actor.userId) {
+      const otpsCol = this.signingOtpsCol;
+      const activeChallenge =
+        typeof otpsCol?.findOne === 'function'
+          ? await otpsCol.findOne(
+              { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
+              { sort: { createdAt: -1 } },
+            )
+          : null;
+      const otpCode = typeof dto.otpCode === 'string' ? dto.otpCode.trim() : '';
+      const requireOtp = Boolean((dto as any).requireOtp || otpCode || activeChallenge);
+
+      if (requireOtp) {
+        if (!/^\d{6}$/.test(otpCode)) {
+          throw new BadRequestException({
+            code: 'CONTRACT_OTP_REQUIRED',
+            message: 'Vui lòng nhập đủ mã OTP 6 chữ số để xác nhận ký hợp đồng.',
+          });
+        }
+        if (!activeChallenge) {
+          throw new BadRequestException({
+            code: 'CONTRACT_OTP_NOT_FOUND',
+            message: 'Mã OTP không tồn tại hoặc đã được sử dụng. Vui lòng yêu cầu gửi lại mã OTP.',
+          });
+        }
+        if (new Date(activeChallenge.expiresAt).getTime() <= now.getTime()) {
+          throw new BadRequestException({
+            code: 'CONTRACT_OTP_EXPIRED',
+            message: 'Mã OTP đã hết hạn (quá 5 phút). Vui lòng yêu cầu gửi lại mã OTP mới.',
+          });
+        }
+
+        if (activeChallenge.channel === 'SMS') {
+          if (!this.phoneVerification) {
+            throw new ServiceUnavailableException({
+              code: 'SMS_PROVIDER_NOT_CONFIGURED',
+              message: 'Dịch vụ xác minh OTP qua SMS hiện chưa sẵn sàng.',
+            });
+          }
+          await this.phoneVerification.verifyOtp(actor.userId, activeChallenge.target, otpCode);
+          await otpsCol.updateOne(
+            { _id: activeChallenge._id, consumedAt: null },
+            { $set: { consumedAt: now } },
+          );
+          otpVerifiedChannel = 'SMS';
+        } else {
+          if ((activeChallenge.failedAttempts ?? 0) >= 5) {
+            throw new BadRequestException({
+              code: 'CONTRACT_OTP_LOCKED',
+              message: 'Bạn đã nhập sai OTP quá 5 lần. Vui lòng yêu cầu gửi lại mã OTP mới.',
+            });
+          }
+          const matched = await bcrypt.compare(otpCode, activeChallenge.codeHash);
+          if (!matched) {
+            await otpsCol.updateOne(
+              { _id: activeChallenge._id },
+              { $inc: { failedAttempts: 1 } },
+            );
+            throw new BadRequestException({
+              code: 'CONTRACT_OTP_INVALID',
+              message: 'Mã OTP không chính xác. Vui lòng kiểm tra lại.',
+            });
+          }
+          const consumed = await otpsCol.updateOne(
+            { _id: activeChallenge._id, consumedAt: null },
+            { $set: { consumedAt: now } },
+          );
+          if (!consumed.modifiedCount) {
+            throw new BadRequestException({
+              code: 'CONTRACT_OTP_ALREADY_USED',
+              message: 'Mã OTP đã được sử dụng. Vui lòng yêu cầu mã mới.',
+            });
+          }
+          otpVerifiedChannel = 'EMAIL';
+        }
+      }
+    }
+
     const signatureHash = createHash('sha256')
       .update(`${contract.contractNumber}-${dto.signerRole}-${dto.signerEmail}-${now.toISOString()}`)
       .update(contract.billingTerms ? JSON.stringify(contract.billingTerms) : '')
@@ -1560,6 +1879,7 @@ export class EnterpriseContractService {
       ipAddress,
       certificateReference: `VNPT-ECA-${randomUUID().slice(0, 8).toUpperCase()}`,
       authMethod: dto.authMethod || 'Enterprise Multi-Factor + OTP',
+      ...(otpVerifiedChannel ? { otpVerified: true, otpChannel: otpVerifiedChannel } : {}),
       signatureImageUrl: (dto as any).signatureImageUrl,
     };
 
@@ -1812,6 +2132,23 @@ export class EnterpriseContractService {
         );
       } catch (syncErr) {
         console.warn('Non-fatal CRM lead sync after contract sign:', syncErr);
+      }
+
+      if (this.paymentReminderJob) {
+        void this.paymentReminderJob
+          .processContractReminders(
+            {
+              ...contract,
+              signingProcess: updatedSigningProcess,
+              lifecycleStatus: nextLifecycle,
+              activationStatus: nextActivation,
+              status: nextStatus,
+              signedDate: now.toISOString().slice(0, 10),
+              updatedAt: now,
+            },
+            now,
+          )
+          .catch(() => undefined);
       }
     }
 
@@ -3465,18 +3802,24 @@ export class EnterpriseContractService {
     if (!lead) return null;
 
     // The lead's organizationId scopes the CRM record. The converted ID identifies the customer tenant.
-    const linkedId = String(lead.convertedOrganizationId ??
-      (lead.provisioning?.status === 'COMPLETED' ? lead.provisioning.organizationId : '') ?? '');
+    const linkedId = String(
+      lead.convertedOrganizationId ??
+        (lead.provisioning?.status === 'COMPLETED' ? lead.provisioning.organizationId : '') ??
+        '',
+    );
     if (Types.ObjectId.isValid(linkedId)) {
       const organization = await this.orgsCol.findOne({ _id: new Types.ObjectId(linkedId) });
       if (organization) return organization;
     }
 
-    const email = String(lead.signatoryEmail || lead.contactEmail || '').trim().toLowerCase();
+    const email = String(lead.signatoryEmail || lead.contactEmail || (lead as any).email || '')
+      .trim()
+      .toLowerCase();
     if (!email) return null;
-    const user = await this.usersCol.findOne({
-      email, isEmailVerified: true, isActive: true, isLocked: { $ne: true },
-    }, { projection: { organizationId: 1 } });
+    const user = await this.usersCol.findOne(
+      { email, isActive: { $ne: false }, isLocked: { $ne: true } },
+      { projection: { organizationId: 1 } },
+    );
     if (!user) return null;
     const ownedTrial = {
       type: 'SELF_SERVICE',
@@ -3488,15 +3831,27 @@ export class EnterpriseContractService {
       if (organization) return organization;
     }
     const candidates = await this.orgsCol.find(ownedTrial).limit(2).toArray();
-    return candidates.length === 1 ? candidates[0] : null;
+    if (candidates.length === 1) return candidates[0];
+
+    if (Types.ObjectId.isValid(currentId)) {
+      const fallbackOrg = await this.orgsCol.findOne({
+        _id: new Types.ObjectId(currentId),
+        type: { $nin: ['INTERNAL'] },
+      });
+      if (fallbackOrg) return fallbackOrg;
+    }
+    return null;
   }
 
-  async getSelectableCustomers(actor?: {
-    userId?: string;
-    email?: string;
-    isPlatformAdmin?: boolean;
-    roles?: string[];
-  }, selection: { leadId?: string; organizationId?: string } = {}) {
+  async getSelectableCustomers(
+    actor?: {
+      userId?: string;
+      email?: string;
+      isPlatformAdmin?: boolean;
+      roles?: string[];
+    },
+    selection: { leadId?: string; organizationId?: string } = {},
+  ) {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal staff can list selectable customers.');
     }
@@ -3509,38 +3864,70 @@ export class EnterpriseContractService {
       .limit(100)
       .toArray();
     const leads = await this.leadsCol
-      .find({ stage: { $in: ['QUALIFIED', 'PROPOSAL', 'NEGOTIATION', 'CLOSED_WON'] } })
+      .find({ stage: { $nin: ['LOST'] } })
       .sort({ createdAt: -1 })
       .limit(50)
       .toArray();
+    if (
+      selection.leadId &&
+      Types.ObjectId.isValid(selection.leadId) &&
+      !leads.some((lead) => String(lead._id) === selection.leadId)
+    ) {
+      const selectedLead = await this.leadsCol.findOne({ _id: new Types.ObjectId(selection.leadId) });
+      if (selectedLead) leads.unshift(selectedLead);
+    }
     const recommended = await this.findLeadCustomerOrganization(selection.leadId);
     const requestedId = selection.organizationId;
-    const requested = requestedId && Types.ObjectId.isValid(requestedId) &&
-      !orgs.some(organization => String(organization._id) === requestedId)
-      ? await this.orgsCol.findOne({ _id: new Types.ObjectId(requestedId) })
-      : null;
-    const organizations = new Map(orgs.map(organization => [String(organization._id), organization]));
+    const requested =
+      requestedId &&
+      Types.ObjectId.isValid(requestedId) &&
+      !orgs.some((organization) => String(organization._id) === requestedId)
+        ? await this.orgsCol.findOne({ _id: new Types.ObjectId(requestedId) })
+        : null;
+    const organizations = new Map(orgs.map((organization) => [String(organization._id), organization]));
     for (const match of [recommended, requested]) {
       if (match) organizations.set(String(match._id), match);
     }
 
     return {
       recommendedOrganizationId: recommended ? String(recommended._id) : undefined,
-      organizations: [...organizations.values()].map((o) => ({
-        id: o._id.toString(),
-        name: o.name || 'Unnamed Organization',
-        taxId: o.taxId || '',
-        contactEmail: o.contactEmail || o.email || '',
-        businessAddress: o.address || '',
-        representativeName: o.representativeName || '',
-        representativeTitle: o.representativeTitle || '',
-      })),
+      organizations: [...organizations.values()].map((o) => {
+        const legal = o.legalProfile || {};
+        return {
+          id: o._id.toString(),
+          name: o.name || legal.legalCompanyName || 'Unnamed Organization',
+          legalCompanyName: legal.legalCompanyName || '',
+          hasSavedLegalProfile: Boolean(
+            legal.taxId &&
+            legal.legalCompanyName &&
+            legal.registeredAddress &&
+            legal.legalRepresentative,
+          ),
+          taxId: o.taxId || legal.taxId || '',
+          contactEmail: o.contactEmail || o.email || legal.contactEmail || '',
+          contactPhone: o.contactPhone || legal.contactPhone || '',
+          businessAddress: o.address || legal.registeredAddress || '',
+          representativeName: o.representativeName || legal.legalRepresentative || '',
+          representativeTitle: o.representativeTitle || legal.representativeTitle || '',
+        };
+      }),
       leads: leads.map((l) => ({
         id: l._id.toString(),
+        company: l.company || l.companyName || '',
         companyName: l.company || l.companyName || '',
         contactName: l.contactName || '',
-        contactEmail: l.contactEmail || '',
+        contactEmail: l.contactEmail || (l as any).email || '',
+        email: (l as any).email || l.contactEmail || '',
+        signatoryEmail: l.signatoryEmail || '',
+        phone: l.phone || '',
+        taxId: l.taxId || '',
+        address: l.address || '',
+        representativeName: l.representativeName || '',
+        representativeTitle: l.representativeTitle || (l as any).contactTitle || '',
         dealValue: l.dealValue || 0,
+        estimatedValue: l.estimatedValue || l.dealValue || 0,
+        estimatedScreens: l.estimatedScreens || 0,
+        estimatedPrograms: l.estimatedPrograms || 0,
         stage: l.stage,
       })),
     };

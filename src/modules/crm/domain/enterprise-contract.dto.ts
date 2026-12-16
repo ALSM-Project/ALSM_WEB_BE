@@ -259,6 +259,10 @@ export class SignContractDto {
   @IsString()
   @IsOptional()
   signatureImageUrl?: string;
+
+  @IsString()
+  @IsOptional()
+  otpCode?: string;
 }
 
 export class AmendContractDto {

@@ -116,6 +116,29 @@ describe('Issued invoice financial integrity', () => {
     expect(payload).toContain('0110' + bank.accountNumber);
     expect(() => generateEmvcoQrPayload({ bankBin: '', accountNumber: '' })).toThrow();
   });
+  it('resolves the admin-configured default receiving bank account when legacy bank_configs is unconfirmed', async () => {
+    const svc = new InvoicePaymentService(
+      {
+        getActiveConfig: jest.fn().mockResolvedValue({ ...bank, bankId: 'MB', approvedAt: undefined, approvedBy: undefined }),
+        updateConfig: jest.fn(),
+        seedDefaults: jest.fn(),
+      },
+      {
+        getApprovedDefaultReceivingConfig: jest.fn().mockResolvedValue(bank),
+      } as never,
+    );
+    const result = await svc.details(11000, 'VND', 'INV-2026-D24C');
+    expect(result).toMatchObject({
+      status: 'READY',
+      bankName: bank.bankName,
+      bankId: bank.bankId,
+      accountNumber: bank.accountNumber,
+      accountName: bank.accountName,
+      amountVnd: 11000,
+      referenceCode: 'INV-2026-D24C',
+    });
+    expect(result.status === 'READY' && result.qrDataUrl).toMatch(/^data:image\/png;base64,/);
+  });
   it('embeds a Unicode font and produces a complete PDF document', async () => {
     const pdf = await generateInvoicePdfBuffer({
       ...invoice,

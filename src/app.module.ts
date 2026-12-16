@@ -48,6 +48,7 @@ import { MongoContractAggregateUnitOfWork } from './modules/crm/infrastructure/m
 import { ContractAggregateService } from './modules/crm/application/contract-aggregate.service';
 import { ContractAggregateController } from './modules/crm/presentation/contract-aggregate.controller';
 import { EnterpriseContractService } from './modules/crm/application/enterprise-contract.service';
+import { ContractPaymentReminderJob } from './modules/crm/application/contract-payment-reminder.job';
 import { ContractBillingService } from './modules/crm/application/contract-billing.service';
 import { ContractBillingController } from './modules/crm/presentation/contract-billing.controller';
 import { EnterpriseContractPdfService } from './modules/crm/application/enterprise-contract-pdf.service';
@@ -659,6 +660,7 @@ import {
     ContractAggregateService,
     EnterpriseContractPdfService,
     EnterpriseContractService,
+    ContractPaymentReminderJob,
     ContractBillingService,
     ContractSigningOrchestrationService,
     ContractSigningWebhookService,
