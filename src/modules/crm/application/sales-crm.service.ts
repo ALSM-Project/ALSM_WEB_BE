@@ -97,6 +97,48 @@ export class SalesCrmService {
     }
   }
 
+  private async reconcileLeadPaymentFromContract(lead: LeadDocument): Promise<void> {
+    const db = (this.leadModel as any)?.db;
+    if (!db || typeof db.collection !== 'function') return;
+    const leadId = String(lead._id);
+    const contractId = Types.ObjectId.isValid(leadId) ? new Types.ObjectId(leadId) : leadId;
+    const contract = await db.collection('contracts').findOne(
+      { leadId: { $in: [leadId, contractId] } },
+      { sort: { updatedAt: -1 } },
+    );
+    if (!contract) return;
+
+    const invoice = await db.collection('invoices').findOne({
+      $or: [
+        { contractId: String(contract._id) },
+        ...(contract.contractNumber ? [{ contractNumber: contract.contractNumber }] : []),
+      ],
+    }, { sort: { updatedAt: -1 } });
+    const invoiceStatus = String(invoice?.status || '').toUpperCase();
+    const contractPaymentStatus = String(contract.paymentStatus || '').toUpperCase();
+    const paymentStatus = invoiceStatus === 'PAID' || contractPaymentStatus === 'PAYMENT VERIFIED' ||
+      contract.activationStatus === 'COMPLETED'
+      ? 'CONFIRMED'
+      : invoiceStatus === 'PAYMENT_SUBMITTED' || contractPaymentStatus === 'PAYMENT SUBMITTED' ||
+        contract.status === 'Payment Verification'
+        ? 'SUBMITTED'
+        : undefined;
+    if (!paymentStatus) return;
+
+    const amount = invoice?.totalAmountVnd ?? invoice?.amountVnd ?? invoice?.amount ?? lead.payment?.amount ?? 0;
+    await this.leadModel.updateOne({ _id: lead._id }, {
+      $set: {
+        'payment.required': true,
+        'payment.amount': amount,
+        'payment.status': paymentStatus,
+        ...(paymentStatus === 'CONFIRMED'
+          ? { 'payment.confirmedAt': invoice?.paidAt || contract.updatedAt || new Date() }
+          : { 'payment.submittedAt': invoice?.customerSubmittedAt || contract.updatedAt || new Date() }),
+        ...(invoice?.transactionRef ? { 'payment.transactionRef': invoice.transactionRef } : {}),
+      },
+    }).exec();
+  }
+
   async listLeads(
     organizationId?: string,
     query?: { stage?: string; search?: string },
@@ -278,7 +320,13 @@ export class SalesCrmService {
   }
 
   async getLead(id: string) {
-    const doc = await this.findLeadById(id);
+    let doc = await this.findLeadById(id);
+    try {
+      await this.reconcileLeadPaymentFromContract(doc);
+      doc = await this.findLeadById(id);
+    } catch (err) {
+      this.logger.warn(`Failed to reconcile lead payment from its contract: ${String(err)}`);
+    }
     return this.mapLead(doc);
   }
 
@@ -1200,6 +1248,7 @@ export class SalesCrmService {
       estimatedPrograms: doc.estimatedPrograms || 0,
       dealValue: doc.dealValue ?? doc.estimatedValue ?? 0,
       estimatedValue: doc.estimatedValue ?? doc.dealValue ?? 0,
+      payment: doc.payment,
       expectedCloseDate: doc.expectedCloseDate,
       followUpDate: doc.followUpDate,
       businessRequirements: doc.businessRequirements,
