@@ -254,66 +254,13 @@ function basename(relativePath: string): string {
 }
 
 export function sanitizeJavaSource(content: string): string {
-  let sanitized = content
+  const sanitized = content
     .replace(/\bsetLitNumbers\s*\(\s*0123456789\s*\)/g, 'setLitNumbers("0123456789")')
     .replace(/\bCobolMethod\s+__8100FileOpenAltered__\s*=\s*null;/g, 'private int __8100FileOpenAltered__ = 14;')
     .replace(/__8100FileOpenAltered__\s*=\s*__8100TrnxfileOpen;/g, '__8100FileOpenAltered__ = 14;')
     .replace(/__8100FileOpenAltered__\s*=\s*__8200XreffileOpen;/g, '__8100FileOpenAltered__ = 15;')
     .replace(/__8100FileOpenAltered__\s*=\s*__8300CustfileOpen;/g, '__8100FileOpenAltered__ = 16;')
     .replace(/__8100FileOpenAltered__\s*=\s*__8400AcctfileOpen;/g, '__8100FileOpenAltered__ = 17;');
-
-  // Fix 1: Cbstm03aModel field types, subSequence overwrite, setWsTotalAmt(int), and getters
-  if (sanitized.includes('class Cbstm03aModel')) {
-    sanitized = sanitized
-      .replace(/private Record compVariables;/g, 'private CompVariables compVariables;')
-      .replace(/private Record comp3Variables;/g, 'private Comp3Variables comp3Variables;')
-      .replace(/\bcompVariables\s*=\s*recordCompVariables\.subSequence\([^)]+\)\.withOption\("COMP"\);/g, '// compVariables = new CompVariables();')
-      .replace(/\bcomp3Variables\s*=\s*recordComp3Variables\.subSequence\([^)]+\)\.withOption\("COMP-3"\);/g, '// comp3Variables = new Comp3Variables();')
-      .replace(/(public\s+Cbstm03aModel\s*\(\s*\)\s*\{[\s\S]*?)setWsTotalAmt\s*\(\s*0\s*\);/, '$1this.wsTotalAmt = BigDecimal.ZERO;')
-      .replace(/(public\s+Comp3Variables\s*\(\s*\)\s*\{[\s\S]*?)this\.wsTotalAmt\s*=\s*BigDecimal\.ZERO;/, '$1setWsTotalAmt(0);');
-
-    if (!sanitized.includes('public void setWsTotalAmt(int value)')) {
-      sanitized = sanitized.replace(
-        /(public\s+Cbstm03aModel\s*\(\s*\)[\s\S]*?\})/,
-        '$1\n\n\tpublic void setWsTotalAmt(int value) {\n\t\tthis.wsTotalAmt = BigDecimal.valueOf(value);\n\t}\n\n\tpublic void setWsTotalAmt(BigDecimal value) {\n\t\tthis.wsTotalAmt = value;\n\t}',
-      );
-    }
-
-    sanitized = sanitized.replace(
-      /public String getCompVariables\(\)\s*\{[\s\S]*?public void setComp3Variables\(byte\[\] value\)\s*\{[\s\S]*?\}/,
-      `public CompVariables getCompVariables() {\n\t\treturn compVariables;\n\t}\n\n\tpublic void setCompVariables(CompVariables value) {\n\t\tthis.compVariables = value;\n\t}\n\n\tpublic Comp3Variables getComp3Variables() {\n\t\treturn comp3Variables;\n\t}\n\n\tpublic void setComp3Variables(Comp3Variables value) {\n\t\tthis.comp3Variables = value;\n\t}`,
-    );
-  }
-
-  // Fix 2: CocrdlicTasklet 88-level indexed condition helpers
-  if (sanitized.includes('class CocrdlicTasklet') && !sanitized.includes('boolean getViewRequestedOn(')) {
-    sanitized = sanitized.replace(
-      /(public\s+class\s+CocrdlicTasklet[^{]*\{)/,
-      `$1\n\tpublic boolean getViewRequestedOn(int index) {\n\t\treturn Compare.eq("S", model.getWsMiscStorage().getWsEditSelect(index));\n\t}\n\tpublic boolean getUpdateRequestedOn(int index) {\n\t\treturn Compare.eq("U", model.getWsMiscStorage().getWsEditSelect(index));\n\t}\n\tpublic boolean getSelectOk(int index) {\n\t\treturn Compare.eq("S", model.getWsMiscStorage().getWsEditSelect(index)) || Compare.eq("U", model.getWsMiscStorage().getWsEditSelect(index));\n\t}\n\tpublic boolean getSelectBlank(int index) {\n\t\tString val = model.getWsMiscStorage().getWsEditSelect(index);\n\t\treturn val == null || val.trim().isEmpty();\n\t}\n`,
-    );
-  }
-
-  // Fix 3: AcctviewModel AccountRecord copybook inner class
-  if (sanitized.includes('class AcctviewModel') && !sanitized.includes('getAccountRecord(')) {
-    if (!sanitized.includes('import jp.co.alsm.common.Record;')) {
-      sanitized = sanitized.replace(/(package\s+[^;]+;)/, '$1\n\nimport jp.co.alsm.common.Record;');
-    }
-    sanitized = sanitized.replace(
-      /(public\s+class\s+AcctviewModel[^{]*\{)/,
-      `$1\n  private AccountRecord accountRecord = new AccountRecord();\n  public AccountRecord getAccountRecord() {\n    return this.accountRecord;\n  }\n  public void setAccountRecord(AccountRecord accountRecord) {\n    this.accountRecord = accountRecord;\n  }\n  public class AccountRecord {\n    private Record acctId;\n    private Record acctActiveStatus;\n    private Record acctCurrBal;\n    private Record acctCreditLimit;\n    private Record acctCashCreditLimit;\n    private Record acctOpenDate;\n    private Record acctExpiraionDate;\n    private Record record = new Record(Record.spaces(305));\n    public byte[] getDatas() {\n      return record.getDatas();\n    }\n    public AccountRecord() {\n      acctId = record.subSequence(0, 11).withFormat("9(11)");\n      acctActiveStatus = record.subSequence(11, 12).withFormat("X(01)");\n      acctCurrBal = record.subSequence(12, 25).withFormat("S9(10)V99");\n      acctCreditLimit = record.subSequence(25, 38).withFormat("S9(10)V99");\n      acctCashCreditLimit = record.subSequence(38, 51).withFormat("S9(10)V99");\n      acctOpenDate = record.subSequence(51, 61).withFormat("X(10)");\n      acctExpiraionDate = record.subSequence(61, 71).withFormat("X(10)");\n    }\n    public long getAcctId() {\n      return acctId.toLong();\n    }\n    public void setAcctId(long val) {\n      acctId.set(val, acctId.getOffset(), acctId.getEnd());\n    }\n    public void setAcctId(int val) {\n      acctId.set(val, acctId.getOffset(), acctId.getEnd());\n    }\n    public String getAcctActiveStatus() {\n      return acctActiveStatus.toString();\n    }\n    public void setAcctActiveStatus(String val) {\n      acctActiveStatus.set(val, acctActiveStatus.getOffset(), acctActiveStatus.getEnd());\n    }\n    public BigDecimal getAcctCurrBal() {\n      return acctCurrBal.toBigDecimal();\n    }\n    public BigDecimal getAcctCreditLimit() {\n      return acctCreditLimit.toBigDecimal();\n    }\n    public BigDecimal getAcctCashCreditLimit() {\n      return acctCashCreditLimit.toBigDecimal();\n    }\n    public String getAcctOpenDate() {\n      return acctOpenDate.toString();\n    }\n    public String getAcctExpiraionDate() {\n      return acctExpiraionDate.toString();\n    }\n    public void write(String val) {\n      record.set(val, 0, record.getEnd());\n    }\n    public void write(byte[] val) {\n      record.set(Record.text(val), 0, record.getEnd());\n    }\n  }\n`,
-    );
-  }
-
-  // Fix 4: LoadacctModel rawRec and IdxRec
-  if (sanitized.includes('class LoadacctModel') && !sanitized.includes('getRawRec(')) {
-    if (!sanitized.includes('import jp.co.alsm.common.Record;')) {
-      sanitized = sanitized.replace(/(package\s+[^;]+;)/, '$1\n\nimport jp.co.alsm.common.Record;');
-    }
-    sanitized = sanitized.replace(
-      /(public\s+class\s+LoadacctModel[^{]*\{)/,
-      `$1\n  private String rawRec = "";\n  public String getRawRec() {\n    return this.rawRec;\n  }\n  public void setRawRec(String rawRec) {\n    this.rawRec = rawRec;\n  }\n  public void setRawRec(byte[] rawRec) {\n    this.rawRec = Record.text(rawRec);\n  }\n  private IdxRec idxRec = new IdxRec();\n  public IdxRec getIdxRec() {\n    return this.idxRec;\n  }\n  public void setIdxRec(IdxRec idxRec) {\n    this.idxRec = idxRec;\n  }\n  public static class IdxRec {\n    private String fdAcctId = "";\n    private String fdAcctData = "";\n    public String getFdAcctId() {\n      return this.fdAcctId;\n    }\n    public void setFdAcctId(String fdAcctId) {\n      this.fdAcctId = fdAcctId;\n    }\n    public String getFdAcctData() {\n      return this.fdAcctData;\n    }\n    public void setFdAcctData(String fdAcctData) {\n      this.fdAcctData = fdAcctData;\n    }\n    @Override\n    public String toString() {\n      return (fdAcctId != null ? fdAcctId : "") + (fdAcctData != null ? fdAcctData : "");\n    }\n  }\n`,
-    );
-  }
 
   return sanitized;
 }
