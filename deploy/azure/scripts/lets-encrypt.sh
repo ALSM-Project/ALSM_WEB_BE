@@ -25,8 +25,11 @@ TXT
   sudo docker run --rm -it -v "$L:/etc/letsencrypt" certbot/certbot certonly --manual --preferred-challenges dns \
     --agree-tos "${EMAIL[@]}" --cert-name "$N" "${D[@]}"
 else
+  # A certificate first issued by DNS-01 is not due yet but cannot renew unattended: after the DNS cutover, issue it
+  # again by HTTP-01 once, so that renew-cert.sh can renew it from then on.
+  FORCE=(); sudo grep -qx 'authenticator = manual' "$L/renewal/$N.conf" 2>/dev/null && FORCE=(--force-renewal)
   sudo docker run --rm -v "$L:/etc/letsencrypt" -v "$S/acme:/var/www/acme" certbot/certbot certonly --webroot -w /var/www/acme \
-    --non-interactive --agree-tos "${EMAIL[@]}" --cert-name "$N" "${D[@]}"
+    --non-interactive --agree-tos "${EMAIL[@]}" "${FORCE[@]}" --cert-name "$N" "${D[@]}"
 fi
 # Renewal twice a day (HTTP-01 certificates; DNS-01 ones get a warning in the log 30 days before expiry).
 printf '%s\n' '# ALSM: renew Let'"'"'s Encrypt certificates (scripts/renew-cert.sh)' \
