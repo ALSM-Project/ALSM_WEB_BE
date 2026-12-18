@@ -1,0 +1,43 @@
+# Throwaway stack for fixtures that need privileged synthetic users. Separate network, volumes and
+# secrets; names match what ALSM_WEB_BE/test/staging-payment-regression.cjs insists on.
+name: alsm-audit
+x-env: &env
+  NODE_ENV: production
+  APP_ENV: staging
+  MONGODB_URI: mongodb://audit-mongo:27017/alsm_fixes_20261130_rc?replicaSet=audit
+  REDIS_HOST: audit-redis
+  JWT_ACCESS_SECRET: ${A_SECRET}
+  JWT_REFRESH_SECRET: ${B_SECRET}
+  MFA_ENCRYPTION_KEY: ${K_SECRET}
+  CONTRACT_EVIDENCE_ENCRYPTION_KEY: ${K_SECRET}
+  CORS_ORIGINS: https://audit.example.invalid
+  CONVERSION_WORKER_ENABLED: "true"
+  COBOL_BATCH_EXECUTION_ENABLED: "true"
+  MAX_BULK_CONVERSION_ITEMS: "1000"
+  PYTHON_EXECUTABLE: python3
+  TOOL_CONVERT_DIR: /app/tools/convert2fe
+  TOOL2JAVA_JAR_PATH: /app/tools/cobol2java/target/akaBatch-1.0.jar
+  STORAGE_ROOT: /app/storage
+  CONTRACT_PDF_FONT_PATH: fonts/times.ttf
+  CONTRACT_PDF_FONT_BOLD_PATH: fonts/timesbd.ttf
+services:
+  audit-mongo: { image: "mongo:8.0", command: ["mongod","--replSet","audit","--bind_ip_all"], mem_limit: 1g,
+    healthcheck: { test: ["CMD","mongosh","--quiet","--eval","try{rs.status().ok}catch(e){rs.initiate({_id:'audit',members:[{_id:0,host:'audit-mongo:27017'}]})};if(!db.hello().isWritablePrimary)quit(1)"], interval: 3s, timeout: 10s, retries: 30 } }
+  audit-redis: { image: "redis:8-alpine", command: ["redis-server","--maxmemory-policy","noeviction"], mem_limit: 256m }
+  audit-api:
+    image: ${IMAGE}
+    init: true
+    environment: { <<: *env, DISABLE_IN_PROCESS_WORKERS: "true" }
+    volumes: ["audit_storage:/app/storage"]
+    mem_limit: 2g
+    depends_on: { audit-mongo: { condition: service_healthy } }
+    healthcheck: { test: ["CMD","node","-e","fetch('http://127.0.0.1:3000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"], interval: 5s, timeout: 5s, retries: 30 }
+  audit-worker:
+    image: ${IMAGE}
+    init: true
+    command: ["node","dist/worker"]
+    environment: *env
+    volumes: ["audit_storage:/app/storage"]
+    mem_limit: 3g
+    depends_on: { audit-api: { condition: service_healthy } }
+volumes: { audit_storage: {} }
