@@ -34,6 +34,33 @@ which Git ignores. On the VM, `scripts/deploy.sh` builds the images for the rele
 concurrency chosen with `alsm concurrency`, starts the stack and waits for health; data volumes and
 `/opt/alsm/shared` are never touched.
 
+## Host names and certificates
+
+The release's three host names decide the nginx server names, the URLs built into the portals and the
+URLs the API uses (links, e-mails, CORS: set in `docker-compose.yml`, not in `app.env`). `deploy.sh`
+takes them, first match wins, from:
+
+1. a base given as its second argument: `user.<base>`, `staff.<base>`, `web3.<base>` (sslip.io);
+2. `/opt/alsm/shared/site.env`, which holds the official names once you switch to them:
+   ```
+   USER_HOST=user.alsmplatform.id.vn
+   STAFF_HOST=staff.alsmplatform.id.vn
+   WEB3_HOST=workspace.alsmplatform.id.vn
+   ```
+3. the release running now.
+
+Pre-production keeps the sslip.io names, so there is no `site.env` yet. `deploy.sh` refuses names
+outside sslip.io unless a valid certificate that is not self-signed covers all three of them, so the
+official names can never go live with a browser warning.
+
+A certificate for the official names can be issued before DNS points to Azure, by DNS-01:
+`ssh -t` to the VM, then run `alsm https --agree --dns` with the official names in `site.env`. Let's
+Encrypt shows one TXT value per host. Add each one as `_acme-challenge.<host>` at the DNS provider,
+without touching any A record, and check it with `nslookup -type=TXT` before you press Enter. The
+certificate is stored in `/opt/alsm/letsencrypt` and installed by the first deploy that serves those
+names. Without DNS automation, renew it the same way within 90 days; after the DNS cutover, plain
+`alsm https --agree` (HTTP-01) renews it.
+
 ## Changing a component
 
 1. Push the component's commit and let its CI pass.
