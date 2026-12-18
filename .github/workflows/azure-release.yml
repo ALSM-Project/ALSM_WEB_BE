@@ -1,0 +1,198 @@
+# Azure release: build images for a backend commit, push them to GHCR (private), and deploy them to the
+# Azure VM after a reviewer approves the azure-production environment. Separate from every AWS workflow: no
+# AWS secret, no AWS host, no FE "production" environment.
+#
+# Runs after "Backend CI Pipeline" succeeds on a push to develop, or by hand for any pushed commit.
+# Skipped until the repository variable AZURE_USER_HOST exists (see deploy/azure/README.md).
+name: Azure release
+
+on:
+  workflow_run:
+    workflows: [Backend CI Pipeline]
+    types: [completed]
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: ALSM_WEB_BE commit or branch to release (must be on GitHub)
+        required: true
+        default: develop
+      dry_run:
+        description: Only check on the VM (inputs, host names, certificate, health, image pull); change nothing
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: azure-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/alsm-project
+
+jobs:
+  build:
+    name: Build images
+    if: >-
+      vars.AZURE_USER_HOST != '' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      release: ${{ steps.meta.outputs.release }}
+      sha: ${{ steps.meta.outputs.sha }}
+      hosts: ${{ steps.meta.outputs.hosts }}
+      backend: ${{ steps.push.outputs.backend }}
+      web: ${{ steps.push.outputs.web }}
+    env:
+      USER_HOST: ${{ vars.AZURE_USER_HOST }}
+      STAFF_HOST: ${{ vars.AZURE_STAFF_HOST }}
+      WEB3_HOST: ${{ vars.AZURE_WEB3_HOST }}
+      GOOGLE_CLIENT_ID: ${{ vars.AZURE_GOOGLE_CLIENT_ID }}
+    steps:
+      - name: Check out the backend commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.workflow_run.head_sha }}
+          path: ALSM_WEB_BE
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pinned components
+        run: |
+          set -euo pipefail
+          awk '!/^#/ && NF {print $1, $2}' ALSM_WEB_BE/deploy/azure/components.lock | while read -r name repo; do
+            git clone --quiet --no-checkout "https://github.com/$repo.git" "$name"
+          done
+
+      - name: Package the release from Git
+        id: meta
+        run: |
+          set -euo pipefail
+          for h in "$USER_HOST" "$STAFF_HOST" "$WEB3_HOST"; do
+            [[ $h =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] || { echo "::error::AZURE_*_HOST variables are missing or invalid"; exit 1; }
+          done
+          SHA=$(git -C ALSM_WEB_BE rev-parse HEAD)
+          bash ALSM_WEB_BE/deploy/azure/scripts/package-release.sh "$RUNNER_TEMP/r" "$SHA"
+          ENGINE=$(awk '$1=="ALSM_TOOL_BE"{print substr($2,1,7)}' "$RUNNER_TEMP/r/COMMITS")
+          # Same commit, same id: the commit time, not the build time.
+          STAMP=$(TZ=UTC git -C ALSM_WEB_BE log -1 --format=%cd --date=format-local:%Y%m%d%H%M "$SHA")
+          echo "release=$STAMP-${SHA:0:7}-$ENGINE" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "hosts=$USER_HOST $STAFF_HOST $WEB3_HOST" >> "$GITHUB_OUTPUT"
+          # The portals embed their URLs, so the web image is per host set and Google client.
+          echo "webtag=$SHA-$(printf '%s ' "$USER_HOST" "$STAFF_HOST" "$WEB3_HOST" "$GOOGLE_CLIENT_ID" | sha256sum | cut -c1-8)" >> "$GITHUB_OUTPUT"
+          { echo '### Components'; echo '```'; cat "$RUNNER_TEMP/r/COMMITS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push (an existing tag is never rebuilt or overwritten)
+        id: push
+        env:
+          REL: ${{ steps.meta.outputs.release }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          WEBTAG: ${{ steps.meta.outputs.webtag }}
+        run: |
+          set -euo pipefail
+          R=$RUNNER_TEMP/r
+          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest; }
+          image() { # name tag dockerfile [build args...]
+            local name=$1 tag=$2 file=$3; shift 3; local ref=$REGISTRY/$name:$tag d
+            d=$(digest "$ref" || true)
+            if [ -z "$d" ] || [ "$d" = null ]; then
+              docker buildx build --push --provenance=false --metadata-file "$RUNNER_TEMP/$name.json" -f "$R/$file" "$@" \
+                --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+                --label org.opencontainers.image.revision="$SHA" --label alsm.release="$REL" \
+                --build-arg RELEASE_ID="$REL" -t "$ref" "$R/src" >&2
+              d=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/$name.json")
+            else
+              echo "$ref exists, reused" >&2
+            fi
+            echo "$REGISTRY/$name@$d"
+          }
+          B=$(image alsm-backend "$SHA" Dockerfile.backend)
+          W=$(image alsm-web "$WEBTAG" Dockerfile.web --label alsm.hosts="$USER_HOST $STAFF_HOST $WEB3_HOST" \
+            --build-arg USER_URL="https://$USER_HOST" --build-arg STAFF_URL="https://$STAFF_HOST" \
+            --build-arg WEB3_URL="https://$WEB3_HOST" --build-arg GOOGLE_CLIENT_ID="$GOOGLE_CLIENT_ID")
+          echo "backend=$B" >> "$GITHUB_OUTPUT"; echo "web=$W" >> "$GITHUB_OUTPUT"
+          { echo '### Images'; echo '```'; echo "$B"; echo "$W"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refuse public images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for p in alsm-backend alsm-web; do
+            v=$(gh api "/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/$p" --jq .visibility 2>/dev/null || echo unknown)
+            echo "$p: $v"
+            [ "$v" != public ] || { echo "::error::GHCR package $p is public. Make it private (Package settings) and re-run."; exit 1; }
+            [ "$v" = private ] || echo "::warning::Could not read the visibility of $p; check that it is private."
+          done
+
+  deploy:
+    name: Deploy to Azure
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    environment:
+      name: azure-production
+      url: https://${{ vars.AZURE_USER_HOST }}
+    permissions:
+      contents: read   # the VM downloads deploy/azure of this commit
+      packages: read   # the VM pulls the two images
+      id-token: write  # OIDC login to Azure, no stored secret
+    steps:
+      - name: Log in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy on the VM
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          VM: ${{ vars.AZURE_VM_NAME }}
+          REL: ${{ needs.build.outputs.release }}
+          SHA: ${{ needs.build.outputs.sha }}
+          HOSTS: ${{ needs.build.outputs.hosts }}
+          BACKEND: ${{ needs.build.outputs.backend }}
+          WEB: ${{ needs.build.outputs.web }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
+        run: |
+          set -euo pipefail
+          NAME=alsm-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          # Runs as the VM's admin user. The token is a protected parameter: it is not shown in the
+          # run-command's instance view, and it expires when this job ends.
+          cat > "$RUNNER_TEMP/bootstrap.sh" <<'SH'
+          set -euo pipefail
+          : "${REL:?run-command parameters were not received}"
+          D=/opt/alsm/releases/$REL; mkdir -p "$D"
+          curl -fsSL -H "Authorization: Bearer $GHCR_TOKEN" "https://api.github.com/repos/$REPO/tarball/$BE_SHA" |
+            tar -xz -C "$D" --strip-components=3 --wildcards '*/deploy/azure/*'
+          bash "$D/scripts/remote-deploy.sh" 2>&1 | tail -c 3500
+          SH
+          trap 'az vm run-command delete -g "$RG" --vm-name "$VM" --name "$NAME" --yes --only-show-errors || true' EXIT
+          az vm run-command create -g "$RG" --vm-name "$VM" --name "$NAME" --only-show-errors --output none \
+            --run-as-user "${{ vars.AZURE_VM_USER || 'azureuser' }}" --timeout-in-seconds 3600 \
+            --script "$(cat "$RUNNER_TEMP/bootstrap.sh")" \
+            --parameters "REL=$REL" "BE_SHA=$SHA" "BACKEND_IMAGE=$BACKEND" "WEB_IMAGE=$WEB" \
+              "EXPECT_HOSTS=$HOSTS" "REPO=${{ github.repository }}" "GHCR_USER=${{ github.actor }}" "DRY_RUN=$DRY" \
+            --protected-parameters "GHCR_TOKEN=$TOKEN"
+          az vm run-command show -g "$RG" --vm-name "$VM" --name "$NAME" --instance-view \
+            --query instanceView -o json > "$RUNNER_TEMP/view.json"
+          jq -r '.output // ""' "$RUNNER_TEMP/view.json"; jq -r '.error // ""' "$RUNNER_TEMP/view.json" >&2
+          RC=$(jq -r '.exitCode' "$RUNNER_TEMP/view.json")
+          { echo "### Deploy $REL: exit $RC"; echo '```'; jq -r '.output // ""' "$RUNNER_TEMP/view.json" | tail -40; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          case $RC in
+            0) [ -n "$DRY" ] && echo "dry run passed for $REL" || echo "deployed $REL";;
+            2) echo "::error::Deploy failed; the VM rolled back to the previous release"; exit 1;;
+            *) echo "::error::Deploy failed (exit $RC); see /opt/alsm/deploy-$REL.log on the VM"; exit 1;;
+          esac

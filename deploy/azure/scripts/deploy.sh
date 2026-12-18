@@ -24,6 +24,8 @@ if ! covers $C/fullchain.pem; then
   done
 fi
 covers $C/fullchain.pem || { echo "no valid certificate for $USER_HOST $STAFF_HOST $WEB3_HOST: run \"alsm https --agree --dns\" first" >&2; exit 1; }
+# CHECK_ONLY=1: print the host names this deploy would serve and stop.
+[ -z "${CHECK_ONLY:-}" ] || { echo "$USER_HOST $STAFF_HOST $WEB3_HOST"; exit 0; }
 # A release keeps the concurrency chosen with "alsm concurrency" unless the caller sets one.
 NOW=$(sed -n 's/^CONVERSION_WORKER_CONCURRENCY=//p' /opt/alsm/current/.env 2>/dev/null || true)
 CONVERSION_WORKER_CONCURRENCY=${CONVERSION_WORKER_CONCURRENCY:-${NOW:-2}}
