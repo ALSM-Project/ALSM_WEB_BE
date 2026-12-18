@@ -28,6 +28,10 @@ else
   sudo docker run --rm -v "$L:/etc/letsencrypt" -v "$S/acme:/var/www/acme" certbot/certbot certonly --webroot -w /var/www/acme \
     --non-interactive --agree-tos "${EMAIL[@]}" --cert-name "$N" "${D[@]}"
 fi
+# Renewal twice a day (HTTP-01 certificates; DNS-01 ones get a warning in the log 30 days before expiry).
+printf '%s\n' '# ALSM: renew Let'"'"'s Encrypt certificates (scripts/renew-cert.sh)' \
+  "17 3,15 * * * $(id -un) /opt/alsm/bin/renew-cert.sh >> /opt/alsm/cert-renew.log 2>&1" | sudo tee /etc/cron.d/alsm-cert-renew >/dev/null
+sudo chmod 644 /etc/cron.d/alsm-cert-renew
 # Install it now only if these are the names being served; otherwise deploy.sh installs it with those names.
 if grep -qx "USER_HOST=$USER_HOST" /opt/alsm/current/.env; then
   [ -f "$S/certs/self-signed.pem" ] || { sudo cp -p "$S/certs/fullchain.pem" "$S/certs/self-signed.pem"; sudo cp -p "$S/certs/privkey.pem" "$S/certs/self-signed.key"; }

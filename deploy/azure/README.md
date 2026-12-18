@@ -61,6 +61,12 @@ certificate is stored in `/opt/alsm/letsencrypt` and installed by the first depl
 names. Without DNS automation, renew it the same way within 90 days; after the DNS cutover, plain
 `alsm https --agree` (HTTP-01) renews it.
 
+`alsm https` also installs `/etc/cron.d/alsm-cert-renew`, which runs `scripts/renew-cert.sh` twice a day
+(log: `/opt/alsm/cert-renew.log`). It renews HTTP-01 certificates when they are due, installs the renewed
+one for the names being served and reloads nginx only when the certificate changed. A DNS-01
+certificate gets a warning in that log 30 days before it expires. `DRY_RUN=1 renew-cert.sh` tests renewal
+against the Let's Encrypt staging service.
+
 ## Changing a component
 
 1. Push the component's commit and let its CI pass.
