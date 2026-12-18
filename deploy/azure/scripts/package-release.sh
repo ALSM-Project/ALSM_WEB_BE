@@ -12,7 +12,6 @@
 # The other repositories are read from sibling checkouts in ALSM_ROOT (default: the folder that
 # holds this ALSM_WEB_BE checkout). Run `git fetch` in them first if a pinned commit is missing.
 set -euo pipefail
-export MSYS_NO_PATHCONV=1   # Git Bash on Windows would rewrite "<sha>:<path>" arguments
 OUT=${1:?output directory}; REF=${2:-origin/develop}
 BE_REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 ROOT=${ALSM_ROOT:-$(cd "$BE_REPO/.." && pwd)}
