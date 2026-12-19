@@ -87,7 +87,7 @@ export class PrepareAiValidationContextService {
         {
           maxSnippetCharsPerFile: isBmsOrDspf ? limits.maxFileCharacters : Math.min(limits.maxFileCharacters, 60_000),
           // Keep full file context for BMS/DSPF and normal COBOL/Java files, while compacting huge files.
-          fullFileThresholdLines: isBmsOrDspf ? 2_000 : 400,
+          fullFileThresholdLines: isBmsOrDspf ? 2_000 : 1_200,
         },
       );
       if (minimized.wasMinimized) truncatedFileCount++;
