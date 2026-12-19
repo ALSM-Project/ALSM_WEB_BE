@@ -172,12 +172,15 @@ jobs:
           # Runs as the VM's admin user. The token is a protected parameter: it is not shown in the
           # run-command's instance view, and it expires when this job ends.
           cat > "$RUNNER_TEMP/bootstrap.sh" <<'SH'
+          # Run Command may invoke this wrapper with /bin/sh. Enter Bash before using pipefail.
+          exec /bin/bash -s <<'BASH'
           set -euo pipefail
           : "${REL:?run-command parameters were not received}"
           D=/opt/alsm/releases/$REL; mkdir -p "$D"
           curl -fsSL -H "Authorization: Bearer $GHCR_TOKEN" "https://api.github.com/repos/$REPO/tarball/$BE_SHA" |
             tar -xz -C "$D" --strip-components=3 --wildcards '*/deploy/azure/*'
-          bash "$D/scripts/remote-deploy.sh" 2>&1 | tail -c 3500
+          /bin/bash "$D/scripts/remote-deploy.sh" 2>&1 | tail -c 3500
+          BASH
           SH
           trap 'az vm run-command delete -g "$RG" --vm-name "$VM" --name "$NAME" --yes --only-show-errors || true' EXIT
           az vm run-command create -g "$RG" --vm-name "$VM" --name "$NAME" --only-show-errors --output none \

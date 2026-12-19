@@ -28,6 +28,9 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Check Azure Run Command shell compatibility
+        run: bash deploy/azure/tests/run-command-bootstrap.sh
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
