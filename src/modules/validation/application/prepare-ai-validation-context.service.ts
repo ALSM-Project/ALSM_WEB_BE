@@ -85,10 +85,9 @@ export class PrepareAiValidationContextService {
       const minimized = this.effectiveMinimizer.minimizeFile(
         { path: file.path, content: sanitized.content },
         {
-          maxSnippetCharsPerFile: limits.maxFileCharacters,
-          // Keep full file context whenever within character limits so BMS/DSPF and JSX layout
-          // elements are not truncated into false "missing JSX" findings.
-          fullFileThresholdLines: 2_000,
+          maxSnippetCharsPerFile: isBmsOrDspf ? limits.maxFileCharacters : Math.min(limits.maxFileCharacters, 60_000),
+          // Keep full file context for BMS/DSPF and normal COBOL/Java files, while compacting huge files.
+          fullFileThresholdLines: isBmsOrDspf ? 2_000 : 400,
         },
       );
       if (minimized.wasMinimized) truncatedFileCount++;

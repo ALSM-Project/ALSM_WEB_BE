@@ -158,6 +158,15 @@ export class BuildValidationContextService {
       });
       if (matchingTargets.length > 0) {
         filteredTargetFiles = matchingTargets;
+      } else if (String(conversion.conversionType) === 'COBOL_TO_JAVA') {
+        const nonScaffold = decodedTargetFiles.filter(
+          (f) =>
+            !/\/jp\/co\/alsm\/(?:common|helper|cics|config|logging)\//i.test(f.path.replace(/\\/g, '/')) &&
+            !/BatchApplication\.java$/i.test(f.path),
+        );
+        if (nonScaffold.length > 0) {
+          filteredTargetFiles = nonScaffold;
+        }
       }
     }
 

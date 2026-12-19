@@ -108,6 +108,7 @@ export class OpenAiResponsesClient {
         { role: 'user', content: userContent },
       ],
       temperature: 0,
+      max_tokens: 4096,
     };
   }
 
