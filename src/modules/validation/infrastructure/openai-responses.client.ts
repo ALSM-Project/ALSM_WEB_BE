@@ -35,27 +35,32 @@ export class OpenAiResponsesClient {
     request: OpenAiResponsesJsonRequest,
     validate?: (output: unknown) => T,
   ): Promise<{ output: T; modelVersion?: unknown }> {
-    const bodyPayload: Record<string, unknown> = {
-      model: request.model,
-      ...(request.instructions ? { instructions: request.instructions } : {}),
-      input: request.input,
-      text: request.schema
-        ? {
-            format: {
-              type: 'json_schema',
-              name: request.schemaName ?? 'alsm_structured_output',
-              strict: true,
-              schema: request.schema,
-            },
-          }
-        : { format: { type: 'json_object' } },
-      store: false,
-      tools: [],
-      tool_choice: 'none',
-      truncation: 'disabled',
-    };
+    const endpoint = this.resolveEndpoint();
+    const useChatCompletions = endpoint.endsWith('/chat/completions');
+    const bodyPayload: Record<string, unknown> = useChatCompletions
+      ? this.buildChatCompletionsPayload(request)
+      : {
+          model: request.model,
+          ...(request.instructions ? { instructions: request.instructions } : {}),
+          input: request.input,
+          text: request.schema
+            ? {
+                format: {
+                  type: 'json_schema',
+                  name: request.schemaName ?? 'alsm_structured_output',
+                  strict: true,
+                  schema: request.schema,
+                },
+              }
+            : { format: { type: 'json_object' } },
+          store: false,
+          tools: [],
+          tool_choice: 'none',
+          truncation: 'disabled',
+        };
 
     const rawData = await this.requestWithRetries(
+      endpoint,
       bodyPayload,
       request.signal,
       request.waitForRetry,
@@ -65,7 +70,7 @@ export class OpenAiResponsesClient {
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(outputText);
+      parsed = JSON.parse(this.stripJsonFences(outputText));
     } catch {
       throw new AiValidatorError(
         'AI_PROVIDER_RESPONSE_INVALID',
@@ -77,7 +82,43 @@ export class OpenAiResponsesClient {
     return { output, modelVersion: rawData?.model };
   }
 
+  private resolveEndpoint(): string {
+    const baseUrl = this.readOptionalConfig<string>('OPENAI_BASE_URL')?.trim();
+    if (!baseUrl) {
+      return OPENAI_RESPONSES_ENDPOINT;
+    }
+    const clean = baseUrl.replace(/\/+$/, '');
+    if (clean.endsWith('/chat/completions') || clean.endsWith('/responses')) {
+      return clean;
+    }
+    return `${clean}/chat/completions`;
+  }
+
+  private buildChatCompletionsPayload(request: OpenAiResponsesJsonRequest): Record<string, unknown> {
+    const schemaInstruction = request.schema
+      ? `\n\nReturn ONLY a valid JSON object matching this JSON schema (no markdown fences, no commentary):\n${JSON.stringify(request.schema)}`
+      : '\n\nReturn ONLY a valid JSON object (no markdown fences, no commentary).';
+    const systemContent = `${request.instructions ?? ''}${schemaInstruction}`.trim();
+    const userContent =
+      typeof request.input === 'string' ? request.input : JSON.stringify(request.input);
+    return {
+      model: request.model,
+      messages: [
+        ...(systemContent ? [{ role: 'system', content: systemContent }] : []),
+        { role: 'user', content: userContent },
+      ],
+      temperature: 0,
+    };
+  }
+
+  private stripJsonFences(text: string): string {
+    const trimmed = text.trim();
+    const match = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
+    return match ? match[1].trim() : trimmed;
+  }
+
   private async requestWithRetries(
+    endpoint: string,
     body: Record<string, unknown>,
     externalSignal?: AbortSignal,
     waitForRetry?: (milliseconds: number) => Promise<void>,
@@ -91,7 +132,7 @@ export class OpenAiResponsesClient {
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       try {
-        return await this.requestOnce(body, externalSignal);
+        return await this.requestOnce(endpoint, body, externalSignal);
       } catch (error) {
         if (isAiOutboundControlError(error)) throw error;
         lastFailure = this.classifyFailure(error);
@@ -113,6 +154,7 @@ export class OpenAiResponsesClient {
   }
 
   private async requestOnce(
+    endpoint: string,
     body: Record<string, unknown>,
     externalSignal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
@@ -142,8 +184,8 @@ export class OpenAiResponsesClient {
       };
       response = this.accounting
         ? await this.accounting.send('openai', String(body.model), init, async (approved, capture) =>
-          captureAiUsage(await fetch(OPENAI_RESPONSES_ENDPOINT, approved), capture))
-        : await fetch(OPENAI_RESPONSES_ENDPOINT, init);
+          captureAiUsage(await fetch(endpoint, approved), capture))
+        : await fetch(endpoint, init);
     } catch (error) {
       if (isAiOutboundControlError(error)) throw error;
       const err = error as { name?: string };
@@ -231,6 +273,13 @@ export class OpenAiResponsesClient {
   }
 
   private extractOutputText(response: Record<string, unknown>): string {
+    if (Array.isArray(response.choices) && response.choices.length > 0) {
+      const firstChoice = response.choices[0] as Record<string, unknown> | undefined;
+      const msg = firstChoice?.message as Record<string, unknown> | undefined;
+      if (typeof msg?.content === 'string' && msg.content.trim().length > 0) {
+        return msg.content;
+      }
+    }
     if (response.status !== undefined && response.status !== 'completed') {
       throw new AiValidatorError(
         'AI_PROVIDER_RESPONSE_INVALID',

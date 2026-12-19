@@ -132,6 +132,10 @@ export const environmentValidationSchema = Joi.object({
     }),
     otherwise: Joi.string().allow('').default(''),
   }),
+  OPENAI_BASE_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .default(''),
   OPENAI_MODEL: Joi.when('AI_VALIDATION_ENABLED', {
     is: true,
     then: Joi.when('AI_PROVIDER', {
