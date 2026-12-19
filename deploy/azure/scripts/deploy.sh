@@ -18,14 +18,19 @@ covers() { sudo openssl x509 -in "$1" -noout -checkend 604800 >/dev/null 2>&1 ||
   for h in "$USER_HOST" "$STAFF_HOST" "$WEB3_HOST"; do [[ $(sudo openssl x509 -in "$1" -noout -checkhost "$h") == *'does match'* ]] || return 1; done
   case $USER_HOST in *.sslip.io) return 0;; esac
   [ "$(sudo openssl x509 -in "$1" -noout -issuer -nameopt RFC2253 | cut -d= -f2-)" != "$(sudo openssl x509 -in "$1" -noout -subject -nameopt RFC2253 | cut -d= -f2-)" ]; }
-if ! covers $C/fullchain.pem; then
+CERT=$C
+if ! covers "$C/fullchain.pem"; then
   for d in $(sudo find /opt/alsm/letsencrypt/live -mindepth 1 -maxdepth 1 -type d 2>/dev/null); do
-    covers "$d/fullchain.pem" && { sudo sh -c "cat '$d/fullchain.pem' > $C/fullchain.pem; cat '$d/privkey.pem' > $C/privkey.pem"; echo "certificate $(basename "$d") installed"; break; }
+    if covers "$d/fullchain.pem"; then CERT=$d; break; fi
   done
 fi
-covers $C/fullchain.pem || { echo "no valid certificate for $USER_HOST $STAFF_HOST $WEB3_HOST: run \"alsm https --agree --dns\" first" >&2; exit 1; }
-# CHECK_ONLY=1: print the host names this deploy would serve and stop.
+covers "$CERT/fullchain.pem" || { echo "no valid certificate for $USER_HOST $STAFF_HOST $WEB3_HOST: run \"alsm https --agree --dns\" first" >&2; exit 1; }
+# CHECK_ONLY=1 never installs or overwrites a certificate.
 [ -z "${CHECK_ONLY:-}" ] || { echo "$USER_HOST $STAFF_HOST $WEB3_HOST"; exit 0; }
+if [ "$CERT" != "$C" ]; then
+  sudo sh -c "cat '$CERT/fullchain.pem' > $C/fullchain.pem; cat '$CERT/privkey.pem' > $C/privkey.pem"
+  echo "certificate $(basename "$CERT") installed"
+fi
 # A release keeps the concurrency chosen with "alsm concurrency" unless the caller sets one.
 NOW=$(sed -n 's/^CONVERSION_WORKER_CONCURRENCY=//p' /opt/alsm/current/.env 2>/dev/null || true)
 CONVERSION_WORKER_CONCURRENCY=${CONVERSION_WORKER_CONCURRENCY:-${NOW:-2}}
