@@ -1034,7 +1034,6 @@ export class EnterpriseContractService {
       },
       ...(billingTerms ? { billingTerms } : {}),
       totalValue: finalTotal,
-      ...(dto.billingTerms ? { billingTerms: dto.billingTerms } : {}),
       currency: dto.commercialTerms.currency || 'VND',
       clauses,
       milestones,
