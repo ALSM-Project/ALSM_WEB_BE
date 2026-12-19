@@ -111,6 +111,10 @@ function defaultPrivacyApprovedProfile(
   const safeRpm = Number.isSafeInteger(configuredOrgRpm) && configuredOrgRpm >= 1
     ? Math.max(configuredOrgRpm, 60)
     : 60;
+  const configuredConcurrency = Number(config.get<number>('AI_OUTBOUND_CONCURRENCY'));
+  const safeConcurrency = Number.isSafeInteger(configuredConcurrency) && configuredConcurrency >= 1
+    ? Math.min(configuredConcurrency, 32)
+    : 8;
   return {
     provider,
     model,
@@ -121,7 +125,7 @@ function defaultPrivacyApprovedProfile(
     projectRpm: safeRpm,
     modelRpm: safeRpm,
     inputTpm: 1_000_000,
-    concurrency: 3,
+    concurrency: safeConcurrency,
     maxOutputTokens: 16_384,
     globalDailyMicroUsd: 100_000_000,
     orgDailyMicroUsd: DEMO_DAILY_MICRO_USD,

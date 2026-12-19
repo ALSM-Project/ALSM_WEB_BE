@@ -23,6 +23,7 @@ import {
 import { CopybookDependencyBlockedError } from '../domain/copybook-dependency-blocked.error';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { ReadyToRunPrebuildService } from '../application/ready-to-run-prebuild.service';
+import { TriggerAiValidationService } from '../../validation/application/trigger-ai-validation.service';
 
 @Injectable()
 export class ConversionWorkerRunner implements OnModuleDestroy {
@@ -41,6 +42,7 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
     @Inject(CONVERSION_QUEUE) private readonly queue: ConversionQueuePort,
     @Optional() private readonly notifications?: NotificationsService,
     @Optional() private readonly prebuild?: ReadyToRunPrebuildService,
+    @Optional() private readonly triggerAiValidation?: TriggerAiValidationService,
   ) {}
 
   /** Best-effort: a screen's status is a UI convenience derived from its latest job, never the source of truth (the job record is) — a failure here must never fail the job itself. */
@@ -317,6 +319,9 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
         organizationId: job.organizationId,
         createdBy: job.createdBy,
       });
+      void this.triggerAiValidation
+        ?.enqueueFromConversionPipeline(job.id, job.organizationId, job.projectId, job.createdBy)
+        .catch(() => {});
       if (this.notifications && job.createdBy) {
         await this.notifications
           .createForUsers({

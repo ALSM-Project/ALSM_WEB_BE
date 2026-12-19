@@ -6,6 +6,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
 import { AiSecurityGatewayService } from './ai-security-gateway.service';
 import {
@@ -49,6 +50,7 @@ export class TriggerAiValidationService {
     @Optional() private readonly projectAccess?: ConversionProjectAccessService,
     @Optional() private readonly gateway?: AiSecurityGatewayService,
     @Optional() private readonly aiAccess?: AiProjectAuthorizationService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   async checkReadiness(userId: string, organizationHeader: string | undefined, projectId: string): Promise<{ ready: true }> {
@@ -151,6 +153,68 @@ export class TriggerAiValidationService {
 
     await this.validationRuns.confirmDispatch?.(claim.run).catch(() => undefined);
     return claim;
+  }
+
+  /**
+   * Best-effort background pipelining: enqueues AI validation as soon as a conversion job completes,
+   * deduplicating by artifactFingerprint so repeated conversions do not trigger duplicate LLM calls.
+   */
+  async enqueueFromConversionPipeline(
+    conversionJobId: string,
+    organizationId: string,
+    projectId: string,
+    requestedBy?: string,
+  ): Promise<void> {
+    if (
+      this.config?.get<boolean>('VALIDATION_AUTO_PIPELINE_ENABLED') === false ||
+      this.config?.get<boolean>('AI_VALIDATION_ENABLED') !== true ||
+      this.config?.get<boolean>('AI_PROVIDER_PRIVACY_APPROVED') !== true
+    ) {
+      return;
+    }
+    const conversion = await this.conversionJobs.findById(conversionJobId, organizationId);
+    if (!conversion || conversion.projectId !== projectId || conversion.status !== ConversionJobStatus.COMPLETED) {
+      return;
+    }
+    if (
+      conversion.conversionType !== ConversionType.COBOL_TO_JAVA &&
+      conversion.conversionType !== ConversionType.BMS_DSPF_TO_REACT &&
+      conversion.conversionType !== ConversionType.BMS_DSPF_TO_FRONTEND
+    ) {
+      return;
+    }
+    const operation = this.operationFor(conversion.conversionType);
+    const metadata = this.runtimeGuard.assertAvailable(conversion.conversionType, {
+      operation,
+      requireOrganizationPolicy: false,
+    });
+    const claim = await this.validationRuns.createOrGetActiveAiRun({
+      organizationId,
+      projectId,
+      conversionJobId,
+      requestedBy: requestedBy || 'system-pipeline',
+      artifactFingerprint: validationArtifactFingerprint(conversion),
+      screenId: conversion.screenId,
+      status: ValidationRunStatus.QUEUED,
+      ruleValidationEnabled: false,
+      aiValidationEnabled: true,
+      findingCount: 0,
+      provider: metadata.provider,
+      model: metadata.model,
+      promptVersion: metadata.promptVersion,
+    });
+    if (!claim.created) return;
+    try {
+      await this.queue.enqueue({
+        validationRunId: claim.run.id,
+        organizationId,
+        projectId,
+        conversionJobId,
+      });
+      await this.validationRuns.confirmDispatch?.(claim.run).catch(() => undefined);
+    } catch {
+      await this.failEnqueue(claim.run).catch(() => undefined);
+    }
   }
 
   private async resolveProject(userId: string, organizationHeader: string | undefined, projectId: string) {
