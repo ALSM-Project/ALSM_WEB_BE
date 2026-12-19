@@ -1,10 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # On the VM, started by the "Azure release" workflow through az vm run-command, as the admin user:
 # deploy images that CI built and pushed to GHCR, by digest. Nothing is built here.
 #
 #   REL=<release id> BE_SHA=<ALSM_WEB_BE commit> BACKEND_IMAGE=ghcr.io/...@sha256:<digest>
 #   WEB_IMAGE=ghcr.io/...@sha256:<digest> EXPECT_HOSTS="<user> <staff> <web3>" GHCR_TOKEN=<token>
-#   bash /opt/alsm/releases/$REL/scripts/remote-deploy.sh
+#   /bin/bash /opt/alsm/releases/$REL/scripts/remote-deploy.sh
 #
 # 1. preflight: inputs, disk, host names and certificate, the stack is healthy
 # 2. pull both images with the job's short-lived token, then forget the token
