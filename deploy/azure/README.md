@@ -66,7 +66,7 @@ names. Without DNS automation, renew it the same way within 90 days; after the D
 `.github/workflows/azure-release.yml` builds and deploys a release without anyone logging in to the VM:
 
 1. **When it runs.** After `Backend CI Pipeline` succeeds on a push to `develop`, or when started by
-   hand for any pushed commit (with a *dry run* option).
+   hand for an exact backend commit with successful develop CI (with a *dry run* option).
 2. **Build job.** Runs `package-release.sh` on the runner, so the release comes from the same Git
    commits as a workstation release. It builds `ghcr.io/alsm-project/alsm-backend:<backend sha>` and
    `alsm-web:<backend sha>-<host set>`, and pushes them to GHCR. An existing tag is reused, never
@@ -85,8 +85,9 @@ names. Without DNS automation, renew it the same way within 90 days; after the D
 
    The full log is at `/opt/alsm/deploy-<release>.log`.
 
-Re-running an older run's deploy job redeploys exactly its images. Until the repository variable
-`AZURE_USER_HOST` exists, the workflow is skipped.
+Automatic releases stop if backend develop advances before build or deployment. For an approved
+rollback to an older verified backend commit, dispatch Azure release with that exact SHA. Until the
+repository variable `AZURE_USER_HOST` exists, the workflow is skipped.
 
 One-time setup, done by an administrator:
 
@@ -120,14 +121,111 @@ One-time setup, done by an administrator:
    prevents the automated release from switching. The connection URI is never written to the backup.
 
 
-## Changing a component
+## Multi-repository CI and component synchronization
 
-1. Push the component's commit and let its CI pass.
-2. Change its line in `components.lock` (full SHA) in a backend pull request.
-3. Deploy that pull request's branch to pre-production, test, then merge.
+Each component uses its own `.github/workflows/ci.yml` and the required `Build & Validate` check.
 
-Engine and backend change together when generated code and the backend's Ready-to-Run post-processing
-depend on each other: pin the engine in the same pull request as the backend change that needs it.
+| Component | CI |
+|---|---|
+| ALSM_WEB_FE_1 / FE_2 / FE_3 | Node 22, design-color checks, lint, Vitest, TypeScript/Vite build; existing verified source releases |
+| ALSM_TOOL_BE | Java 21, Maven CI compiler lint, normal unit tests, JAR build |
+| ALSM_TOOL | Python 3.11, Ruff correctness checks, compileall, BMS/DSPF unit tests, source artifact |
+| ALSM_WEB_BE | Node 22, lint, unit/E2E, type check, NestJS build, Docker build, deployment and synchronization regressions |
+
+The two tool repositories use a protected `develop` branch initialized at the existing Azure pins.
+Their `main` branches and default branches are independent. Reconcile any additional main changes
+through a reviewed develop PR. The two original tool pins predate successful develop CI; they are
+allowed as unchanged migration baselines only. Every changed SHA must carry verified CI evidence.
+
+`Synchronize verified components` runs on backend develop every ten minutes, subject to GitHub's
+scheduler availability. It inspects all five current develop heads and their latest push CI
+runs. It requires the successful `Build & Validate` job and required build/lint/test steps,
+rejects older, failed, pending and non-fast-forward candidates, and records the exact SHA,
+workflow run ID and attempt in `# ci-proof` comments in `components.lock`. It creates or
+updates a single reviewed PR on `chore/component-lock-sync`, built from the latest backend
+develop. A second scan before publication and a Git push lease prevent stale updates and
+lost concurrent changes. Superseded proposals are closed if no verified updates remain.
+The scheduled scan needs no credentials in component workflows and recovers from missed
+or delayed schedules. A manual dry run can preview the current state immediately.
+
+Backend CI verifies every changed pin against public GitHub CI evidence and checks the
+lock structure. The existing Azure workflow verifies backend develop CI before release,
+defers image build until all five component SHAs carry CI evidence, packages exactly the pinned Git objects, and still waits for `azure-production` approval.
+The proof comments are ignored by the existing release packager.
+
+### One-time GitHub App setup
+
+Create two private organization GitHub Apps in **ALSM-Project → Settings → Developer
+settings → GitHub Apps → New GitHub App**. Set the homepage to the backend repository,
+disable webhooks, and select **Only on this account**. Separate installations make
+their maximum permissions as narrow as their runtime tokens.
+
+| App | Selected repositories | Repository permissions |
+|---|---|---|
+| ALSM component CI reader | ALSM_WEB_FE_1, ALSM_WEB_FE_2, ALSM_WEB_FE_3, ALSM_TOOL_BE, ALSM_TOOL | Actions read; Contents read; Metadata read (automatic) |
+| ALSM component PR writer | ALSM_WEB_BE only | Contents read/write; Pull requests read/write; Metadata read (automatic) |
+
+Do not grant organization/account permissions or add either App to a bypass list.
+Install each App on the selected repositories only. Generate a private key for each App.
+Keep the keys in the backend GitHub environment `component-sync`, restricted to the
+`develop` branch with no production approval requirement. This is separate from
+`azure-production`.
+
+In **ALSM_WEB_BE → Settings → Secrets and variables → Actions → Variables** create:
+
+- `ALSM_COMPONENT_READER_APP_ID` — numeric App ID of the reader.
+- `ALSM_COMPONENT_WRITER_APP_ID` — numeric App ID of the writer.
+- `ALSM_COMPONENT_SYNC_ENABLED` — leave `false` until setup and PR reviews are complete.
+
+In **Settings → Environments → component-sync → Environment secrets** create:
+
+- `ALSM_COMPONENT_READER_PRIVATE_KEY` — contents of the reader PEM.
+- `ALSM_COMPONENT_WRITER_PRIVATE_KEY` — contents of the writer PEM.
+
+The workflow creates short-lived installation tokens with explicit repository scopes and
+permissions. The App action revokes tokens at job completion. The GitHub App credentials
+are never distributed to the five component repositories.
+
+On each develop branch, require a pull request and strict **Build & Validate** status
+check from GitHub Actions, dismiss stale reviews when the branch changes, prohibit force
+pushes and branch deletion, and enforce the rules for administrators. Protect existing
+default branches according to the team's policy. Reserve `chore/component-lock-sync`
+for the writer App; automation uses a lease only on that branch and never merges PRs.
+
+### Activation and rollback
+
+1. Review and merge the two tool CI PRs into their protected develop branches. Wait for
+   their develop CI to succeed.
+2. Review and merge the backend synchronization PR into develop. Its normal backend CI
+   runs the Azure verification gate; image build is deferred until both tool pins have develop CI evidence.
+3. In Actions, run **Synchronize verified components** on develop with `dry_run=true`.
+   This previews the real states without creating a branch or PR.
+4. After checking the GitHub App setup, set `ALSM_COMPONENT_SYNC_ENABLED=true`.
+   Alternatively run the workflow with `dry_run=false` for the first reconciliation.
+5. Review the automatically generated lock PR and its backend CI. Merge via GitHub.
+   Approval of the separate Azure release remains required; it deploys by immutable
+   image digests and retains the existing health, backup, rollback and retention behavior.
+
+If a component regression is discovered, set the activation variable to `false`,
+revert the component lock and its CI evidence using a normal backend PR, and verify
+the historical exact SHA through the required CI check. After merging and checking the
+approved release, re-enable synchronization when the source component is corrected.
+An intentional rollback can also dispatch **Azure release** with a previous verified
+backend develop SHA, subject to the existing production approval. Historical CI runs must
+still be available for new manual CI-evidence checks. The VM retains its automatic
+failure rollback to the previously running release.
+
+Run local regression checks without GitHub or Azure writes:
+
+```bash
+python3 -m unittest discover -s deploy/azure/tests -p test_component_sync.py -v
+python3 deploy/azure/scripts/component-sync.py sync
+bash deploy/azure/tests/component-package.sh
+bash deploy/azure/tests/deployment-safety.sh
+```
+
+The preview reads public GitHub data; all six repositories are currently public.
+The automated reconciliation uses the scoped reader App for cross-repository API reads.
 
 ## Never in this folder
 
