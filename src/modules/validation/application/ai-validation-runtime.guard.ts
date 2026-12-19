@@ -39,7 +39,8 @@ export class AiValidationRuntimeGuard {
     conversionType = ConversionType.COBOL_TO_JAVA,
     options?: RuntimeGuardOptions,
   ): AiValidatorMetadata {
-    if (this.config.get<boolean>('AI_VALIDATION_ENABLED') !== true) {
+    const rawEnabled = this.config.get<boolean | string>('AI_VALIDATION_ENABLED');
+    if (rawEnabled !== true && rawEnabled !== 'true') {
       throw new ServiceUnavailableException({
         code: 'VALIDATION_AI_DISABLED',
         message: 'AI validation is disabled',
@@ -54,7 +55,8 @@ export class AiValidationRuntimeGuard {
       });
     }
 
-    if (this.config.get<boolean>('AI_PROVIDER_PRIVACY_APPROVED') !== true) {
+    const rawPrivacy = this.config.get<boolean | string>('AI_PROVIDER_PRIVACY_APPROVED');
+    if (rawPrivacy !== true && rawPrivacy !== 'true') {
       throw new ServiceUnavailableException({
         code: 'VALIDATION_AI_PROVIDER_UNAPPROVED',
         message:
