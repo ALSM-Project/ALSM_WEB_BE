@@ -37,6 +37,9 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
     }
     if (this.worker) return;
 
+    const aiTimeoutMs = Number(this.config.get<number>('AI_TIMEOUT_MS') ?? 90_000);
+    const lockDurationMs = Math.max(aiTimeoutMs + 60_000, 180_000);
+
     this.worker = new Worker<ValidationQueueJob>(
       VALIDATION_QUEUE_NAME,
       async (job, token) => this.process(job, token),
@@ -47,6 +50,8 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
           password: this.config.get<string>('REDIS_PASSWORD') || undefined,
         },
         concurrency: this.config.getOrThrow<number>('VALIDATION_WORKER_CONCURRENCY'),
+        lockDuration: lockDurationMs,
+        stalledInterval: 60_000,
         autorun: !this.queue,
       },
     );
