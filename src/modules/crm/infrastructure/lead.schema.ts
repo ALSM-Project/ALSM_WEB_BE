@@ -35,6 +35,14 @@ export class Lead {
   @Prop({ type: MongoSchema.Types.ObjectId, ref: 'CrmConversation', index: true }) conversationId?: Types.ObjectId;
   @Prop({ type: Number, default: 0 }) estimatedScreens?: number;
   @Prop({ type: Number, default: 0 }) estimatedPrograms?: number;
+  @Prop({ type: Object }) payment?: {
+    required: boolean;
+    amount: number;
+    status: 'PENDING' | 'SUBMITTED' | 'CONFIRMED' | 'WAIVED';
+    submittedAt?: Date;
+    confirmedAt?: Date;
+    transactionRef?: string;
+  };
   @Prop({ trim: true, default: 'MEDIUM' }) priority?: 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
   @Prop() expectedCloseDate?: Date;
   @Prop() followUpDate?: Date;

@@ -129,6 +129,29 @@ export class EnterpriseContractService {
     return this.connection.db!.collection('invoices');
   }
 
+  private async syncLeadPayment(
+    contract: any,
+    status: 'SUBMITTED' | 'CONFIRMED',
+    amountVnd: number,
+    at: Date,
+    transactionRef?: string,
+  ) {
+    const leadId = contract.leadId ? String(contract.leadId) : '';
+    if (!leadId) return;
+    const selector = Types.ObjectId.isValid(leadId)
+      ? { $or: [{ _id: new Types.ObjectId(leadId) }, { id: leadId }] }
+      : { id: leadId };
+    await this.leadsCol.updateOne(selector, {
+      $set: {
+        'payment.required': true,
+        'payment.amount': amountVnd,
+        'payment.status': status,
+        ...(status === 'SUBMITTED' ? { 'payment.submittedAt': at } : { 'payment.confirmedAt': at }),
+        ...(transactionRef ? { 'payment.transactionRef': transactionRef } : {}),
+      },
+    });
+  }
+
   private get subscriptionsCol() {
     return this.connection.db!.collection('subscriptions');
   }
@@ -1011,7 +1034,6 @@ export class EnterpriseContractService {
       },
       ...(billingTerms ? { billingTerms } : {}),
       totalValue: finalTotal,
-      ...(dto.billingTerms ? { billingTerms: dto.billingTerms } : {}),
       currency: dto.commercialTerms.currency || 'VND',
       clauses,
       milestones,
@@ -2871,6 +2893,15 @@ export class EnterpriseContractService {
     }
 
     const now = new Date();
+    const submittedInvoice = await this.invoicesCol.findOne({
+      $or: [
+        { contractId: contract._id.toString() },
+        { contractNumber: contract.contractNumber },
+      ],
+    });
+    const submittedAmountVnd = submittedInvoice
+      ? invoiceFinancials(submittedInvoice as Parameters<typeof invoiceFinancials>[0]).totalAmountVnd
+      : 0;
     const auditEntry = {
       id: randomUUID(),
       action: 'PAYMENT_SUBMITTED',
@@ -2909,6 +2940,8 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    await this.syncLeadPayment(contract, 'SUBMITTED', submittedAmountVnd, now, dto.transactionRef);
 
     return this.getContractDetail(contract._id.toString());
   }
@@ -3038,6 +3071,7 @@ export class EnterpriseContractService {
     // Idempotency check: prevent duplicate payment confirmations and duplicate quota provisioning
     if (contract.paymentStatus === 'Payment Verified' && (contract.status === 'Active' || contract.status === 'ACTIVE') && contract.activationStatus === 'COMPLETED') {
       if (!(await findContractWorkspace(this.connection.db!, contract))) throw missingWorkspace();
+      await this.syncLeadPayment(contract, 'CONFIRMED', money.totalAmountVnd, invoice.paidAt ?? new Date(), invoice.transactionRef);
       return {
         success: true,
         alreadyConfirmed: true,
@@ -3094,6 +3128,8 @@ export class EnterpriseContractService {
         $push: { auditTrail: auditEntry } as any,
       },
     );
+
+    await this.syncLeadPayment(contract, 'CONFIRMED', money.totalAmountVnd, now, invoice.transactionRef);
 
     const activation = await this.activateContractAndProvisionWeb3(
       contract._id.toString(),

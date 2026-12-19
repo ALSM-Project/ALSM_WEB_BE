@@ -1,0 +1,51 @@
+# Throwaway stack for ALSM_WEB_BE/test/contract-lifecycle.e2e.cjs, which only accepts loopback
+# addresses: every container shares one network namespace with no route to the Internet.
+name: alsm-lifecycle
+x-env: &env
+  NODE_ENV: production
+  APP_ENV: staging
+  MONGODB_URI: mongodb://127.0.0.1:27017/alsm_payment_azure?replicaSet=lc
+  REDIS_HOST: 127.0.0.1
+  JWT_ACCESS_SECRET: ${A_SECRET}
+  JWT_REFRESH_SECRET: ${B_SECRET}
+  MFA_ENCRYPTION_KEY: ${K_SECRET}
+  CONTRACT_EVIDENCE_ENCRYPTION_KEY: ${K_SECRET}
+  CASSO_WEBHOOK_TOKEN: ${W_SECRET}
+  CORS_ORIGINS: https://lifecycle.example.invalid
+  CONVERSION_WORKER_ENABLED: "true"
+  VALIDATION_WORKER_ENABLED: "true"
+  COBOL_BATCH_EXECUTION_ENABLED: "true"
+  PYTHON_EXECUTABLE: python3
+  TOOL_CONVERT_DIR: /app/tools/convert2fe
+  TOOL2JAVA_JAR_PATH: /app/tools/cobol2java/target/akaBatch-1.0.jar
+  STORAGE_ROOT: /app/storage
+  SMTP_HOST: 127.0.0.1
+  SMTP_PORT: "1025"
+  SMTP_FROM: noreply@example.test
+  CONTRACT_PDF_FONT_PATH: fonts/times.ttf
+  CONTRACT_PDF_FONT_BOLD_PATH: fonts/timesbd.ttf
+services:
+  mongo: { image: "mongo:8.0", command: ["mongod","--replSet","lc","--bind_ip","127.0.0.1"], mem_limit: 1g, networks: [closed],
+    healthcheck: { test: ["CMD","mongosh","--quiet","--eval","try{rs.status().ok}catch(e){rs.initiate({_id:'lc',members:[{_id:0,host:'127.0.0.1:27017'}]})};if(!db.hello().isWritablePrimary)quit(1)"], interval: 3s, timeout: 10s, retries: 30 } }
+  redis: { image: "redis:8-alpine", command: ["redis-server","--bind","127.0.0.1","--maxmemory-policy","noeviction"], network_mode: "service:mongo", mem_limit: 256m }
+  mailpit: { image: "axllent/mailpit:v1.28", network_mode: "service:mongo", mem_limit: 128m }
+  api:
+    image: ${IMAGE}
+    init: true
+    network_mode: "service:mongo"
+    environment: { <<: *env, DISABLE_IN_PROCESS_WORKERS: "true" }
+    volumes: ["storage:/app/storage"]
+    mem_limit: 2g
+    depends_on: { mongo: { condition: service_healthy } }
+    healthcheck: { test: ["CMD","node","-e","fetch('http://127.0.0.1:3000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"], interval: 5s, timeout: 5s, retries: 30 }
+  worker:
+    image: ${IMAGE}
+    init: true
+    command: ["node","dist/worker"]
+    network_mode: "service:mongo"
+    environment: *env
+    volumes: ["storage:/app/storage"]
+    mem_limit: 3g
+    depends_on: { api: { condition: service_healthy } }
+networks: { closed: { internal: true } }
+volumes: { storage: {} }
