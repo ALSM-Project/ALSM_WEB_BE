@@ -35,6 +35,11 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
       this.logger.warn('AI validation worker is disabled.');
       return;
     }
+    const aiEnabled = this.config.get<boolean | string>('AI_VALIDATION_ENABLED') ?? process.env.AI_VALIDATION_ENABLED;
+    if (aiEnabled !== true && String(aiEnabled).trim().toLowerCase() !== 'true') {
+      this.logger.warn('AI validation worker skipped startup because AI_VALIDATION_ENABLED is not true.');
+      return;
+    }
     if (this.worker) return;
 
     const aiTimeoutMs = Number(this.config.get<number>('AI_TIMEOUT_MS') ?? 90_000);
