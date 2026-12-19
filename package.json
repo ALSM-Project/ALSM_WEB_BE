@@ -88,6 +88,7 @@
     "qrcode": "^1.5.4",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
+    "typescript": "^5.9.2",
     "ws": "^8.22.1"
   },
   "devDependencies": {
@@ -114,7 +115,6 @@
     "ts-loader": "^9.5.4",
     "ts-node": "^10.9.2",
     "tsconfig-paths": "^4.2.0",
-    "typescript": "^5.9.2",
     "typescript-eslint": "^8.39.0"
   }
 }
