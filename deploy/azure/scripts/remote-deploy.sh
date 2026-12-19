@@ -12,7 +12,9 @@
 # 4. any failure after the switch started: roll back to the release that was running
 # DRY_RUN=1 stops after step 2. Exit 0 deployed; 1 refused or failed before any change; 2 failed and rolled back; 3 rollback failed too.
 set -euo pipefail
-: "${REL:?}" "${BE_SHA:?}" "${BACKEND_IMAGE:?}" "${WEB_IMAGE:?}" "${EXPECT_HOSTS:?}"
+: "${REL:?}" "${BE_SHA:?}" "${BACKEND_IMAGE:?}" "${WEB_IMAGE:?}" "${EXPECT_HOSTS:?}" "${GHCR_TOKEN:?}" "${GHCR_USER:?}"
+DRY_RUN=${DRY_RUN:-0}
+[[ $DRY_RUN == 0 || $DRY_RUN == 1 ]] || { echo "REFUSED: invalid dry_run"; exit 1; }
 DIR=/opt/alsm/releases/$REL; cd "$DIR"; KIT=$DIR/scripts
 LOG=/opt/alsm/deploy-$REL.log; exec > >(tee -a "$LOG") 2>&1
 step() { echo "== $(date -u +%H:%M:%S) $*"; }
@@ -28,21 +30,30 @@ HOSTS=$(CHECK_ONLY=1 bash "$KIT/deploy.sh" "$REL" | tail -1)
 [ "$HOSTS" = "$EXPECT_HOSTS" ] || fail "the portals were built for '$EXPECT_HOSTS' but this VM serves '$HOSTS'"
 PREV=$(basename "$(readlink -f /opt/alsm/current)")
 [ "$PREV" != "$REL" ] || fail "$REL is already running"
-(cd /opt/alsm/current && sudo docker compose ps --format '{{.Service}} {{.Health}}' | grep -E '^(backend|worker|web) ' | grep -v healthy) &&
-  fail "the running stack is not healthy; fix it or roll back by hand first" || true
+STATUS=$(cd /opt/alsm/current && sudo docker compose ps --format '{{.Service}} {{.Health}}') ||
+  fail "cannot inspect the running stack"
+for service in backend worker web; do
+  grep -Fxq "$service healthy" <<< "$STATUS" ||
+    fail "the running $service is not healthy; fix it or roll back by hand first"
+done
 
 step "pull images"
 DC=$(mktemp -d); Q() { bash "$KIT/alsm.sh" queues "$1"; }
 trap 'sudo rm -rf "$DC"; [ -n "${PAUSED:-}" ] && Q resume >/dev/null 2>&1; true' EXIT
-printf '%s' "${GHCR_TOKEN:?}" | sudo DOCKER_CONFIG="$DC" docker login ghcr.io -u "${GHCR_USER:-github-actions}" --password-stdin >/dev/null
-sudo DOCKER_CONFIG="$DC" docker pull -q "$BACKEND_IMAGE" && sudo DOCKER_CONFIG="$DC" docker pull -q "$WEB_IMAGE"
+printf '%s' "${GHCR_TOKEN:?}" | sudo DOCKER_CONFIG="$DC" docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+sudo DOCKER_CONFIG="$DC" docker pull -q "$BACKEND_IMAGE"
+sudo DOCKER_CONFIG="$DC" docker pull -q "$WEB_IMAGE"
 sudo DOCKER_CONFIG="$DC" docker logout ghcr.io >/dev/null; sudo rm -rf "$DC"; unset GHCR_TOKEN
-[ "$(sudo docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$BACKEND_IMAGE")" = "$BE_SHA" ] ||
-  fail "the backend image was not built from $BE_SHA"
+for image in "$BACKEND_IMAGE" "$WEB_IMAGE"; do
+  [ "$(sudo docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$BE_SHA" ] ||
+    fail "an image was not built from $BE_SHA"
+done
+[ "$(sudo docker image inspect -f '{{index .Config.Labels "alsm.hosts"}}' "$WEB_IMAGE")" = "$EXPECT_HOSTS" ] ||
+  fail "the web image is for a different host set"
+if [ "$DRY_RUN" = 1 ]; then step "dry run: checks and image pull passed; running stack unchanged"; exit 0; fi
 sudo docker tag "$BACKEND_IMAGE" "alsm-backend:$REL"; sudo docker tag "$WEB_IMAGE" "alsm-web:$REL"
 printf 'BACKEND_IMAGE=%s\nWEB_IMAGE=%s\n' "$BACKEND_IMAGE" "$WEB_IMAGE" > IMAGES
 { echo "ALSM_WEB_BE $BE_SHA"; awk '!/^#/ && NF {print $1, $3}' components.lock; } > COMMITS
-if [ -n "${DRY_RUN:-}" ]; then step "dry run: checks and image pull passed, nothing was changed"; exit 0; fi
 
 # Stop handing out jobs and let the running ones finish; waiting jobs stay in Redis and resume afterwards.
 step "drain job queues"; PAUSED=1; Q pause >/dev/null
@@ -62,15 +73,20 @@ switch() {
 }
 healthy() { # every portal answers through nginx, and the API is ready
   local h p c n=0
-  for h in $1; do
+  local -a hosts tls
+  read -r -a hosts <<< "$1"
+  [ "${#hosts[@]}" = 3 ] || return 1
+  for h in "${hosts[@]}"; do
+    tls=()
+    case "$h" in *.sslip.io) tls=(--cacert /opt/alsm/shared/certs/fullchain.pem);; esac
     for p in / /api/v1/health/ready; do
-      c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 20 --resolve "$h:443:127.0.0.1" "https://$h$p" || true)
+      c=$(curl -sS "${tls[@]}" -o /dev/null -w '%{http_code}' --max-time 20 --resolve "$h:443:127.0.0.1" "https://$h$p" || true)
       echo "  $h$p $c"; [ "$c" = 200 ] || n=$((n + 1))
     done
   done
   [ $n = 0 ]
 }
-set +e; switch; rc=$?; set -e
-step "resume job queues"; Q resume >/dev/null && PAUSED=
+rc=0; switch || rc=$?
+step "resume job queues"; if Q resume >/dev/null; then PAUSED=; else echo "FAILED: could not resume job queues"; [ "$rc" != 0 ] || rc=1; fi
 step "remove releases older than the last 5"; bash "$KIT/prune-releases.sh" 5 || true
 exit $rc

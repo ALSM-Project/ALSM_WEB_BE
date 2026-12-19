@@ -106,6 +106,20 @@ One-time setup, done by an administrator:
    `AZURE_GOOGLE_CLIENT_ID`. These must be the names the VM serves.
 5. After the first build, set both GHCR packages to **Private**. Then start a dry run.
 
+   Managed Run Command uses an unnamed public parameter containing the release inputs and an unnamed
+   protected parameter containing the short-lived GHCR token. Linux runs the wrapper as the VM user,
+   which can lose named environment parameters. The wrapper validates its positional arguments before
+   extracting the release and explicitly invokes Bash. The dry run checks the stack, certificate and
+   image metadata without switching the release or modifying shared certificates.
+
+   The backup scripts detect the running backend's MongoDB connection. Local MongoDB uses the replica
+   set oplog; Atlas uses a logical dump of the configured application database over the app network.
+   The verification restores into an isolated temporary MongoDB and compares the live and restored
+   inventories and storage. Atlas verification requires read access to the application collections and
+   stable data during the dump and verification. A target mismatch, checksum failure or data difference
+   prevents the automated release from switching. The connection URI is never written to the backup.
+
+
 ## Changing a component
 
 1. Push the component's commit and let its CI pass.
