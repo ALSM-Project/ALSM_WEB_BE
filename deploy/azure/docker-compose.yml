@@ -4,6 +4,17 @@ x-logging: &logging
   driver: json-file
   options: { max-size: "20m", max-file: "5" }
 
+# Portal addresses the API puts in links, e-mails and CORS. They follow the host names of the release (.env), so a
+# switch to the official names needs no change in app.env.
+x-portal-urls: &portal-urls
+  APP_BASE_URL: https://${USER_HOST}
+  CONTRACT_PORTAL_URL: https://${USER_HOST}
+  WEB1_URL: https://${USER_HOST}
+  STAFF_PORTAL_URL: https://${STAFF_HOST}
+  PARTNER_PORTAL_URL: https://${WEB3_HOST}
+  WEB3_URL: https://${WEB3_HOST}
+  CORS_ORIGINS: https://${USER_HOST},https://${STAFF_HOST},https://${WEB3_HOST}
+
 x-app: &app
   image: alsm-backend:${RELEASE_ID}
   restart: unless-stopped
@@ -46,6 +57,7 @@ services:
     <<: *app
     command: ["node", "dist/main"]
     environment:
+      <<: *portal-urls
       DISABLE_IN_PROCESS_WORKERS: "true"
     volumes: &app-volumes
       - storage_data:/app/storage
@@ -70,6 +82,7 @@ services:
     depends_on:
       backend: { condition: service_healthy }
     environment:
+      <<: *portal-urls
       CONVERSION_WORKER_CONCURRENCY: ${CONVERSION_WORKER_CONCURRENCY:-2}
       ALSM_TOOL_WARM_POOL_SIZE: ${ALSM_TOOL_WARM_POOL_SIZE:-2}
     volumes: *app-volumes
