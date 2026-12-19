@@ -24,11 +24,29 @@ export class LocalDiskStorageAdapter implements StoragePort {
     try {
       await this.writeStaged(stagingDir, files);
       await fs.promises.mkdir(path.dirname(targetDir), { recursive: true });
-      await fs.promises.rename(stagingDir, targetDir);
+      await this.moveDirectory(stagingDir, targetDir);
     } finally {
-      await fs.promises.rm(stagingDir, { recursive: true, force: true });
+      await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     }
     return storageReference;
+  }
+
+  private async moveDirectory(sourceDir: string, targetDir: string): Promise<void> {
+    const delays = [50, 100, 200, 400];
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        await fs.promises.rename(sourceDir, targetDir);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        const transientWinLock = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+        if (!transientWinLock) throw error;
+        if (attempt < delays.length) {
+          await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        }
+      }
+    }
+    await fs.promises.cp(sourceDir, targetDir, { recursive: true });
   }
 
   private async writeStaged(targetDir: string, files: StoredFileInput[]): Promise<void> {
