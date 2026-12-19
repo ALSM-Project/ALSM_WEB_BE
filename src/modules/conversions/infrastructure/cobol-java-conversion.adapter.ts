@@ -504,46 +504,13 @@ export class CobolJavaConversionAdapter implements OnModuleDestroy {
    * is never modified. If normalization itself fails, the original sources are used so the
    * job behaves exactly as before.
    */
-  private async prepareSources(sourceDir: string, targetDir: string): Promise<string> {
-    try {
-      const relativePaths = await this.listFilesRecursive(sourceDir);
-      const files = await Promise.all(
-        relativePaths.map(async (relativePath) => ({
-          name: relativePath,
-          // latin1 round-trips every byte, so untouched content is copied unchanged.
-          content: await fs.promises.readFile(path.join(sourceDir, relativePath), 'latin1'),
-        })),
-      );
-      const normalized = normalizeBundle(files);
-
-      const programDirs = new Set<string>();
-      for (const file of files) {
-        const target = path.join(targetDir, file.name);
-        await fs.promises.mkdir(path.dirname(target), { recursive: true });
-        await fs.promises.writeFile(
-          target,
-          normalized.rewritten.get(file.name) ?? file.content,
-          'latin1',
-        );
-        if (/\.(cbl|cob)$/i.test(file.name)) programDirs.add(path.dirname(target));
-      }
-      for (const dir of programDirs) {
-        for (const [stubName, content] of normalized.stubs) {
-          await fs.promises.writeFile(path.join(dir, stubName), content, 'latin1');
-        }
-      }
-
-      const changeCount = [...normalized.changes.values()].reduce((n, list) => n + list.length, 0);
-      if (changeCount > 0) {
-        this.logger.log(
-          `Normalized ${normalized.rewritten.size} source file(s) for tool2java (${changeCount} change(s); stubs: ${[...normalized.stubs.keys()].join(', ') || 'none'})`,
-        );
-      }
-      return targetDir;
-    } catch (error) {
-      this.logger.warn(`Source normalization failed, using original sources: ${String(error)}`);
-      return sourceDir;
-    }
+  /**
+   * Passes the original COBOL sources directly to tool2java (akaBatch-1.0.jar), whose
+   * unified CicsNormalizer handles CICS command preservation, copybook stubs, and source
+   * normalization in a single pass without double-normalization.
+   */
+  private async prepareSources(sourceDir: string, _targetDir: string): Promise<string> {
+    return sourceDir;
   }
 
   private async listFilesRecursive(root: string, prefix = ''): Promise<string[]> {

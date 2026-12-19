@@ -97,6 +97,7 @@ export class CobolRuleValidationService {
 
     let inDataDivision = false;
     let inProcedureDivision = false;
+    let inExecCics = false;
 
     for (let i = 0; i < lines.length; i++) {
       const lineNum = i + 1;
@@ -130,8 +131,14 @@ export class CobolRuleValidationService {
         hasExecSql = true;
       }
 
-      if (/\b(READ|WRITE|REWRITE|OPEN|CLOSE)\s+[A-Za-z0-9_-]+/i.test(line)) {
+      if (/EXEC\s+CICS/i.test(line)) {
+        inExecCics = true;
+      }
+      if (!inExecCics && /\b(READ|WRITE|REWRITE|OPEN|CLOSE)\s+[A-Za-z0-9_-]+/i.test(line)) {
         hasFileIo = true;
+      }
+      if (inExecCics && /END-EXEC/i.test(line)) {
+        inExecCics = false;
       }
 
       // 1. Phân tích biến trong DATA DIVISION
@@ -208,7 +215,7 @@ export class CobolRuleValidationService {
         content,
       );
     const hasFileIoOps =
-      /File|FileReader|BufferedReader|FileWriter|Files\.|FileOutputStream|FileInputStream|RandomAccessFile|ItemReader|ItemWriter|FlatFile|Vsam|IndexedFile|startGe|readNext|readRecord|writeRecord/i.test(
+      /File|FileReader|BufferedReader|FileWriter|Files\.|FileOutputStream|FileInputStream|RandomAccessFile|ItemReader|ItemWriter|FlatFile|Vsam|IndexedFile|FileRecord|CicsRuntime|startEq|startGe|startGt|readNext|readRecord|readByKey|deleteByKey|writeRecord/i.test(
         content,
       );
 
