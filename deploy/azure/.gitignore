@@ -8,3 +8,7 @@ backups/
 *.pem
 *.key
 lc.env
+
+# Python deployment tooling bytecode
+__pycache__/
+*.py[cod]

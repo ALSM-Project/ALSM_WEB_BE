@@ -27,6 +27,28 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify component lock and reconciliation
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s deploy/azure/tests -p test_component_sync.py -v
+          BASE=origin/develop
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            BASE=$PR_BASE
+          elif [ "$GITHUB_REF" = refs/heads/develop ] && [[ $BEFORE =~ ^[0-9a-f]{40}$ ]] && [[ $BEFORE != 0000000000000000000000000000000000000000 ]]; then
+            BASE=$BEFORE
+          fi
+          ARGS=()
+          if [ "${GITHUB_HEAD_REF:-}" = chore/component-lock-sync ] || [ "$GITHUB_REF" = refs/heads/chore/component-lock-sync ]; then
+            ARGS+=(--current-only)
+          fi
+          python3 deploy/azure/scripts/component-sync.py verify --base "$BASE" "${ARGS[@]}"
 
       - name: Check Azure deployment scripts
         run: |
@@ -34,6 +56,8 @@ jobs:
           bash deploy/azure/tests/run-command-bootstrap.sh
           bash deploy/azure/tests/deployment-safety.sh
           bash deploy/azure/tests/backup-safety.sh
+          bash deploy/azure/tests/component-package.sh
+          bash deploy/azure/tests/release-source-gate.sh
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

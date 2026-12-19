@@ -1,0 +1,71 @@
+name: Synchronize verified components
+
+on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Read current CI results and preview the component changes
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alsm-verified-component-sync
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: >-
+      github.repository == 'ALSM-Project/ALSM_WEB_BE' &&
+      github.ref == 'refs/heads/develop' &&
+      (vars.ALSM_COMPONENT_SYNC_ENABLED == 'true' ||
+       (github.event_name == 'workflow_dispatch' && inputs.dry_run))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: component-sync
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Preview changes
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: python3 deploy/azure/scripts/component-sync.py sync
+
+      - name: Create read-only component installation token
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        id: components
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.ALSM_COMPONENT_READER_APP_ID }}
+          private-key: ${{ secrets.ALSM_COMPONENT_READER_PRIVATE_KEY }}
+          owner: ALSM-Project
+          repositories: ALSM_WEB_FE_1,ALSM_WEB_FE_2,ALSM_WEB_FE_3,ALSM_TOOL_BE,ALSM_TOOL
+          permission-actions: read
+          permission-contents: read
+
+      - name: Create backend PR installation token
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        id: backend
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.ALSM_COMPONENT_WRITER_APP_ID }}
+          private-key: ${{ secrets.ALSM_COMPONENT_WRITER_PRIVATE_KEY }}
+          owner: ALSM-Project
+          repositories: ALSM_WEB_BE
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Reconcile all verified component heads
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        env:
+          COMPONENT_READ_TOKEN: ${{ steps.components.outputs.token }}
+          COMPONENT_WRITE_TOKEN: ${{ steps.backend.outputs.token }}
+          COMPONENT_APP_SLUG: ${{ steps.backend.outputs.app-slug }}
+        run: python3 deploy/azure/scripts/component-sync.py sync --apply

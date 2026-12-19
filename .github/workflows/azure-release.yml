@@ -2,7 +2,7 @@
 # Azure VM after a reviewer approves the azure-production environment. Separate from every AWS workflow: no
 # AWS secret, no AWS host, no FE "production" environment.
 #
-# Runs after "Backend CI Pipeline" succeeds on a push to develop, or by hand for any pushed commit.
+# Runs after "Backend CI Pipeline" succeeds on a push to develop, or by hand for a verified develop commit.
 # Skipped until the repository variable AZURE_USER_HOST exists (see deploy/azure/README.md).
 name: Azure release
 
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: ALSM_WEB_BE commit or branch to release (must be on GitHub)
+        description: ALSM_WEB_BE commit or branch with successful develop CI
         required: true
         default: develop
       dry_run:
@@ -32,12 +32,75 @@ env:
   REGISTRY: ghcr.io/alsm-project
 
 jobs:
-  build:
-    name: Build images
+  verify:
+    name: Verify release source
     if: >-
       vars.AZURE_USER_HOST != '' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ready: ${{ steps.provenance.outputs.ready }}
+      sha: ${{ steps.provenance.outputs.sha }}
+    steps:
+      - name: Check out the backend commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.workflow_run.head_sha }}
+          path: ALSM_WEB_BE
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify backend CI and component lock
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA=$(git -C ALSM_WEB_BE rev-parse HEAD)
+          RUN=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=develop -f event=push -f head_sha="$SHA" -f per_page=10 \
+            --jq '.workflow_runs | sort_by([.run_number, .run_attempt]) | last')
+          jq -e --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" \
+            '.head_sha == $sha and .head_branch == "develop" and .event == "push" and .head_repository.full_name == $repo and .status == "completed" and .conclusion == "success"' \
+            <<< "$RUN" >/dev/null || { echo "::error::Backend commit has no successful develop CI"; exit 1; }
+          RUN_ID=$(jq -r .id <<< "$RUN")
+          ATTEMPT=$(jq -r .run_attempt <<< "$RUN")
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            | jq -e 'any(.jobs[]; .name == "Build & Validate" and .status == "completed" and .conclusion == "success")' >/dev/null \
+            || { echo "::error::Backend validation job did not succeed"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/branches/develop" --jq .commit.sha)
+            if [ "$CURRENT" != "$SHA" ]; then
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              echo "Release superseded by backend develop" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          if [ -f ALSM_WEB_BE/deploy/azure/scripts/component-sync.py ]; then
+            rc=0
+            (cd ALSM_WEB_BE && python3 deploy/azure/scripts/component-sync.py check --require-all-verified) || rc=$?
+            if [ "$rc" = 2 ]; then
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              echo "Release deferred until all five component SHAs have develop CI evidence" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            [ "$rc" = 0 ] || exit "$rc"
+          else
+            # Historical verified backend commits remain available for an approved rollback.
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "::error::Missing component verification"; exit 1; }
+            echo "Historical pre-reconciliation backend commit; using its recorded lock"
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build images
+    needs: verify
+    if: needs.verify.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -58,7 +121,7 @@ jobs:
       - name: Check out the backend commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.workflow_run.head_sha }}
+          ref: ${{ needs.verify.outputs.sha }}
           path: ALSM_WEB_BE
           fetch-depth: 0
           persist-credentials: false
@@ -148,6 +211,16 @@ jobs:
       packages: read   # the VM pulls the two images
       id-token: write  # OIDC login to Azure, no stored secret
     steps:
+      - name: Refuse superseded automatic release
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/branches/develop" --jq .commit.sha)
+          [ "$CURRENT" = "$SHA" ] || { echo "::error::Backend develop advanced before deployment"; exit 1; }
+
       - name: Log in to Azure (OIDC)
         uses: azure/login@v2
         with:
