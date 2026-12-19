@@ -2,6 +2,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -28,6 +29,8 @@ export interface RuntimeGuardOptions {
 
 @Injectable()
 export class AiValidationRuntimeGuard {
+  private readonly logger = new Logger(AiValidationRuntimeGuard.name);
+
   constructor(
     private readonly config: ConfigService,
     @Inject(AI_VALIDATOR) private readonly validator: AiValidatorPort,
@@ -39,8 +42,12 @@ export class AiValidationRuntimeGuard {
     conversionType = ConversionType.COBOL_TO_JAVA,
     options?: RuntimeGuardOptions,
   ): AiValidatorMetadata {
-    const rawEnabled = this.config.get<boolean | string>('AI_VALIDATION_ENABLED');
-    if (rawEnabled !== true && rawEnabled !== 'true') {
+    const configEnabled = this.config?.get<boolean | string>('AI_VALIDATION_ENABLED');
+    const rawEnabled = configEnabled ?? process.env.AI_VALIDATION_ENABLED;
+    if (rawEnabled !== true && String(rawEnabled).trim().toLowerCase() !== 'true') {
+      this.logger.warn(
+        `AI validation blocked as disabled: config=${String(configEnabled)} (${typeof configEnabled}), env=${String(process.env.AI_VALIDATION_ENABLED)}`,
+      );
       throw new ServiceUnavailableException({
         code: 'VALIDATION_AI_DISABLED',
         message: 'AI validation is disabled',
