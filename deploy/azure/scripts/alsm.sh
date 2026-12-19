@@ -36,8 +36,8 @@ case "${1:-help}" in
     free -h | sed -n 1,2p; df -h / | tail -1; uptime; echo
     queues; echo; echo "release $(basename "$(readlink /opt/alsm/current)"), conversion concurrency $(sudo docker exec alsm-worker-1 printenv CONVERSION_WORKER_CONCURRENCY), batch $(sudo docker exec alsm-worker-1 printenv COBOL_CONVERSION_BATCH_SIZE), AI concurrency $(sudo docker exec alsm-worker-1 printenv VALIDATION_WORKER_CONCURRENCY)";;
   watch) exec sudo docker stats --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.BlockIO}}';;
-  queues) queues;;
-  health) H=$(sed -n 's/^USER_HOST=//p' .env); for p in user staff web3; do n=$p${H#user}; printf '%s ' "$n"; curl -sk --resolve "$n:443:127.0.0.1" -w ' %{http_code}\n' "https://$n/api/v1/health/ready"; done;;
+  queues) case "${2:-counts}" in counts|pause|resume|active) queues "${2:-counts}";; *) echo "usage: alsm queues [pause|resume|active]"; exit 2;; esac;;
+  health) for n in $(sed -n -E 's/^(USER|STAFF|WEB3)_HOST=//p' .env); do printf '%s ' "$n"; curl -sk --resolve "$n:443:127.0.0.1" -w ' %{http_code}\n' "https://$n/api/v1/health/ready"; done;;
   logs) service "${2:-}"; dc logs --no-log-prefix --tail "${3:-200}" -f "$2" | sed -u -E 's/\x1b\[[0-9;]*m//g';;
   errors) dc logs --no-log-prefix --since "${2:-1h}" backend worker | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E ' (ERROR|WARN|FATAL) |Unhandled|OutOfMemory' | tail -80 || true;;
   concurrency)
@@ -83,7 +83,7 @@ alsm accounts               test accounts
 alsm pay <ref> <vnd> [id]   simulated bank transfer (pre-production only)
 alsm allow-ip <ipv4>        let one more address open the portals
 alsm verify                 technical checks (converts nothing)
-alsm https --agree           certificate from Let's Encrypt (you accept its terms)
+alsm https --agree [--dns]   certificate from Let's Encrypt (you accept its terms); --dns: TXT records, no A change
 alsm rollback [release]     return to the previous release
 alsm backup | verify-backup
 H
