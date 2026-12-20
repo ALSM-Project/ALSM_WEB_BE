@@ -305,14 +305,38 @@ export function sanitizeJavaSource(content: string): string {
   }
 
   // Fix 4: LoadacctModel rawRec and IdxRec
-  if (sanitized.includes('class LoadacctModel') && !sanitized.includes('getRawRec(')) {
-    if (!sanitized.includes('import jp.co.alsm.common.Record;')) {
-      sanitized = sanitized.replace(/(package\s+[^;]+;)/, '$1\n\nimport jp.co.alsm.common.Record;');
+  if (sanitized.includes('class LoadacctModel')) {
+    if ((sanitized.match(/private\s+String\s+rawRec\b/g) ?? []).length > 1) {
+      sanitized = sanitized.replace(
+        /\n\s*private String rawRec = "";\s*\n\s*public void setRawRec\(String value\)\s*\{\s*this\.rawRec = value;\s*\}/,
+        '',
+      );
     }
-    sanitized = sanitized.replace(
-      /(public\s+class\s+LoadacctModel[^{]*\{)/,
-      `$1\n  private String rawRec = "";\n  public String getRawRec() {\n    return this.rawRec;\n  }\n  public void setRawRec(String rawRec) {\n    this.rawRec = rawRec;\n  }\n  public void setRawRec(byte[] rawRec) {\n    this.rawRec = Record.text(rawRec);\n  }\n  private IdxRec idxRec = new IdxRec();\n  public IdxRec getIdxRec() {\n    return this.idxRec;\n  }\n  public void setIdxRec(IdxRec idxRec) {\n    this.idxRec = idxRec;\n  }\n  public static class IdxRec {\n    private String fdAcctId = "";\n    private String fdAcctData = "";\n    public String getFdAcctId() {\n      return this.fdAcctId;\n    }\n    public void setFdAcctId(String fdAcctId) {\n      this.fdAcctId = fdAcctId;\n    }\n    public String getFdAcctData() {\n      return this.fdAcctData;\n    }\n    public void setFdAcctData(String fdAcctData) {\n      this.fdAcctData = fdAcctData;\n    }\n    @Override\n    public String toString() {\n      return (fdAcctId != null ? fdAcctId : "") + (fdAcctData != null ? fdAcctData : "");\n    }\n  }\n`,
-    );
+    const injections: string[] = [];
+    if (!sanitized.includes('private String rawRec')) {
+      injections.push(
+        `  private String rawRec = "";\n  public String getRawRec() {\n    return this.rawRec;\n  }\n  public void setRawRec(String rawRec) {\n    this.rawRec = rawRec;\n  }`,
+      );
+    }
+    if (!sanitized.includes('setRawRec(byte[]')) {
+      if (!sanitized.includes('import jp.co.alsm.common.Record;')) {
+        sanitized = sanitized.replace(/(package\s+[^;]+;)/, '$1\n\nimport jp.co.alsm.common.Record;');
+      }
+      injections.push(
+        `  public void setRawRec(byte[] rawRec) {\n    this.rawRec = Record.text(rawRec);\n  }`,
+      );
+    }
+    if (!sanitized.includes('private IdxRec idxRec')) {
+      injections.push(
+        `  private IdxRec idxRec = new IdxRec();\n  public IdxRec getIdxRec() {\n    return this.idxRec;\n  }\n  public void setIdxRec(IdxRec idxRec) {\n    this.idxRec = idxRec;\n  }\n  public static class IdxRec {\n    private String fdAcctId = "";\n    private String fdAcctData = "";\n    public String getFdAcctId() {\n      return this.fdAcctId;\n    }\n    public void setFdAcctId(String fdAcctId) {\n      this.fdAcctId = fdAcctId;\n    }\n    public String getFdAcctData() {\n      return this.fdAcctData;\n    }\n    public void setFdAcctData(String fdAcctData) {\n      this.fdAcctData = fdAcctData;\n    }\n    @Override\n    public String toString() {\n      return (fdAcctId != null ? fdAcctId : "") + (fdAcctData != null ? fdAcctData : "");\n    }\n  }`,
+      );
+    }
+    if (injections.length > 0) {
+      sanitized = sanitized.replace(
+        /(public\s+class\s+LoadacctModel[^{]*\{)/,
+        `$1\n${injections.join('\n')}\n`,
+      );
+    }
   }
 
   return sanitized;

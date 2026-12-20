@@ -8,6 +8,7 @@ import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware
 import { CreatePartnerService } from '../application/create-partner.service';
 import { ListPartnersService } from '../application/list-partners.service';
 import { CreatePartnerDto, ListPartnersQueryDto } from './partner.dto';
+import { hasOffsetPaginationQuery, paginateArray } from '../../../shared/pagination/offset-pagination';
 
 @ApiTags('Partners')
 @ApiBearerAuth()
@@ -24,7 +25,8 @@ export class PartnerController {
   @ApiOperation({ summary: 'List partner profiles (newest first)' })
   @ApiResponse({ status: 200, description: 'Partner profiles retrieved successfully' })
   async list(@Query() query: ListPartnersQueryDto) {
-    return this.listPartnersService.execute({ status: query.status, search: query.search });
+    const items = await this.listPartnersService.execute({ status: query.status, search: query.search });
+    return hasOffsetPaginationQuery(query) ? paginateArray(items, query) : items;
   }
 
   @Post()

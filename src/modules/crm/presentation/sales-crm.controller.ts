@@ -18,6 +18,7 @@ import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware
 import { CurrentSessionGuard } from '../../../shared/security/current-session.guard';
 import { PermissionsGuard } from '../../../shared/security/permissions.guard';
 import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
+import { hasOffsetPaginationQuery, paginateArray } from '../../../shared/pagination/offset-pagination';
 import {
   CreateCrmLeadDto,
   LogCallDto,
@@ -70,9 +71,12 @@ export class SalesCrmController {
     @Headers('x-organization-id') organizationId: string | undefined,
     @Query('stage') stage?: string,
     @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
   ) {
-    const organization = await this.teamAccess.reportingOrganization(user.userId, organizationId);
-    return this.crmService.listLeads(organization.id, { stage, search });
+    await this.teamAccess.reportingOrganization(user.userId, organizationId);
+    const items = await this.crmService.listLeads(organizationId, { stage, search });
+    return hasOffsetPaginationQuery({ page }) ? paginateArray(items, { page, pageSize }) : items;
   }
 
   @Post('leads')

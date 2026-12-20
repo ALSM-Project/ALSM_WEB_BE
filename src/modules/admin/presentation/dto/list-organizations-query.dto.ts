@@ -1,4 +1,5 @@
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { OrganizationType } from '../../../organizations/domain/organization.types';
 
 const ORGANIZATION_TYPES = [
@@ -23,4 +24,17 @@ export class ListOrganizationsQueryDto {
   @IsOptional()
   @IsIn(ORGANIZATION_STATUSES)
   status?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  pageSize?: number;
 }

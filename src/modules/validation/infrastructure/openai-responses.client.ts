@@ -1,4 +1,4 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AiValidatorError } from '../domain/ai-validator.error';
 import { AiOutboundAccountingService, captureAiUsage, isAiOutboundControlError } from './ai-outbound-accounting.service';
@@ -26,6 +26,8 @@ interface RetryableFailure {
 
 @Injectable()
 export class OpenAiResponsesClient {
+  private readonly logger = new Logger(OpenAiResponsesClient.name);
+
   constructor(
     private readonly config: ConfigService,
     @Optional() private readonly accounting?: AiOutboundAccountingService,
@@ -37,6 +39,56 @@ export class OpenAiResponsesClient {
   ): Promise<{ output: T; modelVersion?: unknown }> {
     const endpoint = this.resolveEndpoint();
     const useChatCompletions = endpoint.endsWith('/chat/completions');
+    const models = this.resolveModelCandidates(request.model);
+
+    for (let index = 0; index < models.length; index += 1) {
+      const model = models[index];
+      const isFallback = index > 0;
+      const modelRequest: OpenAiResponsesJsonRequest = {
+        ...request,
+        model,
+        maxRetriesOverride:
+          isFallback && request.maxRetriesOverride === undefined ? 1 : request.maxRetriesOverride,
+      };
+      try {
+        return await this.executeForModel(modelRequest, endpoint, useChatCompletions, validate);
+      } catch (error) {
+        const hasNext = index < models.length - 1;
+        const authFailed =
+          error instanceof AiValidatorError && error.code === 'AI_PROVIDER_AUTHENTICATION_FAILED';
+        if (!hasNext || request.signal?.aborted || isAiOutboundControlError(error) || authFailed) {
+          throw error;
+        }
+        const reason =
+          error instanceof AiValidatorError
+            ? error.code
+            : error instanceof Error
+              ? error.message
+              : 'UNKNOWN_ERROR';
+        this.logger.warn(
+          `Model "${model}" failed (${reason}); falling back to backup model "${models[index + 1]}".`,
+        );
+      }
+    }
+
+    throw new AiValidatorError('AI_PROVIDER_UNAVAILABLE', 'AI provider is unavailable');
+  }
+
+  private resolveModelCandidates(primaryModel: string): string[] {
+    const rawFallbacks = this.readOptionalConfig<string>('OPENAI_FALLBACK_MODELS') ?? '';
+    const fallbacks = rawFallbacks
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    return Array.from(new Set([primaryModel, ...fallbacks].filter((item) => item.length > 0)));
+  }
+
+  private async executeForModel<T = unknown>(
+    request: OpenAiResponsesJsonRequest,
+    endpoint: string,
+    useChatCompletions: boolean,
+    validate?: (output: unknown) => T,
+  ): Promise<{ output: T; modelVersion?: unknown }> {
     const bodyPayload: Record<string, unknown> = useChatCompletions
       ? this.buildChatCompletionsPayload(request)
       : {
@@ -79,7 +131,7 @@ export class OpenAiResponsesClient {
     }
 
     const output = validate ? validate(parsed) : (parsed as T);
-    return { output, modelVersion: rawData?.model };
+    return { output, modelVersion: rawData?.model ?? request.model };
   }
 
   private resolveEndpoint(): string {

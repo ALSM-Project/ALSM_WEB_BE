@@ -40,7 +40,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
           projectId: new Types.ObjectId(input.projectId),
           conversionJobId: new Types.ObjectId(input.conversionJobId),
           activeExecutionKey,
-          dispatchCheckAt: new Date(),
+          ...(this.isDispatchRecoveryEnabled() ? { dispatchCheckAt: new Date() } : {}),
         });
         return { run: this.map(document), created: true };
       } catch (error) {
@@ -134,6 +134,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
   }
 
   async confirmDispatch(run: ValidationRunRecord): Promise<void> {
+    if (!this.isDispatchRecoveryEnabled()) return;
     await this.model.updateOne(
       { _id: run.id, organizationId: run.organizationId, projectId: run.projectId, activeExecutionKey: { $exists: true } },
       { $set: { dispatchConfirmedAt: new Date(), dispatchCheckAt: new Date(Date.now() + 30_000), dispatchFailures: 0 } },
@@ -154,6 +155,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
   }
 
   async scheduleDispatchCheck(run: ValidationRunRecord, failed: boolean): Promise<void> {
+    if (!this.isDispatchRecoveryEnabled()) return;
     await this.model.updateOne(
       { _id: run.id, organizationId: run.organizationId, projectId: run.projectId, activeExecutionKey: { $exists: true } },
       {
@@ -301,6 +303,10 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
       .update(JSON.stringify([input.organizationId, input.projectId, input.conversionJobId,
         input.targetFilePath ?? '', input.artifactFingerprint ?? '', input.provider, input.model, input.promptVersion]))
       .digest('hex');
+  }
+
+  private isDispatchRecoveryEnabled(): boolean {
+    return String(process.env.VALIDATION_DISPATCH_RECOVERY_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
   }
 
   private isDuplicateKey(error: unknown): boolean {

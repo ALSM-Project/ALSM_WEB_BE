@@ -20,6 +20,7 @@ import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
 import { PermissionsGuard } from '../../../shared/security/permissions.guard';
 import { RequirePermissions } from '../../../shared/security/require-permissions.decorator';
 import { ResourceTransferApprovalService } from '../application/resource-transfer-approval.service';
+import { hasOffsetPaginationQuery, paginateArray } from '../../../shared/pagination/offset-pagination';
 import {
   ApproveTransferRequestDto,
   CreateTransferRequestDto,
@@ -71,12 +72,17 @@ export class ResourceTransferController {
     @CurrentUser() user: AuthenticatedUser,
     @Query('status') status?: TransferRequestStatus,
     @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
   ) {
-    return this.transferApprovalService.listRequests(
+    const items = await this.transferApprovalService.listRequests(
       user.userId,
       user.isPlatformAdmin,
       { status, search },
     );
+    return hasOffsetPaginationQuery({ page })
+      ? paginateArray(items, { page, pageSize })
+      : items;
   }
 
   @Get('requests/:id')

@@ -7,6 +7,7 @@ import { RequireAnyPermissions } from '../../../shared/security/require-permissi
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { SupportFeedbackService } from '../application/support-feedback.service';
+import { hasOffsetPaginationQuery, paginateArray } from '../../../shared/pagination/offset-pagination';
 import {
   CreateFeedbackDto,
   FeedbackSummaryResult,
@@ -64,8 +65,11 @@ export class SupportFeedbackController {
     @Query('status') status?: string,
     @Query('rating') rating?: string,
     @Query('search') search?: string,
-  ): Promise<SupportFeedbackItem[]> {
-    return this.feedbackService.listAllFeedback({ category, status, rating, search });
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ): Promise<SupportFeedbackItem[] | ReturnType<typeof paginateArray<SupportFeedbackItem>>> {
+    const items = await this.feedbackService.listAllFeedback({ category, status, rating, search });
+    return hasOffsetPaginationQuery({ page }) ? paginateArray(items, { page, pageSize }) : items;
   }
 
   @Patch(':id/status')

@@ -47,6 +47,11 @@ import { createHash, randomBytes, randomUUID } from 'crypto';
 import { CreateEngagementTypeDto } from '../presentation/dto/create-engagement-type.dto';
 import { UpdateEngagementTypeDto } from '../presentation/dto/update-engagement-type.dto';
 import { contractState, tenantFilter } from '../../crm/domain/contract-entitlement';
+import {
+  buildOffsetPaginatedResult,
+  hasOffsetPaginationQuery,
+  normalizeOffsetPagination,
+} from '../../../shared/pagination/offset-pagination';
 
 type TransactionAwareAuditRepository = AuditRepository & {
   inTransaction(session: ClientSession, connection: Connection): AuditRepository;
@@ -77,7 +82,7 @@ export class PlatformAdminService {
   ) {}
 
   // ─── 3.13.1 View All Organisations ──────────────────────────────
-  async listOrganizations(query?: { search?: string; type?: string; status?: string }) {
+  async listOrganizations(query?: { search?: string; type?: string; status?: string; page?: number; pageSize?: number }): Promise<any> {
     try {
       const filter: FilterQuery<OrganizationDocument> = {};
       if (query?.type && query.type !== 'ALL') filter.type = query.type;
@@ -89,12 +94,35 @@ export class PlatformAdminService {
         filter.$or = [{ name: searchRegex }, { domain: searchRegex }, { contactEmail: searchRegex }];
       }
 
-      const orgs = await this.orgModel
-        .find(filter)
-        .select('name type status domain contactEmail engagementType members limits trialExpiresAt createdAt updatedAt serviceMode tier activeContractNumber contractId')
-        .sort({ createdAt: -1, _id: -1 })
-        .exec();
-      if (!orgs.length) return [];
+      const usePagination = hasOffsetPaginationQuery(query);
+      const { page, pageSize } = normalizeOffsetPagination(query, 10, 100);
+      let total = 0;
+      let effectivePage = page;
+      let orgs: OrganizationDocument[];
+
+      if (usePagination) {
+        total = await this.orgModel.countDocuments(filter).exec();
+        if (total === 0) {
+          return buildOffsetPaginatedResult([], 0, 1, pageSize);
+        }
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        effectivePage = Math.min(page, totalPages);
+        const skip = (effectivePage - 1) * pageSize;
+        orgs = await this.orgModel
+          .find(filter)
+          .select('name type status domain contactEmail engagementType members limits trialExpiresAt createdAt updatedAt serviceMode tier activeContractNumber contractId')
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(pageSize)
+          .exec();
+      } else {
+        orgs = await this.orgModel
+          .find(filter)
+          .select('name type status domain contactEmail engagementType members limits trialExpiresAt createdAt updatedAt serviceMode tier activeContractNumber contractId')
+          .sort({ createdAt: -1, _id: -1 })
+          .exec();
+        if (!orgs.length) return [];
+      }
 
       const organizationIds = orgs.map((org) => org._id);
       const projectCounts = await this.projectModel.aggregate([
@@ -110,7 +138,7 @@ export class PlatformAdminService {
         projectCounts.map((entry: { _id: Types.ObjectId | string; count: number }) => [String(entry._id), entry.count]),
       );
 
-      return orgs.map((org) => ({
+      const mapped = orgs.map((org) => ({
         id: org.id || org._id.toString(),
         name: org.name,
         type: org.type,
@@ -129,6 +157,10 @@ export class PlatformAdminService {
         createdAt: org.createdAt,
         updatedAt: org.updatedAt,
       }));
+
+      return usePagination
+        ? buildOffsetPaginatedResult(mapped, total, effectivePage, pageSize)
+        : mapped;
     } catch (error) {
       this.logger.error(
         'Failed to load platform organisation directory',

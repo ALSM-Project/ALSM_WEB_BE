@@ -88,7 +88,9 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
         this.logger.warn('AI global worker concurrency could not be verified');
       }
     }
-    await this.recoverDispatches();
+    if (this.config.get<boolean>('VALIDATION_DISPATCH_RECOVERY_ENABLED') !== false) {
+      await this.recoverDispatches();
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
