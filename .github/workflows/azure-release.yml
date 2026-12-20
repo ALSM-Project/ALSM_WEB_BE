@@ -143,8 +143,13 @@ jobs:
           SHA=$(git -C ALSM_WEB_BE rev-parse HEAD)
           bash ALSM_WEB_BE/deploy/azure/scripts/package-release.sh "$RUNNER_TEMP/r" "$SHA"
           ENGINE=$(awk '$1=="ALSM_TOOL_BE"{print substr($2,1,7)}' "$RUNNER_TEMP/r/COMMITS")
-          # Same commit, same id: the commit time, not the build time.
-          STAMP=$(TZ=UTC git -C ALSM_WEB_BE log -1 --format=%cd --date=format-local:%Y%m%d%H%M "$SHA")
+          # Automatic releases keep the commit timestamp; manual dispatches use build time so
+          # variable-only rebuilds (e.g. AZURE_GOOGLE_CLIENT_ID) get a distinct release ID.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            STAMP=$(date -u +%Y%m%d%H%M)
+          else
+            STAMP=$(TZ=UTC git -C ALSM_WEB_BE log -1 --format=%cd --date=format-local:%Y%m%d%H%M "$SHA")
+          fi
           echo "release=$STAMP-${SHA:0:7}-$ENGINE" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "hosts=$USER_HOST $STAFF_HOST $WEB3_HOST" >> "$GITHUB_OUTPUT"
