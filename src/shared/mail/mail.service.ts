@@ -15,10 +15,19 @@ export class MailService {
     const secure = this.config.get<boolean>('SMTP_SECURE', false);
     const user = this.config.get<string>('SMTP_USER', '');
     const pass = this.config.get<string>('SMTP_PASS', '');
-    const rawFrom = this.config.get<string>('SMTP_FROM', '') || user || 'noreply@alsm.io';
+    const rawFrom = (this.config.get<string>('SMTP_FROM', '') || user || 'noreply@alsm.io').trim();
 
-    // Normalize to RFC 5322: if no angle brackets, use display name + email
-    this.fromAddress = rawFrom.includes('<') ? rawFrom : `"ALSM Enterprise" <${rawFrom}>`;
+    // Normalize to RFC 5322: support "Name <email>", "Name email", or bare "email"
+    if (rawFrom.includes('<') && rawFrom.includes('>')) {
+      this.fromAddress = rawFrom;
+    } else if (/\s+[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawFrom)) {
+      const lastSpace = rawFrom.lastIndexOf(' ');
+      const displayName = rawFrom.slice(0, lastSpace).trim().replace(/^"|"$/g, '');
+      const emailPart = rawFrom.slice(lastSpace + 1).trim();
+      this.fromAddress = displayName ? `"${displayName}" <${emailPart}>` : `"ALSM Enterprise" <${emailPart}>`;
+    } else {
+      this.fromAddress = `"ALSM Enterprise" <${rawFrom}>`;
+    }
 
     if (host) {
       this.transporter = nodemailer.createTransport({
@@ -343,7 +352,7 @@ export class MailService {
 
     try {
       await this.transporter.sendMail({
-        from: `"ALSM Enterprise" <${this.fromAddress}>`,
+        from: this.fromAddress,
         to,
         subject,
         html,
@@ -811,8 +820,15 @@ export class MailService {
     if (!this.transporter) {
       throw new Error('SMTP_NOT_CONFIGURED: Cannot deliver contract signing OTP email.');
     }
-    await this.transporter.sendMail({ from: this.fromAddress, to: params.to, subject, html });
-    this.logger.log(`Contract signing OTP email sent to ${params.to} (${params.contractNumber})`);
-    return true;
+    try {
+      await this.transporter.sendMail({ from: this.fromAddress, to: params.to, subject, html });
+      this.logger.log(`Contract signing OTP email sent to ${params.to} (${params.contractNumber})`);
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Failed to send contract signing OTP email to ${params.to} (${params.contractNumber}): ${(error as Error).message}`,
+      );
+      throw error;
+    }
   }
 }

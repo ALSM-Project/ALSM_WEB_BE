@@ -210,14 +210,14 @@ export class MongoScreenRepository implements ScreenRepository {
   private map(doc: ScreenDocument): ScreenRecord {
     return {
       id: doc.id,
-      organizationId: doc.organizationId.toString(),
-      projectId: doc.projectId.toString(),
+      organizationId: doc.organizationId?.toString() ?? '',
+      projectId: doc.projectId?.toString() ?? '',
       name: doc.name,
       sourceType: doc.sourceType,
       status: doc.status,
       inputReference: doc.inputReference,
       sizeBytes: doc.sizeBytes,
-      createdBy: doc.createdBy.toString(),
+      createdBy: doc.createdBy?.toString() ?? '',
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
       dependencyStatus: doc.dependencyStatus,

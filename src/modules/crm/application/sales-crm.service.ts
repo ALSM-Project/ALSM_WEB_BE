@@ -319,6 +319,23 @@ export class SalesCrmService {
     return date && !Number.isNaN(date.getTime()) ? date : undefined;
   }
 
+  private async getOrganizationLegalProfile(doc: LeadDocument): Promise<Record<string, any> | null> {
+    const orgId = doc.convertedOrganizationId || doc.organizationId;
+    if (!orgId || !this.orgModel || !Types.ObjectId.isValid(String(orgId))) {
+      return null;
+    }
+    try {
+      const org = await this.orgModel
+        .findById(orgId)
+        .select('legalProfile')
+        .lean()
+        .exec();
+      return (org as any)?.legalProfile || null;
+    } catch {
+      return null;
+    }
+  }
+
   async getLead(id: string) {
     let doc = await this.findLeadById(id);
     try {
@@ -327,7 +344,8 @@ export class SalesCrmService {
     } catch (err) {
       this.logger.warn(`Failed to reconcile lead payment from its contract: ${String(err)}`);
     }
-    return this.mapLead(doc);
+    const orgLegal = await this.getOrganizationLegalProfile(doc);
+    return this.mapLead(doc, orgLegal);
   }
 
   async createLead(
@@ -491,6 +509,39 @@ export class SalesCrmService {
     if (dto.estimatedPrograms !== undefined) doc.estimatedPrograms = dto.estimatedPrograms;
     await doc.save();
 
+    const targetOrgId = doc.convertedOrganizationId || doc.organizationId;
+    if (targetOrgId && this.orgModel && Types.ObjectId.isValid(String(targetOrgId))) {
+      const legalSet: Record<string, any> = {};
+      if (dto.company !== undefined && String(dto.company).trim()) {
+        legalSet['legalProfile.legalCompanyName'] = String(dto.company).trim();
+      }
+      if (dto.taxId !== undefined && String(dto.taxId).trim()) {
+        legalSet['legalProfile.taxId'] = String(dto.taxId).trim();
+      }
+      if (dto.address !== undefined && String(dto.address).trim()) {
+        legalSet['legalProfile.registeredAddress'] = String(dto.address).trim();
+      }
+      if (dto.representativeName !== undefined && String(dto.representativeName).trim()) {
+        legalSet['legalProfile.legalRepresentative'] = String(dto.representativeName).trim();
+      }
+      if (dto.representativeTitle !== undefined && String(dto.representativeTitle).trim()) {
+        legalSet['legalProfile.representativeTitle'] = String(dto.representativeTitle).trim();
+      }
+      if (dto.signatoryEmail !== undefined && String(dto.signatoryEmail).trim()) {
+        legalSet['legalProfile.contactEmail'] = String(dto.signatoryEmail).trim().toLowerCase();
+      }
+      if (dto.phone !== undefined && String(dto.phone).trim()) {
+        legalSet['legalProfile.contactPhone'] = String(dto.phone).trim();
+      }
+      if (Object.keys(legalSet).length > 0) {
+        try {
+          await this.orgModel.updateOne({ _id: targetOrgId }, { $set: legalSet }).exec();
+        } catch {
+          // Non-blocking sync to organization legal profile
+        }
+      }
+    }
+
     await this.audit.append({
       actorUserId: userId,
       organizationId: doc.organizationId?.toString(),
@@ -500,7 +551,8 @@ export class SalesCrmService {
       metadata: { ...dto },
     });
 
-    return this.mapLead(doc);
+    const orgLegal = await this.getOrganizationLegalProfile(doc);
+    return this.mapLead(doc, orgLegal);
   }
 
   async adoptLegacyLead(userId: string, organizationId: string, leadId: string) {
@@ -832,7 +884,9 @@ export class SalesCrmService {
     organizationId?: string,
     period: SalesReportPeriod = 'ALL',
   ): FilterQuery<LeadDocument> {
-    const filter: FilterQuery<LeadDocument> = {};
+    const filter: FilterQuery<LeadDocument> = {
+      isSyntheticDemo: { $ne: true },
+    };
     if (organizationId) {
       if (!Types.ObjectId.isValid(organizationId)) {
         throw new BadRequestException({ code: 'INVALID_ORGANIZATION_ID', message: 'The organization ID is invalid.' });
@@ -1207,10 +1261,11 @@ export class SalesCrmService {
     return doc;
   }
 
-  mapLead(doc: LeadDocument) {
-    const company = [doc.company, doc.companyName].find(
-      (value) => typeof value === 'string' && value.trim().length > 0,
-    ) ?? (
+  mapLead(doc: LeadDocument, orgLegal?: Record<string, any> | null) {
+    const pickText = (...values: unknown[]) =>
+      values.find((value) => typeof value === 'string' && value.trim().length > 0) as string | undefined;
+
+    const company = pickText(orgLegal?.legalCompanyName, doc.company, doc.companyName) ?? (
         typeof doc.title === 'string' &&
           doc.title.trim().length > 0 &&
           !/^[a-f\d]{24}$/i.test(doc.title.trim())
@@ -1221,6 +1276,25 @@ export class SalesCrmService {
           ? doc.contactName.trim()
           : 'Unnamed company'
       );
+    const rawRecord = doc as unknown as Record<string, unknown>;
+    const activityCandidates: Array<Date | string | undefined> = [
+      doc.lastContactAt,
+      rawRecord.lastContactedAt as Date | string | undefined,
+      ...(doc.interactions || []).map((item) => (item as unknown as { createdAt?: Date | string }).createdAt),
+      ...(doc.demos || []).map((item) => (item as unknown as { createdAt?: Date | string; scheduledAt?: Date | string }).createdAt || (item as unknown as { scheduledAt?: Date | string }).scheduledAt),
+      ...(doc.quotes || []).map((item) => (item as unknown as { createdAt?: Date | string }).createdAt),
+      ...(doc.contracts || []).map((item) => (item as unknown as { createdAt?: Date | string }).createdAt),
+    ];
+    if ((doc.stage || 'NEW') !== 'NEW') {
+      activityCandidates.push(doc.convertedAt, doc.updatedAt, doc.createdAt);
+    }
+    const latestActivityTs = activityCandidates.reduce<number>((maxTs, candidate) => {
+      if (!candidate) return maxTs;
+      const ts = new Date(candidate).getTime();
+      return Number.isFinite(ts) && ts > maxTs ? ts : maxTs;
+    }, 0);
+    const resolvedLastContactAt = latestActivityTs > 0 ? new Date(latestActivityTs) : undefined;
+
     return {
       id: doc.id || doc._id.toString(),
       organizationId: doc.organizationId?.toString(),
@@ -1229,16 +1303,16 @@ export class SalesCrmService {
       company,
       email: doc.contactEmail,
       contactEmail: doc.contactEmail,
-      phone: doc.phone,
-      taxId: doc.taxId,
-      address: doc.address,
-      representativeName: doc.representativeName,
-      representativeTitle: doc.representativeTitle,
-      signatoryEmail: doc.signatoryEmail,
+      phone: pickText(orgLegal?.contactPhone, doc.phone),
+      taxId: pickText(orgLegal?.taxId, doc.taxId),
+      address: pickText(orgLegal?.registeredAddress, doc.address),
+      representativeName: pickText(orgLegal?.legalRepresentative, doc.representativeName),
+      representativeTitle: pickText(orgLegal?.representativeTitle, doc.representativeTitle),
+      signatoryEmail: pickText(orgLegal?.contactEmail, doc.signatoryEmail),
       source: doc.source,
       stage: doc.stage || 'NEW',
       score: doc.score ?? 50,
-      lastContactAt: doc.lastContactAt,
+      lastContactAt: resolvedLastContactAt,
       notes: doc.notes,
       assignedTo: doc.assignedTo,
       assignedToName: doc.assignedToName,

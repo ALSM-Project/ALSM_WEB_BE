@@ -1,4 +1,4 @@
-import { Body, Controller, Get, NotFoundException, Optional, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, NotFoundException, Optional, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { JwtAuthGuard } from '../../../shared/security/jwt-auth.guard';
@@ -9,6 +9,7 @@ import { OnboardUserService } from '../application/onboard-user.service';
 import { UpdateUserStatusService } from '../application/update-user-status.service';
 import { UserOffboardingService } from '../application/user-offboarding.service';
 import { RbacService } from '../../rbac/application/rbac.service';
+import { hasOffsetPaginationQuery, paginateArray } from '../../../shared/pagination/offset-pagination';
 import { OnboardUserDto, UpdateUserStatusDto } from './users.dto';
 import { ExecuteUserOffboardingDto } from './user-offboarding.dto';
 import { PlatformAdminAuthorizationGuard } from '../../admin/presentation/platform-admin-authorization.guard';
@@ -30,8 +31,9 @@ export class UsersController {
   @RequirePermissions('users.manage')
   @ApiOperation({ summary: 'List all users', description: 'Requires users.manage permission.' })
   @ApiResponse({ status: 200, description: 'Users retrieved successfully' })
-  async list() {
-    return this.rbacService.getAllUsers();
+  async list(@Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+    const items = await this.rbacService.getAllUsers();
+    return hasOffsetPaginationQuery({ page }) ? paginateArray(items, { page, pageSize }) : items;
   }
 
   @Get(':id')

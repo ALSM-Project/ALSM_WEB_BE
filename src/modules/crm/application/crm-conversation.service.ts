@@ -488,7 +488,7 @@ export class CrmConversationService {
 
     const isCustomer = Boolean(
       !hasStaffAccess ||
-      (requesterEmail && conv.customerEmail.toLowerCase() === requesterEmail.toLowerCase()) ||
+      (requesterEmail && conv.customerEmail?.toLowerCase() === requesterEmail.toLowerCase()) ||
       conv.organizationId // In customer organization conversations, keep internal staff notes private
     );
 
@@ -537,7 +537,7 @@ export class CrmConversationService {
 
     const isCustomer =
       !hasStaffAccess &&
-      (conv.customerEmail.toLowerCase() === userEmail.toLowerCase() || Boolean(conv.organizationId));
+      (conv.customerEmail?.toLowerCase() === userEmail?.toLowerCase() || Boolean(conv.organizationId));
     const effectiveRole = isCustomer ? MessageSenderRole.CUSTOMER : MessageSenderRole.SALES_REP;
     const effectiveInternal = isCustomer ? false : Boolean(dto.isInternal);
 
@@ -761,7 +761,7 @@ export class CrmConversationService {
         organizationId: orgId,
         title,
         sourceReference: sourceRef,
-        contactEmail: conv.customerEmail.toLowerCase().trim(),
+        contactEmail: (conv.customerEmail || '').toLowerCase().trim(),
         contactName: conv.customerName,
         company,
         companyName: company,

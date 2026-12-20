@@ -21,6 +21,7 @@ import { RequirePermissions } from '../../../shared/security/require-permissions
 import { CurrentUser } from '../../../shared/security/current-user.decorator';
 import { AuthenticatedUser } from '../../../shared/logging/request-id.middleware';
 import { UserOffboardingApprovalService } from '../application/user-offboarding-approval.service';
+import { hasOffsetPaginationQuery, paginateArray } from '../../../shared/pagination/offset-pagination';
 import {
   ApproveOffboardingRequestDto,
   CreateOffboardingRequestDto,
@@ -75,13 +76,16 @@ export class OffboardingApprovalController {
   })
   async listRequests(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: ListOffboardingRequestsQueryDto,
+    @Query() query: ListOffboardingRequestsQueryDto & { page?: string; pageSize?: string },
   ) {
-    return this.approvalService.listRequests(
+    const items = await this.approvalService.listRequests(
       user.userId,
       user.isPlatformAdmin,
       query,
     );
+    return hasOffsetPaginationQuery(query)
+      ? paginateArray(items, query)
+      : items;
   }
 
 

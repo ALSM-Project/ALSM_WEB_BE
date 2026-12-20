@@ -389,6 +389,20 @@ export class MongoLeadRepository implements LeadRepository {
   }
 
   private map(doc: HydratedDocument<Lead>): LeadRecord {
+    const assignments = Array.isArray(doc.assignments)
+      ? doc.assignments.map((assignment) => ({
+          ...assignment,
+          startedAt: assignment?.startedAt ? new Date(assignment.startedAt) : new Date(),
+        }))
+      : [];
+    const latestAssignment = assignments[assignments.length - 1] ?? {
+      id: '',
+      teamId: '',
+      salespersonId: doc.assignedTo ?? '',
+      startedAt: doc.createdAt ? new Date(doc.createdAt) : new Date(),
+      actorUserId: '',
+      expectedRevision: doc.revision ?? 0,
+    };
     return {
       id: String(doc._id),
       organizationId: String(doc.organizationId),
@@ -397,14 +411,8 @@ export class MongoLeadRepository implements LeadRepository {
       sourceReference: doc.sourceReference,
       contactEmail: doc.contactEmail,
       revision: doc.revision,
-      activeAssignment: {
-        ...doc.assignments[doc.assignments.length - 1],
-        startedAt: new Date(doc.assignments[doc.assignments.length - 1].startedAt),
-      },
-      assignments: doc.assignments.map((assignment) => ({
-        ...assignment,
-        startedAt: new Date(assignment.startedAt),
-      })),
+      activeAssignment: latestAssignment,
+      assignments,
       conversion: doc.conversion
         ? { ...doc.conversion, convertedAt: new Date(doc.conversion.convertedAt) }
         : undefined,

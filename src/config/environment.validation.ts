@@ -132,6 +132,10 @@ export const environmentValidationSchema = Joi.object({
     }),
     otherwise: Joi.string().allow('').default(''),
   }),
+  OPENAI_BASE_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .default(''),
   OPENAI_MODEL: Joi.when('AI_VALIDATION_ENABLED', {
     is: true,
     then: Joi.when('AI_PROVIDER', {
@@ -141,6 +145,7 @@ export const environmentValidationSchema = Joi.object({
     }),
     otherwise: Joi.string().allow('').default(''),
   }),
+  OPENAI_FALLBACK_MODELS: Joi.string().allow('').default(''),
   GEMINI_API_KEY: Joi.when('AI_VALIDATION_ENABLED', {
     is: true,
     then: Joi.when('AI_PROVIDER', {
@@ -182,9 +187,12 @@ export const environmentValidationSchema = Joi.object({
     .valid('semantic-cobol-java-v1', 'semantic-bms-react-v1')
     .default('semantic-cobol-java-v1'),
   VALIDATION_WORKER_ENABLED: Joi.boolean().default(false),
-  VALIDATION_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(10).default(1),
-  VALIDATION_GLOBAL_CONCURRENCY: Joi.number().integer().min(1).max(100).default(8),
-  VALIDATION_ORG_ACTIVE_LIMIT: Joi.number().integer().min(1).max(100).default(2),
+  VALIDATION_WORKER_CONCURRENCY: Joi.number().integer().min(1).max(32).default(1),
+  VALIDATION_GLOBAL_CONCURRENCY: Joi.number().integer().min(1).max(100).default(16),
+  VALIDATION_ORG_ACTIVE_LIMIT: Joi.number().integer().min(1).max(100).default(8),
+  AI_OUTBOUND_CONCURRENCY: Joi.number().integer().min(1).max(32).default(8),
+  VALIDATION_AUTO_PIPELINE_ENABLED: Joi.boolean().default(false),
+  VALIDATION_DISPATCH_RECOVERY_ENABLED: Joi.boolean().default(true),
   VALIDATION_GLOBAL_PENDING_LIMIT: Joi.number().integer().min(1).max(100_000).default(10_000),
   VALIDATION_ORG_PENDING_LIMIT: Joi.number().integer().min(1).max(20_000).default(2_000),
   VALIDATION_FAIR_PROMOTE_AFTER_MS: Joi.number().integer().min(1000).max(3_600_000).default(300_000),

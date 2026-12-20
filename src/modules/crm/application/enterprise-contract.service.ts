@@ -1673,6 +1673,9 @@ export class EnterpriseContractService {
         expiresMinutes: 5,
       });
     } catch (mailErr: any) {
+      this.logger.error(
+        `Failed to deliver contract signing OTP email to ${targetEmail} for contract ${contract.contractNumber}: ${mailErr?.message || mailErr}`,
+      );
       await this.signingOtpsCol.updateMany(
         { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
         { $set: { consumedAt: new Date() } },

@@ -152,6 +152,30 @@ export class OrganizationLegalProfileService {
     org.legalProfile = updatedLegalProfile as any;
     await org.save();
 
+    // Keep linked CRM leads in sync with the customer's latest legal profile
+    try {
+      const leadsCol = this.orgModel.db?.collection('leads');
+      if (leadsCol && typeof leadsCol.updateMany === 'function') {
+        await leadsCol.updateMany(
+          { $or: [{ convertedOrganizationId: org._id }, { organizationId: org._id }] },
+          {
+            $set: {
+              company: updatedLegalProfile.legalCompanyName,
+              companyName: updatedLegalProfile.legalCompanyName,
+              taxId: updatedLegalProfile.taxId,
+              address: updatedLegalProfile.registeredAddress,
+              representativeName: updatedLegalProfile.legalRepresentative,
+              representativeTitle: updatedLegalProfile.representativeTitle,
+              signatoryEmail: updatedLegalProfile.contactEmail,
+              ...(updatedLegalProfile.contactPhone ? { phone: updatedLegalProfile.contactPhone } : {}),
+            },
+          },
+        );
+      }
+    } catch (syncErr: any) {
+      this.logger.warn(`Failed to sync organization legal profile to CRM leads: ${syncErr?.message}`);
+    }
+
     // Audit log
     try {
       await this.auditRepo.append({

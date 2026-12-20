@@ -326,7 +326,14 @@ export class EnterpriseContractController {
     @Req() req: any,
   ) {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
-    return this.contractService.signContract(id, dto, ip.toString(), {
+    const signDto: SignContractDto & { requireOtp?: boolean } =
+      dto?.signerRole === 'ALSM_PROVIDER'
+        ? dto
+        : {
+            ...dto,
+            requireOtp: true,
+          };
+    return this.contractService.signContract(id, signDto, ip.toString(), {
       userId: user?.userId,
       email: user?.email,
       isPlatformAdmin: user?.isPlatformAdmin,

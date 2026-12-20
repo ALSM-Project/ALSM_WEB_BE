@@ -560,8 +560,8 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
   private map(doc: ConversionJobDocument): ConversionJobRecord {
     return {
       id: doc.id,
-      organizationId: doc.organizationId.toString(),
-      projectId: doc.projectId.toString(),
+      organizationId: doc.organizationId?.toString() ?? '',
+      projectId: doc.projectId?.toString() ?? '',
       screenId: doc.screenId,
       conversionType: doc.conversionType,
       status: doc.status,
@@ -574,7 +574,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
       errorCode: doc.errorCode,
       errorMessage: doc.errorMessage,
       toolVersion: doc.toolVersion,
-      createdBy: doc.createdBy.toString(),
+      createdBy: doc.createdBy?.toString() ?? '',
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
       startedAt: doc.startedAt,

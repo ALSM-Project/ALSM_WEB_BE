@@ -108,11 +108,19 @@ export class ProjectStaffAllocationService {
   async listAssignableStaff(): Promise<AssignableStaffMember[]> {
     let internalStaff: any[];
     let projects: any[];
+    let rbacUsersById: Map<string, { isLocked?: boolean; roles: string[] }> | null = null;
+
     if (this.workforce?.getInternalEmployees) {
-      [internalStaff, projects] = await Promise.all([
+      const [employees, allProjects, allUsers] = await Promise.all([
         this.workforce.getInternalEmployees(),
         this.projects.findAll(),
+        this.rbac.getAllUsers().catch(() => null),
       ]);
+      internalStaff = employees;
+      projects = allProjects;
+      if (Array.isArray(allUsers) && allUsers.length > 0) {
+        rbacUsersById = new Map(allUsers.map((u) => [u.id, u]));
+      }
     } else {
       const [allUsers, allProjects] = await Promise.all([
         this.rbac.getAllUsers(),
@@ -137,7 +145,14 @@ export class ProjectStaffAllocationService {
     }
 
     return internalStaff
-      .filter((emp) => emp.status === 'ACTIVE')
+      .filter((emp) => {
+        if (emp.status !== 'ACTIVE') return false;
+        const rbacUser = rbacUsersById?.get(emp.userId);
+        if (rbacUser) {
+          return !rbacUser.isLocked && this.isConversionStaff(rbacUser.roles);
+        }
+        return !emp.role || this.isConversionStaff([emp.role]);
+      })
       .map((emp) => {
         const activeWorkload = workload.get(emp.userId) ?? 0;
         return {

@@ -35,7 +35,15 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
       this.logger.warn('AI validation worker is disabled.');
       return;
     }
+    const aiEnabled = this.config.get<boolean | string>('AI_VALIDATION_ENABLED') ?? process.env.AI_VALIDATION_ENABLED;
+    if (aiEnabled !== true && String(aiEnabled).trim().toLowerCase() !== 'true') {
+      this.logger.warn('AI validation worker skipped startup because AI_VALIDATION_ENABLED is not true.');
+      return;
+    }
     if (this.worker) return;
+
+    const aiTimeoutMs = Number(this.config.get<number>('AI_TIMEOUT_MS') ?? 90_000);
+    const lockDurationMs = Math.max(aiTimeoutMs + 60_000, 180_000);
 
     this.worker = new Worker<ValidationQueueJob>(
       VALIDATION_QUEUE_NAME,
@@ -47,6 +55,8 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
           password: this.config.get<string>('REDIS_PASSWORD') || undefined,
         },
         concurrency: this.config.getOrThrow<number>('VALIDATION_WORKER_CONCURRENCY'),
+        lockDuration: lockDurationMs,
+        stalledInterval: 60_000,
         autorun: !this.queue,
       },
     );
@@ -78,7 +88,9 @@ export class ValidationWorkerRunner implements OnModuleDestroy {
         this.logger.warn('AI global worker concurrency could not be verified');
       }
     }
-    await this.recoverDispatches();
+    if (this.config.get<boolean>('VALIDATION_DISPATCH_RECOVERY_ENABLED') !== false) {
+      await this.recoverDispatches();
+    }
   }
 
   async onModuleDestroy(): Promise<void> {

@@ -45,6 +45,7 @@ describe('ValidationWorkerRunner', () => {
   const executeAiValidation = { execute: jest.fn() };
   const values: Record<string, unknown> = {
     VALIDATION_WORKER_ENABLED: true,
+    AI_VALIDATION_ENABLED: true,
     VALIDATION_WORKER_CONCURRENCY: 2,
     VALIDATION_JOB_ATTEMPTS: 2,
     REDIS_HOST: 'localhost',
