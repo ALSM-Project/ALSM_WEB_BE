@@ -11,7 +11,8 @@ on:
         default: true
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 concurrency:
   group: alsm-verified-component-sync
@@ -39,7 +40,7 @@ jobs:
         run: python3 deploy/azure/scripts/component-sync.py sync
 
       - name: Create read-only component installation token
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && vars.ALSM_COMPONENT_READER_APP_ID != ''
         id: components
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -51,7 +52,7 @@ jobs:
           permission-contents: read
 
       - name: Create backend PR installation token
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && vars.ALSM_COMPONENT_WRITER_APP_ID != ''
         id: backend
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -65,7 +66,7 @@ jobs:
       - name: Reconcile all verified component heads
         if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
         env:
-          COMPONENT_READ_TOKEN: ${{ steps.components.outputs.token }}
-          COMPONENT_WRITE_TOKEN: ${{ steps.backend.outputs.token }}
-          COMPONENT_APP_SLUG: ${{ steps.backend.outputs.app-slug }}
+          COMPONENT_READ_TOKEN: ${{ steps.components.outputs.token || github.token }}
+          COMPONENT_WRITE_TOKEN: ${{ steps.backend.outputs.token || github.token }}
+          COMPONENT_APP_SLUG: ${{ steps.backend.outputs.app-slug || 'github-actions' }}
         run: python3 deploy/azure/scripts/component-sync.py sync --apply
