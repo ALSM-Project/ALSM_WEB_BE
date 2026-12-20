@@ -1,0 +1,167 @@
+# ALSM on Azure, isolated pre-production. No production URI, webhook, SMTP or AI credential here.
+name: alsm
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+# Portal addresses the API puts in links, e-mails and CORS. They follow the host names of the release (.env), so a
+# switch to the official names needs no change in app.env.
+x-portal-urls: &portal-urls
+  APP_BASE_URL: https://${USER_HOST}
+  CONTRACT_PORTAL_URL: https://${USER_HOST}
+  WEB1_URL: https://${USER_HOST}
+  STAFF_PORTAL_URL: https://${STAFF_HOST}
+  PARTNER_PORTAL_URL: https://${WEB3_HOST}
+  WEB3_URL: https://${WEB3_HOST}
+  CORS_ORIGINS: https://${USER_HOST},https://${STAFF_HOST},https://${WEB3_HOST}
+
+x-app: &app
+  image: alsm-backend:${RELEASE_ID}
+  restart: unless-stopped
+  init: true
+  logging: *logging
+  env_file: [/opt/alsm/shared/app.env]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  networks: [data, app]
+  depends_on:
+    redis: { condition: service_healthy }
+    mongo-init: { condition: service_completed_successfully }
+
+services:
+  web:
+    image: alsm-web:${RELEASE_ID}
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      USER_HOST: ${USER_HOST}
+      STAFF_HOST: ${STAFF_HOST}
+      WEB3_HOST: ${WEB3_HOST}
+    ports: ["0.0.0.0:80:80", "0.0.0.0:443:443"]
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - /opt/alsm/shared/nginx:/etc/nginx/alsm:ro
+      - /opt/alsm/shared/certs:/etc/nginx/certs:ro
+      - /opt/alsm/shared/acme:/var/www/acme:ro
+    networks: [app]
+    mem_limit: 256m
+    depends_on:
+      backend: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  backend:
+    <<: *app
+    command: ["node", "dist/main"]
+    environment:
+      <<: *portal-urls
+      DISABLE_IN_PROCESS_WORKERS: "true"
+    volumes: &app-volumes
+      - storage_data:/app/storage
+      - maven_cache:/home/node/.m2
+      - npm_cache:/home/node/.npm
+    # API and databases win CPU contention against conversion work.
+    cpu_shares: 2048
+    # Ready-to-Run builds (Maven heap 3 GB) may run here as well as in the worker.
+    mem_limit: 4500m
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker"]
+    # API first: both processes seed RBAC at startup and would race on an empty database.
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      <<: *portal-urls
+      CONVERSION_WORKER_CONCURRENCY: ${CONVERSION_WORKER_CONCURRENCY:-2}
+      ALSM_TOOL_WARM_POOL_SIZE: ${ALSM_TOOL_WARM_POOL_SIZE:-2}
+    volumes: *app-volumes
+    cpu_shares: 512
+    mem_limit: 7500m
+    # Longer than CONVERSION_TOOL_TIMEOUT_MS so a running batch can finish.
+    stop_grace_period: 150s
+    healthcheck:
+      test: ["CMD", "node", "-e", "const{Queue}=require('bullmq');const q=new Queue('conversion',{connection:{host:process.env.REDIS_HOST,port:+process.env.REDIS_PORT,password:process.env.REDIS_PASSWORD}});q.getWorkers().then(w=>process.exit(w.length?0:1)).catch(()=>process.exit(1))"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 90s
+
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    logging: *logging
+    command: ["mongod", "--replSet", "alsm", "--bind_ip_all", "--keyFile", "/run/alsm/mongo.key", "--wiredTigerCacheSizeGB", "1.5"]
+    env_file: [/opt/alsm/shared/mongo.env]
+    volumes:
+      - mongo_data:/data/db
+      - /opt/alsm/shared/mongo:/run/alsm:ro
+    networks: [data]
+    cpu_shares: 2048
+    mem_limit: 3g
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping:1}).ok"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  mongo-init:
+    image: mongo:8.0
+    restart: "no"
+    logging: *logging
+    env_file: [/opt/alsm/shared/mongo.env]
+    volumes: ["./scripts/mongo-init.sh:/mongo-init.sh:ro"]
+    entrypoint: ["bash", "/mongo-init.sh"]
+    networks: [data]
+    depends_on:
+      mongo: { condition: service_healthy }
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    logging: *logging
+    env_file: [/opt/alsm/shared/redis.env]
+    command: ["sh", "-ec", "exec redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
+    volumes: [redis_data:/data]
+    networks: [data]
+    cpu_shares: 2048
+    mem_limit: 1g
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Captures every e-mail so pre-production cannot reach a real customer. Removed at cutover.
+  mailpit:
+    image: axllent/mailpit:v1.28
+    restart: unless-stopped
+    logging: *logging
+    environment: { MP_MAX_MESSAGES: "2000", MP_SMTP_AUTH_ACCEPT_ANY: "1", MP_SMTP_AUTH_ALLOW_INSECURE: "1" }
+    ports: ["127.0.0.1:8025:8025"]
+    networks: [data, app]
+    mem_limit: 128m
+
+networks:
+  data: { internal: true }
+  app:
+    ipam: { config: [{ subnet: 172.28.0.0/24 }] }
+
+volumes:
+  mongo_data:
+  redis_data:
+  storage_data:
+  maven_cache:
+  npm_cache:

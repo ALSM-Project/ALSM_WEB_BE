@@ -1,0 +1,14 @@
+# Local only: results, backups, secrets and machine settings never go into Git.
+test-results/
+backups/
+*.bak-*
+.deploy.local
+.env
+.env.*
+*.pem
+*.key
+lc.env
+
+# Python deployment tooling bytecode
+__pycache__/
+*.py[cod]
