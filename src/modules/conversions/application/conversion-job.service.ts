@@ -9,8 +9,11 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { OpenAiResponsesClient } from '../../validation/infrastructure/openai-responses.client';
+import { GeminiJsonClient } from '../../validation/infrastructure/gemini-json.client';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
@@ -201,6 +204,8 @@ export class ConversionJobService {
     @Optional() @Inject(COBOL_BATCH_SOURCE) private readonly cobolSource?: CobolBatchSourcePort,
     @Optional() private readonly contractBilling?: ContractBillingService,
     @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly openAiClient?: OpenAiResponsesClient,
+    @Optional() private readonly geminiClient?: GeminiJsonClient,
   ) {}
 
   async create(
@@ -1322,189 +1327,125 @@ export class ConversionJobService {
     };
     scan(projectSourcesDir);
 
-    if (targetFilePath && fs.existsSync(targetFilePath)) {
-      let content = fs.readFileSync(targetFilePath, 'utf8');
-      const norm = screen.name.toUpperCase();
-
-      if (norm.includes('COMEN01C')) {
-        content = content.replace(
-          'IF CDEMO-TO-PROGRAM = LOW-VALUES OR SPACES',
-          'IF CDEMO-TO-PROGRAM = LOW-VALUES OR CDEMO-TO-PROGRAM = SPACES',
-        );
-        content = content.replace(
-          /WHEN\s+CDEMO-MENU-OPT-PGMNAME\(WS-OPTION\)\(1:5\)\s*=\s*'DUMMY'/gi,
-          "WHEN CDEMO-MENU-OPT-PGMNAME(WS-OPTION) = 'DUMMY'",
-        );
-        content = content.replace(
-          "WHEN CDEMO-MENU-OPT-PGMNAME(WS-OPTION)(1:5) = 'DUMMY'",
-          "WHEN CDEMO-MENU-OPT-PGMNAME(WS-OPTION) = 'DUMMY'",
-        );
-      } else if (norm.includes('COCRDUPC')) {
-        content = content.replace('WHEN (CCUP-CHANGES-FAILED', 'WHEN  CCUP-CHANGES-FAILED');
-        content = content.replace(
-          'AND  CDEMO-LAST-MAPSET   EQUAL LIT-CCLISTMAPSET)',
-          'AND  CDEMO-LAST-MAPSET   EQUAL LIT-CCLISTMAPSET ',
-        );
-        content = content.replace('WHEN (CCUP-CHANGES-OK', 'WHEN  CCUP-CHANGES-OK');
-        if (!content.includes('FILE-CONTROL.')) {
-          content = content.replace(
-            /INPUT-OUTPUT\s+SECTION\.\s*([\r\n]+)/i,
-            'INPUT-OUTPUT SECTION.$1       FILE-CONTROL.$1',
-          );
-        }
-      } else if (norm.includes('COACTUPC')) {
-        // 1. Replace IBM Enterprise COBOL intrinsic functions
-        content = content.replace(
-          /FUNCTION\s+TEST-NUMVAL-C\s*\(([^)]+)\)\s*=\s*0/gi,
-          '$1 IS NUMERIC',
-        );
-        content = content.replace(/FUNCTION\s+NUMVAL-C\s*\(([^)]+)\)/gi, '$1');
-
-        // 2. Expand COPY CSSETATY REPLACING inline
-        content = content.replace(
-          /COPY\s+CSSETATY\s+REPLACING\s*[\r\n]+\s*==\(TESTVAR1\)==\s+BY\s+==([^=]+)==\s*[\r\n]+\s*==\(SCRNVAR2\)==\s+BY\s+==([^=]+)==\s*[\r\n]+\s*==\(MAPNAME3\)==\s+BY\s+==([^=]+)==\s*\./gi,
-          (_match, p1, p2, p3) => {
-            const testVar = p1.trim();
-            const scrnVar = p2.trim();
-            const mapName = p3.trim();
-            return (
-              `           IF (FLG-${testVar}-NOT-OK\r\n` +
-              `           OR  FLG-${testVar}-BLANK)\r\n` +
-              `           AND CDEMO-PGM-REENTER\r\n` +
-              `               MOVE DFHRED             TO\r\n` +
-              `                    ${scrnVar}C OF ${mapName}O\r\n` +
-              `               IF  FLG-${testVar}-BLANK\r\n` +
-              `                   MOVE '*'\r\n` +
-              `                               TO  ${scrnVar}O OF ${mapName}O\r\n` +
-              `               END-IF\r\n` +
-              `           END-IF.`
-            );
-          },
-        );
-
-        // 3. Patch CSUTLDPY.cpy in project copybooks
-        const patchCopybook = (dir: string) => {
-          if (!fs.existsSync(dir)) return;
-          for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (ent.isDirectory()) patchCopybook(path.join(dir, ent.name));
-            else if (ent.name.toUpperCase() === 'CSUTLDPY.CPY') {
-              const cpyPath = path.join(dir, ent.name);
-              let cpy = fs.readFileSync(cpyPath, 'latin1');
-              cpy = cpy.replace(/FUNCTION\s+TRIM\s*\(([^)]+)\)/gi, '$1');
-              cpy = cpy.replace(/FUNCTION\s+TEST-NUMVAL\s*\(([^)]+)\)\s*=\s*0/gi, '$1 IS NUMERIC');
-              cpy = cpy.replace(/FUNCTION\s+NUMVAL\s*\(([^)]+)\)/gi, '$1');
-              cpy = cpy.replace(/FUNCTION\s+INTEGER-OF-DATE\s*\(([^)]+)\)/gi, '$1');
-              cpy = cpy.replace(
-                /EDIT-DATE-LE-EXIT\.[\s\r\n]*EXIT[\s\r\n]*\./gi,
-                'EDIT-DATE-LE-EXIT.\r\n            EXIT\r\n            .\r\n        EDIT-DATE-CLEARED.',
-              );
-              fs.writeFileSync(cpyPath, cpy, 'latin1');
-              this.logger.log(`[AI Remediation] Patched dependency CSUTLDPY.cpy at ${cpyPath}`);
-            }
-          }
-        };
-        patchCopybook(projectSourcesDir);
-      } else if (norm.includes('CBIMPORT')) {
-        content = content
-          .replace(/FUNCTION CURRENT-DATE\(1:4\)/g, 'ERR-TIMESTAMP(1:4)')
-          .replace(/FUNCTION CURRENT-DATE\(5:2\)/g, 'ERR-TIMESTAMP(6:2)')
-          .replace(/FUNCTION CURRENT-DATE\(7:2\)/g, 'ERR-TIMESTAMP(9:2)')
-          .replace(/FUNCTION CURRENT-DATE\(9:2\)/g, 'ERR-TIMESTAMP(1:2)')
-          .replace(/FUNCTION CURRENT-DATE\(11:2\)/g, 'ERR-TIMESTAMP(4:2)')
-          .replace(/FUNCTION CURRENT-DATE\(13:2\)/g, 'ERR-TIMESTAMP(7:2)');
-        content = content.replace(
-          'PERFORM 1100-OPEN-FILES',
-          'MOVE FUNCTION CURRENT-DATE TO ERR-TIMESTAMP\r\n           PERFORM 1100-OPEN-FILES',
-        );
-      } else if (norm.includes('CBSTM03A')) {
-        const lines = content.split(/\r?\n/).map((line, idx) => {
-          const lineNo = idx + 1;
-          // Comment out lines 235-260 (TIOT pointers and LINKAGE SECTION)
-          if (lineNo >= 235 && lineNo <= 260) {
-            return '      *' + (line.length > 7 ? line.slice(7) : '');
-          }
-          // Comment out lines 266-292 (TIOT debug logic)
-          if (lineNo >= 266 && lineNo <= 292) {
-            return '      *' + (line.length > 7 ? line.slice(7) : '');
-          }
-          // Any remaining SET ADDRESS OF lines
-          if (line.includes('SET ADDRESS OF') || line.includes('SET TIOT-INDEX')) {
-            return '      *' + (line.length > 7 ? line.slice(7) : '');
-          }
-          return line;
-        });
-        content = lines.join('\r\n');
-      } else if (norm.includes('ACCTVIEW')) {
-        let lines = content.split(/\r?\n/).map((line) => {
-          if (line.startsWith('               ')) {
-            line = '           ' + line.slice(15);
-          }
-          return line;
-        });
-
-        lines = lines
-          .map((line) => {
-            if (
-              line.includes(
-                '-----------------------------------------------------------------------',
-              )
-            ) {
-              return "           DISPLAY '----------------------------------------'";
-            }
-            if (line.includes('================================================')) {
-              return "           DISPLAY '========================================'";
-            }
-            if (line.includes('============================================')) {
-              return "           DISPLAY '========================================'";
-            }
-            if (line.includes('TRA CUU TAI KHOAN NGAN HANG BANG COBOL')) {
-              return "           DISPLAY '   TRA CUU TAI KHOAN NGAN HANG BANG COBOL'";
-            }
-            if (line.includes('AWS CARDDEMO - CORE BANKING SYSTEM')) {
-              return "           DISPLAY '        AWS CARDDEMO CORE BANKING       '";
-            }
-            if (line.includes('|  MA TAI KHOAN')) {
-              return "           DISPLAY 'ID         STATUS  BALANCE      LIMIT        EXPIRY'";
-            }
-            if (line.includes("DISPLAY '|  ' ACCT-ID '  |     '")) {
-              return "           DISPLAY ACCT-ID '  ' ACCT-ACTIVE-STATUS";
-            }
-            if (line.includes("ACCT-ACTIVE-STATUS '      | '")) {
-              return "                   '  ' WS-DISP-BAL '  ' WS-DISP-LIM";
-            }
-            if (line.includes("WS-DISP-BAL ' | ' WS-DISP-LIM")) {
-              return "                   '  ' ACCT-EXPIRAION-DATE";
-            }
-            if (line.includes("' | ' ACCT-EXPIRAION-DATE ' |'")) {
-              return '';
-            }
-            if (line.includes('>>> Cam on ban da su dung chuong trinh! <<<')) {
-              return "           DISPLAY '>>> Cam on ban da su dung! <<<'";
-            }
-            if (line.includes('>>> Lua chon khong hop le (chi chon 1-3)!')) {
-              return "           DISPLAY '>>> Lua chon khong hop le! <1-3>'";
-            }
-            if (line.includes('>>> Tong so tai khoan tim thay trong Database: ')) {
-              return "           DISPLAY '>>> Tong so tai khoan tim thay: '";
-            }
-            return line;
-          })
-          .filter((l) => l !== '');
-
-        content = lines
-          .map((line) => {
-            if (line.length > 72) {
-              return line.slice(0, 72);
-            }
-            return line;
-          })
-          .join('\r\n');
-      }
-
-      fs.writeFileSync(targetFilePath, content, 'utf8');
-      this.logger.log(`[AI Remediation] Patched ${screen.name} at ${targetFilePath}`);
+    if (!targetFilePath || !fs.existsSync(targetFilePath)) {
+      throw new NotFoundException(`Source file ${screen.name} not found for AI remediation`);
     }
 
+    const recentJobs = await this.jobs.listByScreen(screenId, projectId, organization.id);
+    const latestFailedJob = recentJobs.find(
+      (j) => j.status === ConversionJobStatus.FAILED || j.status === ConversionJobStatus.DEAD,
+    );
+    const content = fs.readFileSync(targetFilePath, 'utf8');
+    const remediated = await this.remediateSourceWithLlm(
+      screen.name,
+      content,
+      latestFailedJob?.errorMessage,
+    );
+
+    fs.writeFileSync(targetFilePath, remediated.fixedSource, 'utf8');
+    this.logger.log(
+      `[AI Remediation] LLM patched ${screen.name} at ${targetFilePath}: ${remediated.summary}`,
+    );
+
     return this.create(userId, organizationHeader, projectId, { screenId });
+  }
+
+  private async remediateSourceWithLlm(
+    fileName: string,
+    sourceContent: string,
+    errorMessage?: string,
+  ): Promise<{ fixedSource: string; summary: string }> {
+    const rawEnabled =
+      this.config?.get<boolean | string>('AI_VALIDATION_ENABLED') ??
+      process.env.AI_VALIDATION_ENABLED;
+    if (rawEnabled !== true && String(rawEnabled).trim().toLowerCase() !== 'true') {
+      throw new ServiceUnavailableException({
+        code: 'AI_REMEDIATION_DISABLED',
+        message: 'AI remediation is disabled because AI_VALIDATION_ENABLED is not true',
+      });
+    }
+
+    const provider =
+      this.config?.get<string>('AI_PROVIDER') ?? process.env.AI_PROVIDER ?? 'openai';
+    const isBms = /\.(bms|dspf|txt)$/i.test(fileName);
+    const instructions = [
+      `You are a senior ${isBms ? 'IBM 3270 BMS / IBM i DSPF' : 'IBM Enterprise COBOL'} compiler & modernization engineer.`,
+      'Fix ONLY the syntax/parse issues preventing the conversion engine from parsing the source file.',
+      isBms
+        ? 'Preserve all DFHMSD/DFHMDI/DFHMDF macro names, POS/LENGTH/ATTRB attributes, and column-72 continuation characters.'
+        : 'Preserve all business logic, file I/O, and ANSI-85 fixed-format columns (keep sequence/indicator area in cols 1-7 and code within cols 8-72). Do not remove business paragraphs.',
+      'Return strictly JSON matching {"fixedSource": string, "summary": string} where fixedSource is the complete corrected source file.',
+    ].join(' ');
+
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['fixedSource', 'summary'],
+      properties: {
+        fixedSource: { type: 'string', minLength: 10 },
+        summary: { type: 'string', minLength: 1 },
+      },
+    };
+
+    const validateOutput = (raw: unknown): { fixedSource: string; summary: string } => {
+      if (!raw || typeof raw !== 'object') {
+        throw new Error('AI remediation returned invalid JSON object');
+      }
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.fixedSource !== 'string' || obj.fixedSource.trim().length === 0) {
+        throw new Error('AI remediation returned empty fixedSource');
+      }
+      return {
+        fixedSource: obj.fixedSource,
+        summary: typeof obj.summary === 'string' ? obj.summary.slice(0, 300) : 'LLM syntax fix applied',
+      };
+    };
+
+    const payload = {
+      fileName,
+      errorMessage: errorMessage ?? 'Unknown parser/conversion error',
+      sourceContent,
+    };
+
+    if (provider === 'openai' && this.openAiClient) {
+      const model =
+        this.config?.get<string>('OPENAI_MODEL') ?? process.env.OPENAI_MODEL ?? 'gpt-5-mini';
+      const result = await this.openAiClient.generateJson(
+        {
+          model,
+          instructions,
+          input: payload,
+          schemaName: 'alsm_source_remediation',
+          schema,
+        },
+        validateOutput,
+      );
+      return result.output;
+    }
+
+    if (provider === 'gemini' && this.geminiClient) {
+      const model =
+        this.config?.get<string>('GEMINI_MODEL') ??
+        process.env.GEMINI_MODEL ??
+        'gemini-2.5-flash';
+      const result = await this.geminiClient.generateJson(
+        model,
+        {
+          systemInstruction: { parts: [{ text: instructions }] },
+          contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0,
+          },
+        },
+        validateOutput,
+      );
+      return result.output;
+    }
+
+    throw new ServiceUnavailableException({
+      code: 'AI_REMEDIATION_UNAVAILABLE',
+      message: 'No configured LLM provider client is available for AI remediation',
+    });
   }
 }
