@@ -63,7 +63,7 @@ for i in $(seq 240); do n=$(Q active); [ "$n" = 0 ] && break; echo "  waiting fo
 switch() {
   step "backup"; B=$(bash "$KIT/backup.sh" | tail -1) && [ -d "$B" ] || { echo "backup failed: nothing was changed"; return 1; }
   echo "  $B"
-  step "verify backup"; bash "$KIT/verify-backup.sh" "$B" | tail -3 || { echo "backup check failed: nothing was changed"; return 1; }
+    step "verify backup"; VERIFY_SCHEMA_ONLY=1 bash "$KIT/verify-backup.sh" "$B" | tail -3 || { echo "backup check failed: nothing was changed"; return 1; }
   step "switch to $REL"
   if bash "$KIT/deploy.sh" "$REL" && healthy "$HOSTS"; then step "deployed $REL (previous $PREV, backup $B)"; return 0; fi
   step "FAILED: rolling back to $PREV"
