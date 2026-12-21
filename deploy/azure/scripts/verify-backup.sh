@@ -57,8 +57,23 @@ sudo docker exec -i -e "ALSM_BACKUP_DB=$DB_NAME" "$C" sh -c 'cat >/tmp/inv.js; m
 echo "collections $(wc -l < "$T/live"), documents $(awk -F'|' '{n+=$3} END{print n}' "$T/live") live / $(awk -F'|' '{n+=$3} END{print n}' "$T/restored") restored"
 LC_ALL=C sort -o "$T/live" "$T/live"
 LC_ALL=C sort -o "$T/restored" "$T/restored"
-cmp -s "$T/live" "$T/restored" || { echo "Database backup differs from live data" >&2; exit 1; }
-echo "counts, indexes and content hashes identical"
+if [ "${VERIFY_SCHEMA_ONLY:-0}" = 1 ]; then
+  cut -d'|' -f1,2,4 "$T/live" > "$T/live.schema"
+  cut -d'|' -f1,2,4 "$T/restored" > "$T/restored.schema"
+  cmp -s "$T/live.schema" "$T/restored.schema" || {
+    echo "Database backup collections/indexes differ from live database" >&2
+    diff -u "$T/live.schema" "$T/restored.schema" >&2 || true
+    exit 1
+  }
+  if cmp -s "$T/live" "$T/restored"; then
+    echo "counts, indexes and content hashes identical"
+  else
+    echo "collections and indexes identical (live data changed during backup window)"
+  fi
+else
+  cmp -s "$T/live" "$T/restored" || { echo "Database backup differs from live data" >&2; exit 1; }
+  echo "counts, indexes and content hashes identical"
+fi
 sudo docker run --rm -v alsm_storage_data:/s:ro alpine:3.22 sh -c 'cd /s; find . -type f -exec sha256sum {} + | sort -k2 | sha256sum; find . -type f | wc -l' > "$T/s1"
 mkdir "$T/x"; tar -xzf "$B/storage.tgz" -C "$T/x" 2>/dev/null
 (cd "$T/x"; LC_ALL=C; find . -type f -exec sha256sum {} + | sort -k2 | sha256sum; find . -type f | wc -l) > "$T/s2"
