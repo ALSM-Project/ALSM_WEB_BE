@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { OpenAiResponsesClient } from '../../validation/infrastructure/openai-responses.client';
 import { GeminiJsonClient } from '../../validation/infrastructure/gemini-json.client';
+import { withAiOutboundScope } from '../../validation/infrastructure/ai-outbound-accounting.service';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
@@ -1337,6 +1338,8 @@ export class ConversionJobService {
     );
     const content = fs.readFileSync(targetFilePath, 'utf8');
     const remediated = await this.remediateSourceWithLlm(
+      organization.id,
+      projectId,
       screen.name,
       content,
       latestFailedJob?.errorMessage,
@@ -1351,6 +1354,8 @@ export class ConversionJobService {
   }
 
   private async remediateSourceWithLlm(
+    organizationId: string,
+    projectId: string,
     fileName: string,
     sourceContent: string,
     errorMessage?: string,
@@ -1407,18 +1412,33 @@ export class ConversionJobService {
       sourceContent,
     };
 
+    const runInScope = <T>(selectedProvider: string, model: string, execute: () => Promise<T>) =>
+      withAiOutboundScope(
+        {
+          organizationId,
+          projectId,
+          operation: 'AI_SOURCE_REMEDIATION',
+          provider: selectedProvider,
+          model,
+          authorize: async () => undefined,
+        },
+        execute,
+      );
+
     if (provider === 'openai' && this.openAiClient) {
       const model =
         this.config?.get<string>('OPENAI_MODEL') ?? process.env.OPENAI_MODEL ?? 'gpt-5-mini';
-      const result = await this.openAiClient.generateJson(
-        {
-          model,
-          instructions,
-          input: payload,
-          schemaName: 'alsm_source_remediation',
-          schema,
-        },
-        validateOutput,
+      const result = await runInScope('openai', model, () =>
+        this.openAiClient!.generateJson(
+          {
+            model,
+            instructions,
+            input: payload,
+            schemaName: 'alsm_source_remediation',
+            schema,
+          },
+          validateOutput,
+        ),
       );
       return result.output;
     }
@@ -1428,17 +1448,19 @@ export class ConversionJobService {
         this.config?.get<string>('GEMINI_MODEL') ??
         process.env.GEMINI_MODEL ??
         'gemini-2.5-flash';
-      const result = await this.geminiClient.generateJson(
-        model,
-        {
-          systemInstruction: { parts: [{ text: instructions }] },
-          contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0,
+      const result = await runInScope('gemini', model, () =>
+        this.geminiClient!.generateJson(
+          model,
+          {
+            systemInstruction: { parts: [{ text: instructions }] },
+            contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0,
+            },
           },
-        },
-        validateOutput,
+          validateOutput,
+        ),
       );
       return result.output;
     }
