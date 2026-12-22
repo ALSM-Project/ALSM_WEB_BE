@@ -17,7 +17,17 @@ from urllib.request import Request, urlopen
 
 OWNER = "ALSM-Project"
 BACKEND = f"{OWNER}/ALSM_WEB_BE"
-BRANCH = "develop"
+BRANCH = "develop"  # backend (ALSM_WEB_BE) integration branch: the lock PR base and the trusted workflow ref
+# Verified source branch of every component. The repositories do not share one branch:
+# the two tool repositories integrate on main, the backend and frontends on develop.
+SOURCE_BRANCHES = {
+    "ALSM_WEB_BE": "develop",
+    "ALSM_TOOL_BE": "main",
+    "ALSM_TOOL": "main",
+    "ALSM_WEB_FE_1": "develop",
+    "ALSM_WEB_FE_2": "develop",
+    "ALSM_WEB_FE_3": "develop",
+}
 BOT_BRANCH = "chore/component-lock-sync"
 LOCK_PATH = "deploy/azure/components.lock"
 CI_PATH = ".github/workflows/ci.yml"
@@ -36,6 +46,14 @@ LEGACY_PINS = {
     "ALSM_TOOL": "bbafb3ad86665d40dddcec36687c42d6fa103e40",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def source_branch(name: str) -> str:
+    """Branch whose heads and push CI runs may be pinned for a component (or the backend)."""
+    try:
+        return SOURCE_BRANCHES[name.split("/")[-1]]
+    except KeyError:
+        raise SyncError(f"{name}: no configured source branch") from None
 
 
 class SyncError(RuntimeError):
@@ -147,7 +165,7 @@ class GitHub:
         return self.request("GET", path)
 
     def head(self, repository: str) -> str:
-        sha = self.get(f"repos/{repository}/branches/{BRANCH}")["commit"]["sha"]
+        sha = self.get(f"repos/{repository}/branches/{source_branch(repository)}")["commit"]["sha"]
         if not SHA.fullmatch(sha):
             raise SyncError(f"{repository}: invalid branch SHA")
         return sha
@@ -155,20 +173,26 @@ class GitHub:
     def comparison(self, name: str, previous: str, candidate: str) -> str:
         return self.get(f"repos/{OWNER}/{name}/compare/{previous}...{candidate}?per_page=1")["status"]
 
+    def on_source_branch(self, name: str, sha: str) -> bool:
+        """True when the commit is reachable from the current head of the component's source branch."""
+        head = self.head(f"{OWNER}/{name}")
+        return head == sha or self.comparison(name, sha, head) == "ahead"
+
     def verified(self, name: str, sha: str) -> Proof | None:
         repository = f"{OWNER}/{name}"
-        query = urlencode({"branch": BRANCH, "event": "push", "head_sha": sha, "per_page": 10})
+        branch = source_branch(name)
+        query = urlencode({"branch": branch, "event": "push", "head_sha": sha, "per_page": 10})
         path = f"repos/{repository}/actions/workflows/ci.yml/runs?{query}"
         try:
             runs = self.get(path)["workflow_runs"]
         except NotFound:
-            # In migration a component may not yet have the CI workflow on develop.
+            # In migration a component may not yet have the CI workflow on its source branch.
             return None
         # A new run or re-run of the same SHA supersedes prior results.
         if not runs:
             return None
         run = max(runs, key=lambda item: (item["run_number"], item["run_attempt"]))
-        if (run["head_sha"] != sha or run["head_branch"] != BRANCH or run["event"] != "push"
+        if (run["head_sha"] != sha or run["head_branch"] != branch or run["event"] != "push"
                 or run["path"] != CI_PATH
                 or run.get("head_repository", {}).get("full_name", "").lower() != repository.lower()
                 or run["status"] != "completed" or run["conclusion"] != "success"):
@@ -197,7 +221,7 @@ def plan(lock: Lock, reader: GitHub, *, log: bool = True) -> dict[str, Proof]:
         proof = reader.verified(name, head)
         if proof is None:
             if log:
-                print(f"{name}: current develop has no successful required CI; keeping {previous}")
+                print(f"{name}: current {source_branch(name)} has no successful required CI; keeping {previous}")
             continue
         if reader.comparison(name, previous, head) != "ahead":
             if log:
@@ -217,9 +241,11 @@ def verify_changes(base: Lock, candidate: Lock, reader: GitHub, current_only: bo
             continue
         if proof is None or reader.verified(name, sha) != proof:
             raise SyncError(f"{name}: changed lock must cite the successful CI run for {sha}")
+        if sha != previous and not reader.on_source_branch(name, sha):
+            raise SyncError(f"{name}: {sha} is not on the {source_branch(name)} branch")
         if current_only:
             if reader.head(f"{OWNER}/{name}") != sha:
-                raise SyncError(f"{name}: CI proof is superseded by a newer develop head")
+                raise SyncError(f"{name}: CI proof is superseded by a newer {source_branch(name)} head")
             if sha != previous and reader.comparison(name, previous, sha) != "ahead":
                 raise SyncError(f"{name}: automation cannot roll back or change component ancestry")
         print(f"{name}: verified CI run {proof.run_id}, attempt {proof.attempt}")
@@ -245,7 +271,7 @@ def open_pr(writer: GitHub, bot: str) -> dict | None:
 
 
 def pr_body(lock: Lock, updates: dict[str, Proof]) -> str:
-    lines = ["Verified develop component commits. Review and merge through the normal required CI checks.",
+    lines = ["Verified component commits from each repository's source branch (tool repositories: main; others: develop). Review and merge through the normal required CI checks.",
              "", "| Component | Previous SHA | Verified SHA | CI run |", "|---|---|---|---|"]
     for name, proof in updates.items():
         link = f"https://github.com/{OWNER}/{name}/actions/runs/{proof.run_id}/attempts/{proof.attempt}"
@@ -341,14 +367,14 @@ def main() -> None:
     verify = sub.add_parser("verify", help="Verify new pins against public source CI")
     verify.add_argument("--base", required=True)
     verify.add_argument("--current-only", action="store_true")
-    sync = sub.add_parser("sync", help="Reconcile the current develop checkout")
+    sync = sub.add_parser("sync", help="Reconcile the current backend develop checkout")
     sync.add_argument("--apply", action="store_true", help="Publish the GitHub App PR")
     args = parser.parse_args()
     lock = Lock.parse(Path(LOCK_PATH).read_text(encoding="utf-8"))
     if args.command == "check":
         missing = sorted(lock.pins.keys() - lock.proofs.keys())
         if args.require_all_verified and missing:
-            print(f"Release deferred: awaiting develop CI proof for {', '.join(missing)}")
+            print(f"Release deferred: awaiting source-branch CI proof for {', '.join(missing)}")
             sys.exit(2)
         print("Component lock structure and evidence: PASS")
     elif args.command == "verify":
