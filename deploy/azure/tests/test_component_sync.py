@@ -31,6 +31,7 @@ class Reader:
         self.heads = lock.pins.copy()
         self.evidence = {}
         self.relationship = "ahead"
+        self.on_branch = True
 
     def head(self, repository):
         return self.heads[repository.split("/")[-1]]
@@ -40,6 +41,9 @@ class Reader:
 
     def comparison(self, name, previous, candidate):
         return self.relationship
+
+    def on_source_branch(self, name, sha):
+        return self.on_branch
 
     def advance(self, name, index=100):
         proof = sync.Proof(f"{index:040x}", index, 1)
@@ -115,6 +119,14 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaises(sync.SyncError):
             sync.verify_changes(newer_lock, self.lock, self.reader, current_only=True)
 
+    def test_pin_outside_source_branch_is_rejected(self):
+        name = "ALSM_TOOL"
+        proof = self.reader.advance(name)
+        candidate = self.lock.updated({name: proof})
+        self.reader.on_branch = False
+        with self.assertRaises(sync.SyncError):
+            sync.verify_changes(self.lock, candidate, self.reader)
+
     def test_unchanged_proofs_need_no_network(self):
         sync.verify_changes(self.lock, self.lock, self.reader)
 
@@ -162,6 +174,47 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(self.result([self.run], []))
         self.assertIsNone(self.result([self.run], [self.job | {"steps": self.job["steps"][1:]}]))
         self.assertIsNone(self.result([self.run], [self.job | {"conclusion": "failure"}]))
+
+
+class SourceBranchTests(unittest.TestCase):
+    """Each repository integrates on its own branch; they are not interchangeable."""
+
+    def test_configured_source_branches(self):
+        self.assertEqual(sync.SOURCE_BRANCHES, {
+            "ALSM_WEB_BE": "develop", "ALSM_TOOL_BE": "main", "ALSM_TOOL": "main",
+            "ALSM_WEB_FE_1": "develop", "ALSM_WEB_FE_2": "develop", "ALSM_WEB_FE_3": "develop"})
+        self.assertEqual(set(sync.SOURCE_BRANCHES), set(sync.COMPONENT_STEPS) | {"ALSM_WEB_BE"})
+        self.assertEqual(sync.BRANCH, sync.SOURCE_BRANCHES["ALSM_WEB_BE"])
+
+    def test_unknown_repository_is_refused(self):
+        with self.assertRaises(sync.SyncError):
+            sync.source_branch("ALSM-Project/UNKNOWN")
+
+    def test_head_is_read_from_each_components_branch(self):
+        api = sync.GitHub()
+        for name, branch in sync.SOURCE_BRANCHES.items():
+            with self.subTest(name=name), patch.object(api, "get", return_value={"commit": {"sha": "a" * 40}}) as get:
+                api.head(f"{sync.OWNER}/{name}")
+                self.assertEqual(get.call_args.args[0], f"repos/{sync.OWNER}/{name}/branches/{branch}")
+
+    def test_ci_run_must_come_from_the_components_branch(self):
+        api = sync.GitHub()
+        sha = "a" * 40
+        for name in sync.COMPONENT_STEPS:
+            source = sync.SOURCE_BRANCHES[name]
+            other = "main" if source == "develop" else "develop"
+            run = {"id": 7, "run_number": 1, "run_attempt": 1, "head_sha": sha, "head_branch": source,
+                   "event": "push", "path": sync.CI_PATH, "status": "completed", "conclusion": "success",
+                   "head_repository": {"full_name": f"{sync.OWNER}/{name}"}}
+            job = {"name": "Build & Validate", "status": "completed", "conclusion": "success",
+                   "steps": [{"name": step, "conclusion": "success"} for step in sync.COMPONENT_STEPS[name]]}
+            with self.subTest(name=name, branch=source):
+                with patch.object(api, "get", side_effect=[{"workflow_runs": [run]}, {"jobs": [job]}]) as get:
+                    self.assertEqual(api.verified(name, sha), sync.Proof(sha, 7, 1))
+                    self.assertIn(f"branch={source}", get.call_args_list[0].args[0])
+            with self.subTest(name=name, wrong_branch=other):
+                with patch.object(api, "get", side_effect=[{"workflow_runs": [run | {"head_branch": other}]}, {"jobs": [job]}]):
+                    self.assertIsNone(api.verified(name, sha))
 
 
 class Writer:

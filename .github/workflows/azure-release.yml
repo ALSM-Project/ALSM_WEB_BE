@@ -85,7 +85,7 @@ jobs:
             (cd ALSM_WEB_BE && python3 deploy/azure/scripts/component-sync.py check --require-all-verified) || rc=$?
             if [ "$rc" = 2 ]; then
               echo "ready=false" >> "$GITHUB_OUTPUT"
-              echo "Release deferred until all five component SHAs have develop CI evidence" >> "$GITHUB_STEP_SUMMARY"
+              echo "Release deferred until all five component SHAs have CI evidence from their source branches" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             [ "$rc" = 0 ] || exit "$rc"

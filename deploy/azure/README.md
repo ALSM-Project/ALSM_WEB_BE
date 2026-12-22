@@ -132,13 +132,22 @@ Each component uses its own `.github/workflows/ci.yml` and the required `Build &
 | ALSM_TOOL | Python 3.11, Ruff correctness checks, compileall, BMS/DSPF unit tests, source artifact |
 | ALSM_WEB_BE | Node 22, lint, unit/E2E, type check, NestJS build, Docker build, deployment and synchronization regressions |
 
-The two tool repositories use a protected `develop` branch initialized at the existing Azure pins.
-Their `main` branches and default branches are independent. Reconcile any additional main changes
-through a reviewed develop PR. The two original tool pins predate successful develop CI; they are
-allowed as unchanged migration baselines only. Every changed SHA must carry verified CI evidence.
+Source branches differ per repository and are defined once in `SOURCE_BRANCHES` in
+`scripts/component-sync.py`:
+
+| Repository | Source branch |
+|---|---|
+| ALSM_WEB_BE, ALSM_WEB_FE_1/2/3 | `develop` |
+| ALSM_TOOL_BE, ALSM_TOOL | `main` (their default branch) |
+
+The two tool repositories integrate on `main`; their `develop` branches are not release sources.
+Both tool repositories run the required `Build & Validate` CI on pushes to `main`. The two original
+tool pins predate successful CI; they are allowed as unchanged migration baselines only. Every changed
+SHA must carry verified CI evidence from its own source branch and must be reachable from that
+branch's current head.
 
 `Synchronize verified components` runs on backend develop every ten minutes, subject to GitHub's
-scheduler availability. It inspects all five current develop heads and their latest push CI
+scheduler availability. It inspects all five current source-branch heads and their latest push CI
 runs. It requires the successful `Build & Validate` job and required build/lint/test steps,
 rejects older, failed, pending and non-fast-forward candidates, and records the exact SHA,
 workflow run ID and attempt in `# ci-proof` comments in `components.lock`. It creates or
@@ -186,7 +195,7 @@ The workflow creates short-lived installation tokens with explicit repository sc
 permissions. The App action revokes tokens at job completion. The GitHub App credentials
 are never distributed to the five component repositories.
 
-On each develop branch, require a pull request and strict **Build & Validate** status
+On each source branch (`develop`, or `main` for the two tool repositories), require a pull request and strict **Build & Validate** status
 check from GitHub Actions, dismiss stale reviews when the branch changes, prohibit force
 pushes and branch deletion, and enforce the rules for administrators. Protect existing
 default branches according to the team's policy. Reserve `chore/component-lock-sync`
@@ -194,10 +203,10 @@ for the writer App; automation uses a lease only on that branch and never merges
 
 ### Activation and rollback
 
-1. Review and merge the two tool CI PRs into their protected develop branches. Wait for
-   their develop CI to succeed.
+1. Review and merge any tool CI PRs into the protected `main` branches of the two tool repositories.
+   Wait for their `main` CI to succeed.
 2. Review and merge the backend synchronization PR into develop. Its normal backend CI
-   runs the Azure verification gate; image build is deferred until both tool pins have develop CI evidence.
+   runs the Azure verification gate; image build is deferred until both tool pins have source-branch CI evidence.
 3. In Actions, run **Synchronize verified components** on develop with `dry_run=true`.
    This previews the real states without creating a branch or PR.
 4. After checking the GitHub App setup, set `ALSM_COMPONENT_SYNC_ENABLED=true`.
