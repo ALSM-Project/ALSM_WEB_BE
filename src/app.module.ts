@@ -195,6 +195,10 @@ import {
   ConversionJobSchema,
 } from './modules/conversions/infrastructure/conversion-job.schema';
 import {
+  AiRemediationRun,
+  AiRemediationRunSchema,
+} from './modules/conversions/infrastructure/ai-remediation-run.schema';
+import {
   FieldMapping,
   FieldMappingSchema,
 } from './modules/conversions/infrastructure/field-mapping.schema';
@@ -547,6 +551,7 @@ import {
       { name: Team.name, schema: TeamSchema },
       { name: TeamJobAssignment.name, schema: TeamJobAssignmentSchema },
       { name: ConversionJob.name, schema: ConversionJobSchema },
+      { name: AiRemediationRun.name, schema: AiRemediationRunSchema },
       { name: Subscription.name, schema: SubscriptionSchema },
       { name: Invoice.name, schema: InvoiceSchema },
       { name: Payment.name, schema: PaymentSchema },

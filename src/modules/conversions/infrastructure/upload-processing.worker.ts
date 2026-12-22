@@ -24,6 +24,7 @@ export class UploadProcessingWorker
   private queue?: Queue<UploadProcessingPayload>;
   private worker?: Worker<UploadProcessingPayload>;
   private recoveryTimer?: NodeJS.Timeout;
+  private readonly activeByOrg = new Map<string, number>();
 
   constructor(
     private readonly config: ConfigService,
@@ -93,11 +94,14 @@ export class UploadProcessingWorker
           setTimeout(() => reject(new Error('Redis ready timeout')), 3000),
         ),
       ]);
+      const activeForOrg = this.activeByOrg.get(organizationId) ?? 0;
+      const priority = 1 + activeForOrg * 10;
       await this.queue.add(
         'finalize-upload-session',
         { sessionId, projectId, organizationId, userId },
         {
           jobId: `upload-finalize-${sessionId}`,
+          priority,
           attempts: 3,
           backoff: { type: 'exponential', delay: 1000 },
           removeOnComplete: 500,
@@ -120,12 +124,19 @@ export class UploadProcessingWorker
     if (!sessionId || !projectId || !organizationId || !userId) {
       throw new UnrecoverableError('Invalid upload processing job payload');
     }
-    await this.getSessionsService().runCobolDependencyAnalysis(
-      sessionId,
-      projectId,
-      organizationId,
-      userId,
-    );
+    this.activeByOrg.set(organizationId, (this.activeByOrg.get(organizationId) ?? 0) + 1);
+    try {
+      await this.getSessionsService().processSessionBackground(
+        sessionId,
+        projectId,
+        organizationId,
+        userId,
+      );
+    } finally {
+      const next = (this.activeByOrg.get(organizationId) ?? 1) - 1;
+      if (next <= 0) this.activeByOrg.delete(organizationId);
+      else this.activeByOrg.set(organizationId, next);
+    }
   }
 
   private async reconcileStaleSessions(): Promise<void> {
@@ -133,12 +144,20 @@ export class UploadProcessingWorker
     const staleBefore = new Date(Date.now() - 45000);
     const stale = await sessions.listStaleProcessingSessions(staleBefore);
     for (const session of stale) {
-      await sessions.runCobolDependencyAnalysis(
+      const enqueued = await this.enqueueFinalize(
         session.sessionId,
         session.projectId.toString(),
         session.organizationId.toString(),
         session.createdBy.toString(),
       );
+      if (!enqueued) {
+        await sessions.processSessionBackground(
+          session.sessionId,
+          session.projectId.toString(),
+          session.organizationId.toString(),
+          session.createdBy.toString(),
+        );
+      }
     }
   }
 

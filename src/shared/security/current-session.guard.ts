@@ -6,8 +6,10 @@ import { RequestWithContext } from '../logging/request-id.middleware';
 export class CurrentSessionGuard implements CanActivate {
   constructor(private readonly assurance: RequireCurrentSessionService) {}
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const actor = context.switchToHttp().getRequest<RequestWithContext>().user;
+    const request = context.switchToHttp().getRequest<RequestWithContext & { __currentSessionVerified?: boolean }>();
+    const actor = request.user;
     if (!actor) throw new UnauthorizedException();
+    if (request.__currentSessionVerified) return true;
     await this.assurance.execute(actor.userId, actor.sessionId, actor.sessionVersion);
     return true;
   }

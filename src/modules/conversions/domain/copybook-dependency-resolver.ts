@@ -55,11 +55,24 @@ function stripComments(source: string): string {
 
 export function extractCopyStatements(source: string): { copyName: string; lineNumber: number }[] {
   const cleaned = stripComments(source);
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < cleaned.length; i += 1) {
+    if (cleaned.charCodeAt(i) === 10) lineStarts.push(i + 1);
+  }
+  const findLine = (idx: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lineStarts[mid] <= idx) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return hi + 1;
+  };
   const results: { copyName: string; lineNumber: number }[] = [];
   for (const match of cleaned.matchAll(COPY_STATEMENT_RE)) {
     const copyName = match[1];
-    const lineNumber = cleaned.slice(0, match.index).split('\n').length;
-    results.push({ copyName, lineNumber });
+    results.push({ copyName, lineNumber: findLine(match.index ?? 0) });
   }
   return results;
 }

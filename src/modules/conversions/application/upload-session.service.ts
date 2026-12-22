@@ -1,6 +1,7 @@
 import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -21,6 +22,7 @@ import { ProjectService } from '../../projects/application/project.service';
 import { ConversionType } from '../../projects/domain/project.types';
 import { ScreenService } from '../../screens/application/screen.service';
 import { ScreenRecord } from '../../screens/domain/screen.types';
+import { mapFilesConcurrently } from '../../../shared/utils/map-files-concurrently';
 import { analyzeBundle } from '../domain/copybook-dependency-resolver';
 import { getConversionUploadLimits } from '../../../config/conversion-limits';
 import {
@@ -39,6 +41,20 @@ export interface CreateUploadSessionFileInput {
   sizeBytes: number;
 }
 
+export interface UploadSessionSummary {
+  totalFiles: number;
+  transferred: number;
+  queued: number;
+  processing: number;
+  ready: number;
+  failed: number;
+  cancelled: number;
+  transferCompleted: boolean;
+  processingCompleted: boolean;
+  transferPercent: number;
+  processingPercent: number;
+}
+
 export interface UploadSessionView {
   sessionId: string;
   maxFilesPerRequest: number;
@@ -46,6 +62,7 @@ export interface UploadSessionView {
   organizationId: string;
   conversionType: ConversionType;
   status: UploadSessionStatus;
+  summary: UploadSessionSummary;
   manifest: UploadSessionManifestEntry[];
   batches: Array<{
     batchId: string;
@@ -162,20 +179,98 @@ export class UploadSessionService {
     return this.toView(doc);
   }
 
+  async getActiveSession(
+    userId: string,
+    organizationHeader: string | undefined,
+    projectId: string,
+  ): Promise<UploadSessionView | null> {
+    const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
+    this.authorization.require(organization, userId, [
+      OrganizationRole.OWNER,
+      OrganizationRole.ADMIN,
+      OrganizationRole.MEMBER,
+    ]);
+    const activeDoc = await this.sessionModel
+      .findOne({
+        projectId: new Types.ObjectId(projectId),
+        organizationId: new Types.ObjectId(organization.id),
+        status: { $in: ['INITIATED', 'UPLOADING', 'PROCESSING'] },
+      })
+      .sort({ updatedAt: -1 })
+      .exec();
+    if (activeDoc) {
+      return this.toView(activeDoc);
+    }
+    const recentThreshold = new Date(Date.now() - 10 * 60 * 1000);
+    const recentDoc = await this.sessionModel
+      .findOne({
+        projectId: new Types.ObjectId(projectId),
+        organizationId: new Types.ObjectId(organization.id),
+        status: { $in: ['FINALIZED', 'PARTIAL_FAILED'] },
+        updatedAt: { $gte: recentThreshold },
+      })
+      .sort({ updatedAt: -1 })
+      .exec();
+    return recentDoc ? this.toView(recentDoc) : null;
+  }
+
   async findBatchResponse<T>(
     sessionId: string,
     projectId: string,
     idempotencyKey: string,
   ): Promise<T | null> {
     const doc = await this.sessionModel
-      .findOne({
-        sessionId,
-        projectId: new Types.ObjectId(projectId),
-        'batches.idempotencyKey': idempotencyKey,
-      })
+      .findOne(
+        {
+          sessionId,
+          projectId: new Types.ObjectId(projectId),
+          'batches.idempotencyKey': idempotencyKey,
+        },
+        { batches: { $elemMatch: { idempotencyKey } } },
+      )
+      .lean()
       .exec();
-    const matched = doc?.batches.find((b) => b.idempotencyKey === idempotencyKey && b.status === 'COMPLETED');
-    return matched?.responseSnapshot ? (matched.responseSnapshot as T) : null;
+    const matched = doc?.batches?.[0];
+    if (!matched || matched.status !== 'COMPLETED') return null;
+    return matched.responseSnapshot ? (matched.responseSnapshot as T) : null;
+  }
+
+  private async updateSessionWithCas(
+    filter: Record<string, unknown>,
+    mutator: (doc: UploadSessionDocument) => Record<string, unknown> | null,
+    maxRetries = 6,
+  ): Promise<UploadSessionDocument | null> {
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      const doc = await this.sessionModel.findOne(filter).exec();
+      if (!doc) return null;
+
+      const patch = mutator(doc);
+      if (patch === null) return doc;
+
+      const expectedVersion = typeof doc.__v === 'number' ? doc.__v : 0;
+      const updated = await this.sessionModel
+        .findOneAndUpdate(
+          { _id: doc._id, __v: expectedVersion },
+          {
+            ...patch,
+            $inc: { __v: 1 },
+          },
+          { new: true },
+        )
+        .exec();
+
+      if (updated) return updated;
+
+      if (attempt < maxRetries - 1) {
+        const delayMs = 10 * (attempt + 1) + Math.floor(Math.random() * 15);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+
+    throw new ConflictException({
+      code: 'UPLOAD_SESSION_CONCURRENCY_CONFLICT',
+      message: 'Upload session was modified concurrently; please retry.',
+    });
   }
 
   async recordBatchSuccess(
@@ -185,36 +280,128 @@ export class UploadSessionService {
     screenIdByName: Map<string, string>,
     fileStatus: UploadSessionFileStatus = 'UPLOADED',
   ): Promise<void> {
-    const doc = await this.sessionModel
-      .findOne({ sessionId, projectId: new Types.ObjectId(projectId) })
-      .exec();
-    if (!doc) return;
+    const projectObjId = new Types.ObjectId(projectId);
 
-    const alreadyRecorded = doc.batches.some((b) => b.idempotencyKey === batch.idempotencyKey);
-    if (!alreadyRecorded) {
-      doc.batches.push(batch);
+    // Fast-path atomic partial update for deferred async batches (no screenId mapping needed yet):
+    // avoids downloading or rewriting the full 1,000-entry manifest and eliminates CAS contention
+    // across concurrent batches.
+    if (screenIdByName.size === 0 && batch.fileNames.length > 0) {
+      const atomicRes = await this.sessionModel
+        .updateOne(
+          {
+            sessionId,
+            projectId: projectObjId,
+            status: { $ne: 'CANCELLED' },
+            'batches.idempotencyKey': { $ne: batch.idempotencyKey },
+          },
+          {
+            $push: { batches: batch },
+            $set: {
+              'manifest.$[item].status': fileStatus,
+              'manifest.$[item].batchId': batch.batchId,
+            },
+            $unset: {
+              'manifest.$[item].errorCode': '',
+              'manifest.$[item].errorMessage': '',
+            },
+            $inc: { __v: 1 },
+          },
+          {
+            arrayFilters: [
+              {
+                'item.fileName': { $in: batch.fileNames },
+                'item.status': { $nin: ['COMPLETED', 'PROCESSING'] },
+              },
+            ],
+          },
+        )
+        .exec();
+
+      if (atomicRes.matchedCount > 0) {
+        await this.sessionModel
+          .updateOne(
+            { sessionId, projectId: projectObjId, status: 'INITIATED' },
+            { $set: { status: 'UPLOADING' }, $inc: { __v: 1 } },
+          )
+          .exec();
+        return;
+      }
+
+      const state = await this.sessionModel
+        .findOne(
+          { sessionId, projectId: projectObjId },
+          { status: 1, batches: { $elemMatch: { idempotencyKey: batch.idempotencyKey } } },
+        )
+        .lean()
+        .exec();
+      if (!state) return;
+      if (state.status === 'CANCELLED') {
+        throw new ConflictException({
+          code: 'UPLOAD_SESSION_CANCELLED',
+          message: 'Cannot record batch on a cancelled upload session',
+        });
+      }
+      if (state.batches && state.batches.length > 0) {
+        return;
+      }
     }
 
     const batchNames = new Set(batch.fileNames.map((n) => n.toLowerCase()));
-    doc.manifest = doc.manifest.map((entry) => {
-      const lower = entry.fileName.toLowerCase();
-      if (!batchNames.has(lower)) return entry;
-      return {
-        ...entry,
-        status: fileStatus,
-        batchId: batch.batchId,
-        screenId: screenIdByName.get(lower) ?? entry.screenId,
-        errorCode: undefined,
-        errorMessage: undefined,
-      };
-    });
+    await this.updateSessionWithCas(
+      { sessionId, projectId: new Types.ObjectId(projectId) },
+      (doc) => {
+        if (doc.status === 'CANCELLED') {
+          throw new ConflictException({
+            code: 'UPLOAD_SESSION_CANCELLED',
+            message: 'Cannot record batch on a cancelled upload session',
+          });
+        }
+        const alreadyRecorded = doc.batches.some((b) => b.idempotencyKey === batch.idempotencyKey);
+        let manifestChanged = false;
+        const nextManifest = doc.manifest.map((entry) => {
+          const lower = entry.fileName.toLowerCase();
+          if (!batchNames.has(lower)) return entry;
+          const nextScreenId = screenIdByName.get(lower) ?? entry.screenId;
+          // Preserve COMPLETED/PROCESSING if finalization already advanced this entry
+          const nextStatus =
+            entry.status === 'COMPLETED' || entry.status === 'PROCESSING'
+              ? entry.status
+              : fileStatus;
+          if (
+            entry.status === nextStatus &&
+            entry.batchId === batch.batchId &&
+            entry.screenId === nextScreenId &&
+            entry.errorCode === undefined &&
+            entry.errorMessage === undefined
+          ) {
+            return entry;
+          }
+          manifestChanged = true;
+          return {
+            ...entry,
+            status: nextStatus,
+            batchId: batch.batchId,
+            screenId: nextScreenId,
+            errorCode: undefined,
+            errorMessage: undefined,
+          };
+        });
 
-    if (doc.status === 'INITIATED') {
-      doc.status = 'UPLOADING';
-    }
-    doc.markModified('manifest');
-    doc.markModified('batches');
-    await doc.save();
+        const nextStatus = doc.status === 'INITIATED' ? 'UPLOADING' : doc.status;
+        if (alreadyRecorded && !manifestChanged && nextStatus === doc.status) {
+          return null;
+        }
+
+        const nextBatches = alreadyRecorded ? doc.batches : [...doc.batches, batch];
+        return {
+          $set: {
+            batches: nextBatches,
+            manifest: nextManifest,
+            ...(nextStatus !== doc.status ? { status: nextStatus } : {}),
+          },
+        };
+      },
+    );
   }
 
   async recordBatchFailure(
@@ -226,26 +413,32 @@ export class UploadSessionService {
     errorMessage: string,
     status: 'UPLOAD_FAILED' | 'PARSE_FAILED' = 'UPLOAD_FAILED',
   ): Promise<void> {
-    const doc = await this.sessionModel
-      .findOne({ sessionId, projectId: new Types.ObjectId(projectId) })
-      .exec();
-    if (!doc) return;
-
     const failedNames = new Set(fileNames.map((n) => n.toLowerCase()));
-    doc.manifest = doc.manifest.map((entry) => {
-      if (!failedNames.has(entry.fileName.toLowerCase())) return entry;
-      return {
-        ...entry,
-        status,
-        batchId,
-        errorCode,
-        errorMessage,
-      };
-    });
-    doc.status = 'PARTIAL_FAILED';
-    doc.lastError = errorMessage;
-    doc.markModified('manifest');
-    await doc.save();
+    await this.updateSessionWithCas(
+      { sessionId, projectId: new Types.ObjectId(projectId) },
+      (doc) => {
+        if (doc.status === 'CANCELLED' || doc.status === 'FINALIZED') {
+          return null;
+        }
+        const nextManifest = doc.manifest.map((entry) => {
+          if (!failedNames.has(entry.fileName.toLowerCase())) return entry;
+          return {
+            ...entry,
+            status,
+            batchId,
+            errorCode,
+            errorMessage,
+          };
+        });
+        return {
+          $set: {
+            manifest: nextManifest,
+            status: 'PARTIAL_FAILED',
+            lastError: errorMessage,
+          },
+        };
+      },
+    );
   }
 
   async finalizeSession(
@@ -278,49 +471,194 @@ export class UploadSessionService {
       return this.toView(doc);
     }
 
-    if (doc.conversionType === ConversionType.COBOL_TO_JAVA) {
-      doc.status = 'PROCESSING';
-      doc.manifest = doc.manifest.map((entry) =>
-        entry.status === 'UPLOADED' ? { ...entry, status: 'PROCESSING' } : entry,
-      );
-      doc.markModified('manifest');
-      await doc.save();
-
-      let queuedInWorker = false;
-      if (this.dispatcher) {
-        try {
-          queuedInWorker = await this.dispatcher.enqueueFinalize(
-            sessionId,
-            projectId,
-            organization.id,
-            userId,
-          );
-        } catch (err) {
-          this.logger.warn(`Upload queue unavailable for session ${sessionId}, running bounded inline analysis: ${String(err)}`);
-          queuedInWorker = false;
-        }
-      }
-      if (!queuedInWorker) {
-        await this.runCobolDependencyAnalysis(sessionId, projectId, organization.id, userId);
-      }
-      const updated = await this.sessionModel.findOne({ sessionId }).exec();
-      return this.toView(updated ?? doc);
+    if (doc.manifest.some((entry) => entry.status === 'QUEUED')) {
+      throw new ConflictException({
+        code: 'UPLOAD_SESSION_INCOMPLETE',
+        message: 'Cannot finalize upload session while files are still queued',
+      });
     }
 
-    // BMS / DSPF requires no cross-file copybook dependency resolution
-    doc.manifest = doc.manifest.map((entry) =>
-      entry.status === 'UPLOADED' || entry.status === 'PROCESSING'
-        ? { ...entry, status: 'COMPLETED' }
-        : entry,
+    const processingDoc = await this.updateSessionWithCas(
+      {
+        sessionId,
+        projectId: new Types.ObjectId(projectId),
+        organizationId: new Types.ObjectId(organization.id),
+      },
+      (current) => {
+        if (current.status === 'FINALIZED' || current.status === 'CANCELLED') {
+          return null;
+        }
+        if (current.manifest.some((entry) => entry.status === 'QUEUED')) {
+          throw new ConflictException({
+            code: 'UPLOAD_SESSION_INCOMPLETE',
+            message: 'Cannot finalize upload session while files are still queued',
+          });
+        }
+        const nextManifest = current.manifest.map((entry) =>
+          entry.status === 'UPLOADED' ? { ...entry, status: 'PROCESSING' } : entry,
+        );
+        return {
+          $set: {
+            status: 'PROCESSING',
+            manifest: nextManifest,
+          },
+        };
+      },
     );
-    const hasFailed = doc.manifest.some(
-      (entry) => entry.status === 'UPLOAD_FAILED' || entry.status === 'PARSE_FAILED',
+    if (processingDoc && (processingDoc.status === 'FINALIZED' || processingDoc.status === 'CANCELLED')) {
+      return this.toView(processingDoc);
+    }
+
+    let queuedInWorker = false;
+    if (this.dispatcher) {
+      try {
+        queuedInWorker = await this.dispatcher.enqueueFinalize(
+          sessionId,
+          projectId,
+          organization.id,
+          userId,
+        );
+      } catch (err) {
+        this.logger.warn(`Upload queue unavailable for session ${sessionId}, running bounded inline processing: ${String(err)}`);
+        queuedInWorker = false;
+      }
+    }
+    if (queuedInWorker) {
+      return this.toView(processingDoc ?? doc);
+    }
+
+    await this.processSessionBackground(sessionId, projectId, organization.id, userId);
+    const updated = await this.sessionModel.findOne({ sessionId }).exec();
+    return this.toView(updated ?? processingDoc ?? doc);
+  }
+
+  async processSessionBackground(
+    sessionId: string,
+    projectId: string,
+    organizationId: string,
+    userId: string,
+  ): Promise<void> {
+    const doc = await this.sessionModel
+      .findOne({
+        sessionId,
+        projectId: new Types.ObjectId(projectId),
+        organizationId: new Types.ObjectId(organizationId),
+      })
+      .exec();
+    if (!doc || doc.status === 'CANCELLED' || doc.status === 'FINALIZED') {
+      return;
+    }
+
+    // 1. Upsert screen records in bounded chunks for all uploaded program files
+    const batchInputRefByFile = new Map<string, string>();
+    for (const b of doc.batches) {
+      if (b.status !== 'COMPLETED' || !b.inputReference) continue;
+      for (const fname of b.fileNames) {
+        batchInputRefByFile.set(fname.toLowerCase(), b.inputReference);
+      }
+    }
+
+    let existingScreens: ScreenRecord[] = [];
+    try {
+      existingScreens = await this.screenService.list(userId, organizationId, projectId);
+    } catch {
+      existingScreens = [];
+    }
+    const existingByName = new Map(existingScreens.map((s) => [s.name.toLowerCase(), s]));
+    const screenIdByName = new Map(existingScreens.map((s) => [s.name.toLowerCase(), s.id]));
+
+    const SCREEN_EXT_MAP: Record<string, string> = {
+      '.bms': 'BMS',
+      '.dspf': 'DSPF',
+      '.cob': 'COBOL',
+      '.cbl': 'COBOL',
+    };
+    const toUpsert: Array<{
+      organizationId: string;
+      projectId: string;
+      name: string;
+      sourceType: any;
+      inputReference: string;
+      sizeBytes: number;
+      createdBy: string;
+      uploadSessionId: string;
+    }> = [];
+
+    for (const entry of doc.manifest) {
+      if (entry.status === 'UPLOAD_FAILED' || entry.status === 'CANCELLED') continue;
+      const ext = path.extname(entry.fileName).toLowerCase();
+      const sourceType = SCREEN_EXT_MAP[ext];
+      if (!sourceType) continue;
+      if (existingByName.has(entry.fileName.toLowerCase())) continue;
+      const inputRef = batchInputRefByFile.get(entry.fileName.toLowerCase()) || `sources/${projectId}`;
+      toUpsert.push({
+        organizationId,
+        projectId,
+        name: entry.fileName,
+        sourceType,
+        inputReference: inputRef,
+        sizeBytes: entry.sizeBytes,
+        createdBy: userId,
+        uploadSessionId: sessionId,
+      });
+    }
+
+    const CHUNK_SIZE = 100;
+    for (let i = 0; i < toUpsert.length; i += CHUNK_SIZE) {
+      const chunk = toUpsert.slice(i, i + CHUNK_SIZE);
+      if (typeof this.screenService.bulkUpsertForUpload === 'function') {
+        const res = await this.screenService.bulkUpsertForUpload(chunk);
+        for (const sc of res.screens) {
+          screenIdByName.set(sc.name.toLowerCase(), sc.id);
+        }
+      } else {
+        for (const item of chunk) {
+          const sc = await this.screenService.create(item.organizationId, item.projectId, item.createdBy, {
+            name: item.name,
+            sourceType: item.sourceType,
+            inputReference: item.inputReference,
+            sizeBytes: item.sizeBytes,
+          });
+          screenIdByName.set(sc.name.toLowerCase(), sc.id);
+        }
+      }
+    }
+
+    // 2. For COBOL projects, run project-wide dependency analysis once after all batches arrived
+    if (doc.conversionType === ConversionType.COBOL_TO_JAVA) {
+      await this.runCobolDependencyAnalysis(sessionId, projectId, organizationId, userId, screenIdByName);
+      return;
+    }
+
+    // 3. For BMS/DSPF projects, finalize manifest and attach screenIds
+    await this.updateSessionWithCas(
+      {
+        sessionId,
+        projectId: new Types.ObjectId(projectId),
+        organizationId: new Types.ObjectId(organizationId),
+      },
+      (current) => {
+        if (current.status === 'CANCELLED') return null;
+        const nextManifest = current.manifest.map((entry) => {
+          const sid = screenIdByName.get(entry.fileName.toLowerCase()) ?? entry.screenId;
+          const nextStatus =
+            entry.status === 'UPLOADED' || entry.status === 'PROCESSING'
+              ? 'COMPLETED'
+              : entry.status;
+          return { ...entry, screenId: sid, status: nextStatus };
+        });
+        const hasFailed = nextManifest.some(
+          (entry) => entry.status === 'UPLOAD_FAILED' || entry.status === 'PARSE_FAILED',
+        );
+        return {
+          $set: {
+            manifest: nextManifest,
+            status: hasFailed ? 'PARTIAL_FAILED' : 'FINALIZED',
+            finalizedAt: new Date(),
+          },
+        };
+      },
     );
-    doc.status = hasFailed ? 'PARTIAL_FAILED' : 'FINALIZED';
-    doc.finalizedAt = new Date();
-    doc.markModified('manifest');
-    await doc.save();
-    return this.toView(doc);
   }
 
   async cancelSession(
@@ -335,29 +673,36 @@ export class UploadSessionService {
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
-    const doc = await this.sessionModel
-      .findOne({
+    const updated = await this.updateSessionWithCas(
+      {
         sessionId,
         projectId: new Types.ObjectId(projectId),
         organizationId: new Types.ObjectId(organization.id),
-      })
-      .exec();
-    if (!doc) {
+      },
+      (doc) => {
+        if (doc.status === 'CANCELLED' || doc.status === 'FINALIZED') {
+          return null;
+        }
+        const nextManifest = doc.manifest.map((entry) =>
+          entry.status === 'QUEUED' || entry.status === 'UPLOAD_FAILED'
+            ? { ...entry, status: 'CANCELLED' }
+            : entry,
+        );
+        return {
+          $set: {
+            manifest: nextManifest,
+            status: 'CANCELLED',
+          },
+        };
+      },
+    );
+    if (!updated) {
       throw new NotFoundException({
         code: 'UPLOAD_SESSION_NOT_FOUND',
         message: 'Upload session was not found',
       });
     }
-
-    doc.manifest = doc.manifest.map((entry) =>
-      entry.status === 'QUEUED' || entry.status === 'UPLOAD_FAILED'
-        ? { ...entry, status: 'CANCELLED' }
-        : entry,
-    );
-    doc.status = 'CANCELLED';
-    doc.markModified('manifest');
-    await doc.save();
-    return this.toView(doc);
+    return this.toView(updated);
   }
 
   /**
@@ -369,32 +714,40 @@ export class UploadSessionService {
     projectId: string,
     organizationId: string,
     userId: string,
+    screenIdByName?: Map<string, string>,
   ): Promise<void> {
-    const allProjectFiles: { name: string; content: string }[] = [];
+    const filePaths: Array<{ name: string; fullPath: string }> = [];
     const seenNames = new Set<string>();
     const projectSourcesDir = this.storage.resolvePath(`sources/${projectId}`);
-    if (fs.existsSync(projectSourcesDir)) {
-      const collectFiles = (dir: string) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const fullPath = path.join(dir, entry.name);
-          if (entry.isDirectory()) collectFiles(fullPath);
-          else if (entry.isFile()) {
-            const lower = entry.name.toLowerCase();
-            if (seenNames.has(lower)) continue;
-            try {
-              allProjectFiles.push({
-                name: entry.name,
-                content: fs.readFileSync(fullPath, 'utf8'),
-              });
-              seenNames.add(lower);
-            } catch {
-              // ignore unreadable
-            }
-          }
+    const collectPathsAsync = async (dir: string): Promise<void> => {
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await collectPathsAsync(fullPath);
+        } else if (entry.isFile()) {
+          const lower = entry.name.toLowerCase();
+          if (seenNames.has(lower)) continue;
+          seenNames.add(lower);
+          filePaths.push({ name: entry.name, fullPath });
         }
-      };
-      collectFiles(projectSourcesDir);
-    }
+      }
+    };
+    await collectPathsAsync(projectSourcesDir);
+
+    const readResults = await mapFilesConcurrently(filePaths, async ({ name, fullPath }) => {
+      try {
+        return { name, content: await fs.promises.readFile(fullPath, 'utf8') };
+      } catch {
+        return null;
+      }
+    });
+    const allProjectFiles = readResults.filter((r): r is { name: string; content: string } => r !== null);
 
     let allScreens: ScreenRecord[] = [];
     try {
@@ -431,21 +784,27 @@ export class UploadSessionService {
     }
 
     if (sessionId) {
-      const doc = await this.sessionModel.findOne({ sessionId }).exec();
-      if (doc) {
-        doc.manifest = doc.manifest.map((entry) =>
-          entry.status === 'UPLOADED' || entry.status === 'PROCESSING'
-            ? { ...entry, status: 'COMPLETED' }
-            : entry,
-        );
-        const hasFailed = doc.manifest.some(
+      await this.updateSessionWithCas({ sessionId }, (doc) => {
+        if (doc.status === 'CANCELLED') return null;
+        const nextManifest = doc.manifest.map((entry) => {
+          const sid = screenIdByName?.get(entry.fileName.toLowerCase()) ?? entry.screenId;
+          const nextStatus =
+            entry.status === 'UPLOADED' || entry.status === 'PROCESSING'
+              ? 'COMPLETED'
+              : entry.status;
+          return { ...entry, screenId: sid, status: nextStatus };
+        });
+        const hasFailed = nextManifest.some(
           (entry) => entry.status === 'UPLOAD_FAILED' || entry.status === 'PARSE_FAILED',
         );
-        doc.status = hasFailed ? 'PARTIAL_FAILED' : 'FINALIZED';
-        doc.finalizedAt = new Date();
-        doc.markModified('manifest');
-        await doc.save();
-      }
+        return {
+          $set: {
+            manifest: nextManifest,
+            status: hasFailed ? 'PARTIAL_FAILED' : 'FINALIZED',
+            finalizedAt: new Date(),
+          },
+        };
+      });
     }
   }
 
@@ -459,6 +818,45 @@ export class UploadSessionService {
       .exec();
   }
 
+  private computeSummary(manifest: UploadSessionManifestEntry[]): UploadSessionSummary {
+    const totalFiles = manifest.length;
+    let queued = 0;
+    let processing = 0;
+    let ready = 0;
+    let failed = 0;
+    let cancelled = 0;
+    let transferred = 0;
+    for (const entry of manifest) {
+      if (entry.status === 'QUEUED') queued++;
+      else if (entry.status === 'UPLOADED') transferred++;
+      else if (entry.status === 'PROCESSING') {
+        transferred++;
+        processing++;
+      } else if (entry.status === 'COMPLETED') {
+        transferred++;
+        ready++;
+      } else if (entry.status === 'UPLOAD_FAILED') failed++;
+      else if (entry.status === 'PARSE_FAILED') {
+        transferred++;
+        failed++;
+      } else if (entry.status === 'CANCELLED') cancelled++;
+    }
+    const effectiveTotal = Math.max(1, totalFiles);
+    return {
+      totalFiles,
+      transferred,
+      queued,
+      processing,
+      ready,
+      failed,
+      cancelled,
+      transferCompleted: totalFiles > 0 && queued === 0,
+      processingCompleted: totalFiles > 0 && queued === 0 && processing === 0 && transferred === ready + failed,
+      transferPercent: Math.min(100, Math.round((transferred / effectiveTotal) * 100)),
+      processingPercent: Math.min(100, Math.round(((ready + failed) / effectiveTotal) * 100)),
+    };
+  }
+
   private toView(doc: UploadSessionDocument): UploadSessionView {
     return {
       sessionId: doc.sessionId,
@@ -467,6 +865,7 @@ export class UploadSessionService {
       organizationId: doc.organizationId.toString(),
       conversionType: doc.conversionType,
       status: doc.status,
+      summary: this.computeSummary(doc.manifest),
       manifest: doc.manifest,
       batches: doc.batches.map((b) => ({
         batchId: b.batchId,

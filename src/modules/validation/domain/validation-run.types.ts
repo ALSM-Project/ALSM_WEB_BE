@@ -30,6 +30,9 @@ export interface ValidationRunRecord extends ValidationExecutionMetadata {
   selectedFileCount?: number;
   inputCharacterCount?: number;
   truncatedFileCount?: number;
+  coverageRatio?: number;
+  analyzedRangesCount?: number;
+  skippedRangesCount?: number;
   expectedFindingCount?: number;
   resultsPersistedAt?: Date;
   failureCode?: string;

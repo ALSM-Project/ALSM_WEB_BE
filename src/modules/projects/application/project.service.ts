@@ -80,22 +80,24 @@ export class ProjectService {
       businessRequirements: input.businessRequirements,
     });
 
-    await this.audit.append({
-      actorUserId: userId,
-      organizationId: organization.id,
-      action: isManaged ? 'MANAGED_PROJECT_SUBMITTED' : 'PROJECT_CREATED',
-      resourceType: 'PROJECT',
-      resourceId: project.id,
-      metadata: {
-        projectName: project.name,
-        conversionType: project.conversionType,
-        serviceType: project.serviceType || 'SELF_SERVICE',
-        status: project.status,
-      },
-    });
+    void this.audit
+      .append({
+        actorUserId: userId,
+        organizationId: organization.id,
+        action: isManaged ? 'MANAGED_PROJECT_SUBMITTED' : 'PROJECT_CREATED',
+        resourceType: 'PROJECT',
+        resourceId: project.id,
+        metadata: {
+          projectName: project.name,
+          conversionType: project.conversionType,
+          serviceType: project.serviceType || 'SELF_SERVICE',
+          status: project.status,
+        },
+      })
+      .catch(() => {});
 
     if (this.notifications) {
-      await this.notifications
+      void this.notifications
         .createForOrganizationMembers({
           organizationId: organization.id,
           roles: [OrganizationRole.OWNER, OrganizationRole.ADMIN],
@@ -159,8 +161,15 @@ export class ProjectService {
       workload.set(project.assignedTeamLeadId, (workload.get(project.assignedTeamLeadId) ?? 0) + 1);
     }
 
+    const isTeamLead = (emp: { role?: string; roles?: string[] }): boolean => {
+      const candidates = [emp.role, ...(Array.isArray(emp.roles) ? emp.roles : [])]
+        .filter((r): r is string => Boolean(r))
+        .map((r) => r.trim().toUpperCase().replace(/[\s-]+/g, '_'));
+      return candidates.some((r) => r === 'TEAM_LEAD');
+    };
+
     return internalStaff
-      .filter((emp) => emp.status === 'ACTIVE')
+      .filter((emp) => emp.status === 'ACTIVE' && isTeamLead(emp))
       .map((emp) => ({
         id: emp.userId,
         fullName: emp.fullName || emp.email,
@@ -461,15 +470,61 @@ export class ProjectService {
 
   private async enrichPartnerMetadata(
     items: ProjectRecord[],
+    preloadedOrg?: { id: string; name?: string; members?: Array<{ userId: string; role: OrganizationRole }> } | null,
   ): Promise<Array<ProjectRecord & { organizationName?: string; partnerContactEmail?: string }>> {
     if ((!this.organizations && !this.rbac) || items.length === 0) {
       return items;
     }
 
-    const [allUsers, orgsList] = await Promise.all([
-      this.rbac ? this.rbac.getAllUsers().catch(() => []) : Promise.resolve([]),
-      this.organizations?.findAll ? this.organizations.findAll().catch(() => []) : Promise.resolve([]),
-    ]);
+    const orgIds = Array.from(new Set(items.map((p) => p.organizationId).filter(Boolean)));
+    const initialOrgs: Array<{ id: string; name?: string; members?: Array<{ userId: string; role: OrganizationRole }> }> =
+      preloadedOrg ? [preloadedOrg] : [];
+    const missingOrgIds = orgIds.filter((id) => !initialOrgs.some((o) => o.id === id));
+
+    let fetchedOrgs: Array<{ id: string; name?: string; members?: Array<{ userId: string; role: OrganizationRole }> }> = [];
+    if (missingOrgIds.length > 0 && this.organizations) {
+      if (missingOrgIds.length <= 15) {
+        const res = await Promise.all(
+          missingOrgIds.map((id) => this.organizations!.findById(id).catch(() => null)),
+        );
+        fetchedOrgs = res.filter((o): o is NonNullable<typeof o> => Boolean(o));
+      } else if (this.organizations.findAll) {
+        fetchedOrgs = await this.organizations.findAll().catch(() => []);
+      }
+    }
+    const orgsList = [...initialOrgs, ...fetchedOrgs];
+    const orgById = new Map(orgsList.map((o) => [o.id, o]));
+
+    const userIds = new Set<string>();
+    for (const p of items) {
+      if (p.createdBy) userIds.add(p.createdBy);
+      const org = orgById.get(p.organizationId);
+      const ownerMember = org?.members?.find((m) => m.role === OrganizationRole.OWNER) ?? org?.members?.[0];
+      if (ownerMember?.userId) userIds.add(ownerMember.userId);
+    }
+
+    let allUsers: Array<{ id: string; email?: string }> = [];
+    if (userIds.size > 0 && this.rbac) {
+      if (userIds.size <= 15 && typeof this.rbac.getUserById === 'function') {
+        const users = await Promise.all(
+          Array.from(userIds).map((id) => this.rbac!.getUserById(id).catch(() => null)),
+        );
+        allUsers = users
+          .filter((u): u is NonNullable<typeof u> => Boolean(u))
+          .map((u) => ({ id: String((u as any).id ?? (u as any)._id), email: (u as any).email }));
+      } else {
+        allUsers = await this.rbac.getAllUsers().catch(() => []);
+      }
+    }
+
+    return this.attachPartnerMetadata(items, allUsers, orgsList);
+  }
+
+  private async attachPartnerMetadata(
+    items: ProjectRecord[],
+    allUsers: Array<{ id: string; email?: string }>,
+    orgsList: Array<{ id: string; name?: string; members?: Array<{ userId: string; role: OrganizationRole }> }>,
+  ): Promise<Array<ProjectRecord & { organizationName?: string; partnerContactEmail?: string }>> {
 
     const userEmailById = new Map<string, string>();
     for (const u of allUsers) {
@@ -477,25 +532,31 @@ export class ProjectService {
     }
 
     const orgById = new Map(orgsList.map((o) => [o.id, o]));
-
-    return Promise.all(
-      items.map(async (project) => {
-        let org = orgById.get(project.organizationId);
-        if (!org && this.organizations) {
-          org = (await this.organizations.findById(project.organizationId).catch(() => null)) ?? undefined;
-        }
-        const ownerMember = org?.members?.find((m) => m.role === OrganizationRole.OWNER) ?? org?.members?.[0];
-        const email =
-          (project.createdBy ? userEmailById.get(project.createdBy) : undefined) ||
-          (ownerMember ? userEmailById.get(ownerMember.userId) : undefined);
-
-        return {
-          ...project,
-          ...(org?.name ? { organizationName: org.name } : {}),
-          ...(email ? { partnerContactEmail: email } : {}),
-        };
-      }),
+    const missingOrgIds = Array.from(
+      new Set(items.map((p) => p.organizationId).filter((id) => id && !orgById.has(id))),
     );
+    if (missingOrgIds.length > 0 && this.organizations) {
+      const fetched = await Promise.all(
+        missingOrgIds.map((id) => this.organizations!.findById(id).catch(() => null)),
+      );
+      fetched.forEach((org) => {
+        if (org?.id) orgById.set(org.id, org);
+      });
+    }
+
+    return items.map((project) => {
+      const org = orgById.get(project.organizationId);
+      const ownerMember = org?.members?.find((m) => m.role === OrganizationRole.OWNER) ?? org?.members?.[0];
+      const email =
+        (project.createdBy ? userEmailById.get(project.createdBy) : undefined) ||
+        (ownerMember ? userEmailById.get(ownerMember.userId) : undefined);
+
+      return {
+        ...project,
+        ...(org?.name ? { organizationName: org.name } : {}),
+        ...(email ? { partnerContactEmail: email } : {}),
+      };
+    });
   }
 
   async list(
@@ -504,7 +565,12 @@ export class ProjectService {
     isPlatformAdmin = false,
   ): Promise<ProjectRecord[]> {
     if (isPlatformAdmin && !organizationHeader?.trim()) {
-      return this.enrichPartnerMetadata(await this.projects.findAll());
+      const [items, allUsers, orgsList] = await Promise.all([
+        this.projects.findAll(),
+        this.rbac ? this.rbac.getAllUsers().catch(() => []) : Promise.resolve([]),
+        this.organizations?.findAll ? this.organizations.findAll().catch(() => []) : Promise.resolve([]),
+      ]);
+      return this.attachPartnerMetadata(items, allUsers, orgsList);
     }
     const isInternal =
       typeof this.organizationContext?.isInternalOrAdmin === 'function'
@@ -513,24 +579,22 @@ export class ProjectService {
     if (isInternal && !organizationHeader?.trim()) {
       return this.enrichPartnerMetadata(await this.projects.findAll());
     }
-    const organization = await this.organizationContext.resolve(userId, organizationHeader).catch(() => null);
+    const [organization, createdByMe, staffAllocated, leadAllocated] = await Promise.all([
+      this.organizationContext.resolve(userId, organizationHeader).catch(() => null),
+      this.projects.findByCreatedBy ? this.projects.findByCreatedBy(userId) : Promise.resolve([]),
+      this.projects.findByAssignedStaff(userId),
+      this.projects.findByAssignedTeamLead ? this.projects.findByAssignedTeamLead(userId) : Promise.resolve([]),
+    ]);
     const own = organization ? await this.projects.findAll(organization.id) : [];
-    const createdByMe = this.projects.findByCreatedBy
-      ? ((await this.projects.findByCreatedBy(userId)) ?? [])
-      : [];
-    const staffAllocated = (await this.projects.findByAssignedStaff(userId)) ?? [];
-    const leadAllocated = this.projects.findByAssignedTeamLead
-      ? ((await this.projects.findByAssignedTeamLead(userId)) ?? [])
-      : [];
     const known = new Set(own.map((p) => p.id));
     const result = [...own];
-    for (const p of [...createdByMe, ...staffAllocated, ...leadAllocated]) {
+    for (const p of [...(createdByMe ?? []), ...(staffAllocated ?? []), ...(leadAllocated ?? [])]) {
       if (!known.has(p.id)) {
         known.add(p.id);
         result.push(p);
       }
     }
-    return this.enrichPartnerMetadata(result);
+    return this.enrichPartnerMetadata(result, organization);
   }
 
   async get(
@@ -553,7 +617,7 @@ export class ProjectService {
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, id);
     const project = await this.requireProject(id, organization.id);
-    const [enriched] = await this.enrichPartnerMetadata([project]);
+    const [enriched] = await this.enrichPartnerMetadata([project], organization);
     return enriched;
   }
 

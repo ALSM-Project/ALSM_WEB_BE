@@ -58,7 +58,7 @@ export class MongoPartnerRepository implements PartnerRepository {
       const pattern = new RegExp(escapeRegex(search), 'i');
       query.$or = [{ name: pattern }, { contactEmail: pattern }, { primaryDomain: pattern }];
     }
-    const docs = await this.model.find(query).sort({ createdAt: -1 }).exec();
+    const docs = await this.model.find(query).sort({ createdAt: -1, _id: -1 }).exec();
     return docs.map((doc) => this.map(doc));
   }
 

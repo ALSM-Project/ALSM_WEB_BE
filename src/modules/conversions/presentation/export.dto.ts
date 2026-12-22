@@ -53,6 +53,11 @@ export class ExportConfigurationDto {
   @IsBoolean()
   includeMigratedData?: boolean;
 
+  @ApiProperty({ example: false, required: false })
+  @IsOptional()
+  @IsBoolean()
+  includeFileContent?: boolean;
+
   @ApiProperty({ example: ['scr-login', 'scr-dashboard'], type: [String] })
   @IsArray()
   @IsString({ each: true })

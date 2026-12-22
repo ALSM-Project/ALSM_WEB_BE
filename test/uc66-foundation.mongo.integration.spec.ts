@@ -42,6 +42,7 @@ import {
 import { MongoSupportContextUnitOfWork } from '../src/modules/support/infrastructure/mongo-support-context.unit-of-work';
 import { ProjectsController } from '../src/modules/projects/presentation/projects.controller';
 import { ProjectService } from '../src/modules/projects/application/project.service';
+import { ProjectStaffAllocationService } from '../src/modules/projects/application/project-staff-allocation.service';
 import { PROJECT_REPOSITORY } from '../src/modules/projects/domain/project.types';
 import { SupportFoundationModule } from '../src/modules/support/support-foundation.module';
 import {
@@ -195,6 +196,7 @@ owned('UC66-01/02 isolated HTTP module with real owned Mongo transactions', () =
       controllers: [ProjectsController],
       providers: [
         ProjectService,
+        { provide: ProjectStaffAllocationService, useValue: {} },
         OrganizationAuthorizationService,
         { provide: PROJECT_REPOSITORY, useValue: projectWrites },
         {

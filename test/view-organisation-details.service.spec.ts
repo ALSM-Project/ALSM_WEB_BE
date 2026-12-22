@@ -125,10 +125,14 @@ describe('[UC-72] View Organisation Details Service', () => {
     mockJobModel.countDocuments.mockResolvedValue(5);
 
     mockUserModel.find.mockReturnValue({
+      select: jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue([mockUserDoc]),
+      }),
       exec: jest.fn().mockResolvedValue([mockUserDoc]),
     });
 
     mockProjectModel.find.mockReturnValue({
+      select: jest.fn().mockReturnThis(),
       sort: jest.fn().mockReturnValue({
         limit: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue(mockProjectDocs),

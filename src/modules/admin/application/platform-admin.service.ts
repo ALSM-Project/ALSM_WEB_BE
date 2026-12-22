@@ -46,7 +46,7 @@ import { EMAIL_PORT, EmailPort } from '../../auth/domain/email.port';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { CreateEngagementTypeDto } from '../presentation/dto/create-engagement-type.dto';
 import { UpdateEngagementTypeDto } from '../presentation/dto/update-engagement-type.dto';
-import { contractState, tenantFilter } from '../../crm/domain/contract-entitlement';
+import { CONTRACT_ENTITLEMENT_PROJECTION, contractState, tenantFilter } from '../../crm/domain/contract-entitlement';
 import {
   buildOffsetPaginatedResult,
   hasOffsetPaginationQuery,
@@ -181,18 +181,28 @@ export class PlatformAdminService {
     const org = await this.findOrgById(id.trim());
     const orgObjId = toValidObjectId(id);
 
-    const projectCount = await this.projectModel.countDocuments({
-      organizationId: { $in: [orgObjId, id] },
-      deletedAt: { $exists: false },
-    });
-
-    const jobCount = await this.jobModel.countDocuments({
-      organizationId: { $in: [orgObjId, id] },
-    });
-
-    // Populate member details
     const memberUserIds = (org.members || []).map((m: OrganizationMember) => m.userId);
-    const users = await this.userModel.find({ _id: { $in: memberUserIds } }).exec();
+    const [projectCount, jobCount, users, projects] = await Promise.all([
+      this.projectModel.countDocuments({
+        organizationId: { $in: [orgObjId, id] },
+        deletedAt: { $exists: false },
+      }),
+      this.jobModel.countDocuments({
+        organizationId: { $in: [orgObjId, id] },
+      }),
+      memberUserIds.length > 0
+        ? this.userModel.find({ _id: { $in: memberUserIds } }).select('fullName email isActive').exec()
+        : Promise.resolve([]),
+      this.projectModel
+        .find({
+          organizationId: { $in: [orgObjId, id] },
+          deletedAt: { $exists: false },
+        })
+        .select('name conversionType status isDemo createdAt')
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .exec(),
+    ]);
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));
 
     const populatedMembers = (org.members || []).map((m: OrganizationMember) => {
@@ -205,16 +215,6 @@ export class PlatformAdminService {
         isActive: u?.isActive ?? true,
       };
     });
-
-    // Populate projects list
-    const projects = await this.projectModel
-      .find({
-        organizationId: { $in: [orgObjId, id] },
-        deletedAt: { $exists: false },
-      })
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .exec();
 
     const populatedProjects = projects.map((p) => ({
       id: p.id || p._id.toString(),
@@ -623,17 +623,35 @@ export class PlatformAdminService {
         invoices = await this.invoiceModel.find({ status: { $in: ['PAID', 'Paid'] } }).lean().exec();
       }
 
-      // Also query active executed enterprise contracts
+      // Also query active executed enterprise contracts (exclude heavy Base64 media/clauses)
       let activeContracts: any[] = [];
       if (this.connection?.db) {
         activeContracts = await this.connection.db.collection('contracts')
-          .find({
-            $or: [
-              { status: { $in: ['ACTIVE', 'Active'] } },
-              { paymentStatus: { $in: ['Payment Verified', 'PAID', 'Paid'] } },
-              { activationStatus: 'COMPLETED' },
-            ]
-          })
+          .find(
+            {
+              $or: [
+                { status: { $in: ['ACTIVE', 'Active'] } },
+                { paymentStatus: { $in: ['Payment Verified', 'PAID', 'Paid'] } },
+                { activationStatus: 'COMPLETED' },
+              ],
+            },
+            {
+              projection: {
+                _id: 1,
+                contractNumber: 1,
+                status: 1,
+                paymentStatus: 1,
+                activationStatus: 1,
+                totalValue: 1,
+                'commercialTerms.totalValue': 1,
+                contractType: 1,
+                serviceMode: 1,
+                signedAt: 1,
+                effectiveDate: 1,
+                createdAt: 1,
+              },
+            },
+          )
           .toArray();
       }
 
@@ -1407,7 +1425,10 @@ export class PlatformAdminService {
 
     // Deleting the workspace of a live contract would leave the contract, invoices and users pointing nowhere.
     const contracts = this.connection?.db
-      ? await this.connection.db.collection('contracts').find(tenantFilter(org._id)).toArray()
+      ? await this.connection.db
+          .collection('contracts')
+          .find(tenantFilter(org._id), { projection: CONTRACT_ENTITLEMENT_PROJECTION })
+          .toArray()
       : [];
     const live = contracts.filter((contract) => !['TERMINATED', 'EXPIRED'].includes(contractState(contract)));
     if (live.length) {

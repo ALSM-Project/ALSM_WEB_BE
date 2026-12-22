@@ -112,12 +112,15 @@ export class GoogleCalendarService {
       guestsCanSeeOtherGuests: true,
     };
 
-    const response = await this.calendar.events.insert({
-      calendarId: this.calendarId,
-      conferenceDataVersion: 1, // required to generate Meet link
-      sendUpdates: 'all',
-      requestBody: event,
-    });
+    const response = await this.calendar.events.insert(
+      {
+        calendarId: this.calendarId,
+        conferenceDataVersion: 1, // required to generate Meet link
+        sendUpdates: 'all',
+        requestBody: event,
+      },
+      { timeout: 10_000 },
+    );
 
     const createdEvent = response.data;
     const meetLink = createdEvent.conferenceData?.entryPoints?.find(
@@ -172,12 +175,15 @@ export class GoogleCalendarService {
       requestBody.attendees = attendeeEmails.map((email) => ({ email, responseStatus: 'needsAction' as const }));
     }
 
-    const response = await this.calendar.events.patch({
-      calendarId: this.calendarId,
-      eventId: calendarEventId,
-      sendUpdates: 'all',
-      requestBody,
-    });
+    const response = await this.calendar.events.patch(
+      {
+        calendarId: this.calendarId,
+        eventId: calendarEventId,
+        sendUpdates: 'all',
+        requestBody,
+      },
+      { timeout: 10_000 },
+    );
 
     const updatedEvent = response.data;
     const meetLink =
@@ -200,11 +206,14 @@ export class GoogleCalendarService {
       return;
     }
     try {
-      await this.calendar.events.delete({
-        calendarId: this.calendarId,
-        eventId: calendarEventId,
-        sendUpdates: 'all',
-      });
+      await this.calendar.events.delete(
+        {
+          calendarId: this.calendarId,
+          eventId: calendarEventId,
+          sendUpdates: 'all',
+        },
+        { timeout: 10_000 },
+      );
       this.logger.log(`Google Calendar event deleted: ${calendarEventId}`);
     } catch (err) {
       this.logger.warn(`Failed to delete Google Calendar event ${calendarEventId}: ${(err as Error).message}`);

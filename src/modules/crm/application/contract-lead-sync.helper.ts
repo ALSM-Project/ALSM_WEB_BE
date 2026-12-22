@@ -345,14 +345,34 @@ export async function syncUnsyncedSignedContracts(db: DbWithCollections | null |
   if (!db || typeof db.collection !== 'function') return;
 
   const contractsCol = db.collection('contracts');
-  const cursor = contractsCol.find({
-    $or: [
-      { 'signingProcess.customerSigningStatus': 'SIGNED' },
-      { status: { $in: ['SIGNED', 'Signed', 'ACTIVE', 'Active'] } },
-      { lifecycleStatus: { $in: ['COMPLETED', 'CUSTOMER_SIGNED'] } },
-    ],
-    crmLeadSyncedAt: { $exists: false },
-  });
+  const cursor = contractsCol.find(
+    {
+      $or: [
+        { 'signingProcess.customerSigningStatus': 'SIGNED' },
+        { status: { $in: ['SIGNED', 'Signed', 'ACTIVE', 'Active'] } },
+        { lifecycleStatus: { $in: ['COMPLETED', 'CUSTOMER_SIGNED'] } },
+      ],
+      crmLeadSyncedAt: { $exists: false },
+    },
+    {
+      projection: {
+        'parties.provider.signatureImageUrl': 0,
+        'parties.provider.signatureImage': 0,
+        'parties.provider.companySealUrl': 0,
+        'parties.provider.officialSealImage': 0,
+        'signingProcess.alsmSignatureImage': 0,
+        'signingProcess.alsmOfficialSealImage': 0,
+        'signingProcess.alsmSigner.signatureImageUrl': 0,
+        'signingProcess.alsmSigner.signatureImage': 0,
+        'signingProcess.alsmSigner.companySealUrl': 0,
+        'signingProcess.alsmSigner.officialSealImage': 0,
+        clauses: 0,
+        auditTrail: 0,
+        milestones: 0,
+        paymentSchedule: 0,
+      },
+    },
+  );
 
   const unsyncedContracts =
     cursor && typeof cursor.sort === 'function'

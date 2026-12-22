@@ -28,7 +28,7 @@ export class MongoInvoiceRepository implements IInvoiceRepository {
     if (!userId || !Types.ObjectId.isValid(userId)) return [];
     const docs = await this.model
       .find({ userId: new Types.ObjectId(userId) })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(limit)
       .exec();
 
@@ -39,7 +39,7 @@ export class MongoInvoiceRepository implements IInvoiceRepository {
     if (!organizationId || !Types.ObjectId.isValid(organizationId)) return [];
     const docs = await this.model
       .find({ organizationId: new Types.ObjectId(organizationId) })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(limit)
       .exec();
 

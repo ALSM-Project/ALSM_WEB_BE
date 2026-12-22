@@ -6,7 +6,12 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
+import {
+  buildOffsetPaginatedResult,
+  normalizeOffsetPagination,
+} from '../../../shared/pagination/offset-pagination';
 import { InjectModel } from '@nestjs/mongoose';
 import { FilterQuery, Model, Types } from 'mongoose';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -71,7 +76,7 @@ import { NotificationsService } from '../../notifications/notifications.service'
 import { countConvertedUnits, usagePeriodStart } from '../../billing/infrastructure/persistence/converted-units';
 
 @Injectable()
-export class SalesCrmService {
+export class SalesCrmService implements OnModuleInit {
   private readonly logger = new Logger(SalesCrmService.name);
 
   constructor(
@@ -86,34 +91,80 @@ export class SalesCrmService {
     @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
 
-  private async syncSignedContractsIfAvailable(): Promise<void> {
-    try {
-      const db = (this.leadModel as any)?.db;
-      if (db && typeof db.collection === 'function') {
-        await syncUnsyncedSignedContracts(db);
-      }
-    } catch (err) {
-      this.logger.warn(`Failed to reconcile signed enterprise contracts to CRM leads: ${String(err)}`);
-    }
+  onModuleInit(): void {
+    const timer = setTimeout(() => {
+      void this.syncSignedContractsIfAvailable();
+    }, 3000);
+    if (typeof timer.unref === 'function') timer.unref();
   }
 
-  private async reconcileLeadPaymentFromContract(lead: LeadDocument): Promise<void> {
+  private lastSignedContractSyncAt = 0;
+  private signedContractSyncInFlight: Promise<void> | null = null;
+
+  private async syncSignedContractsIfAvailable(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastSignedContractSyncAt < 30_000) return;
+    if (this.signedContractSyncInFlight) return this.signedContractSyncInFlight;
+
+    this.signedContractSyncInFlight = (async () => {
+      try {
+        const db = (this.leadModel as any)?.db;
+        if (db && typeof db.collection === 'function') {
+          await syncUnsyncedSignedContracts(db);
+          this.lastSignedContractSyncAt = Date.now();
+        }
+      } catch (err) {
+        this.logger.warn(`Failed to reconcile signed enterprise contracts to CRM leads: ${String(err)}`);
+      } finally {
+        this.signedContractSyncInFlight = null;
+      }
+    })();
+
+    return this.signedContractSyncInFlight;
+  }
+
+  private async reconcileLeadPaymentFromContract(lead: LeadDocument): Promise<boolean> {
     const db = (this.leadModel as any)?.db;
-    if (!db || typeof db.collection !== 'function') return;
+    if (!db || typeof db.collection !== 'function') return false;
     const leadId = String(lead._id);
     const contractId = Types.ObjectId.isValid(leadId) ? new Types.ObjectId(leadId) : leadId;
     const contract = await db.collection('contracts').findOne(
       { leadId: { $in: [leadId, contractId] } },
-      { sort: { updatedAt: -1 } },
+      {
+        sort: { updatedAt: -1 },
+        projection: {
+          _id: 1,
+          contractNumber: 1,
+          paymentStatus: 1,
+          status: 1,
+          activationStatus: 1,
+          updatedAt: 1,
+        },
+      },
     );
-    if (!contract) return;
+    if (!contract) return false;
 
-    const invoice = await db.collection('invoices').findOne({
-      $or: [
-        { contractId: String(contract._id) },
-        ...(contract.contractNumber ? [{ contractNumber: contract.contractNumber }] : []),
-      ],
-    }, { sort: { updatedAt: -1 } });
+    const invoice = await db.collection('invoices').findOne(
+      {
+        $or: [
+          { contractId: String(contract._id) },
+          ...(contract.contractNumber ? [{ contractNumber: contract.contractNumber }] : []),
+        ],
+      },
+      {
+        sort: { updatedAt: -1 },
+        projection: {
+          _id: 1,
+          status: 1,
+          totalAmountVnd: 1,
+          amountVnd: 1,
+          amount: 1,
+          paidAt: 1,
+          customerSubmittedAt: 1,
+          transactionRef: 1,
+        },
+      },
+    );
     const invoiceStatus = String(invoice?.status || '').toUpperCase();
     const contractPaymentStatus = String(contract.paymentStatus || '').toUpperCase();
     const paymentStatus = invoiceStatus === 'PAID' || contractPaymentStatus === 'PAYMENT VERIFIED' ||
@@ -123,9 +174,13 @@ export class SalesCrmService {
         contract.status === 'Payment Verification'
         ? 'SUBMITTED'
         : undefined;
-    if (!paymentStatus) return;
+    if (!paymentStatus) return false;
 
     const amount = invoice?.totalAmountVnd ?? invoice?.amountVnd ?? invoice?.amount ?? lead.payment?.amount ?? 0;
+    if (lead.payment?.status === paymentStatus && lead.payment?.amount === amount) {
+      return false;
+    }
+
     await this.leadModel.updateOne({ _id: lead._id }, {
       $set: {
         'payment.required': true,
@@ -137,14 +192,13 @@ export class SalesCrmService {
         ...(invoice?.transactionRef ? { 'payment.transactionRef': invoice.transactionRef } : {}),
       },
     }).exec();
+    return true;
   }
 
-  async listLeads(
+  private buildLeadsFilter(
     organizationId?: string,
     query?: { stage?: string; search?: string },
-  ) {
-    await this.syncSignedContractsIfAvailable();
-
+  ): FilterQuery<LeadDocument> {
     const clauses: FilterQuery<LeadDocument>[] = [];
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
       clauses.push({
@@ -173,14 +227,95 @@ export class SalesCrmService {
         ],
       } as FilterQuery<LeadDocument>);
     }
+    return clauses.length > 0 ? { $and: clauses } : {};
+  }
 
-    const filter: FilterQuery<LeadDocument> = clauses.length > 0 ? { $and: clauses } : {};
+  private readonly leadListProjection = {
+    title: 1,
+    contactName: 1,
+    company: 1,
+    companyName: 1,
+    contactEmail: 1,
+    phone: 1,
+    source: 1,
+    stage: 1,
+    status: 1,
+    score: 1,
+    lastContactAt: 1,
+    lastContactedAt: 1,
+    assignedTo: 1,
+    assignedToName: 1,
+    priority: 1,
+    dealValue: 1,
+    estimatedValue: 1,
+    convertedAt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+    organizationId: 1,
+    'interactions.createdAt': 1,
+    'demos.createdAt': 1,
+    'demos.scheduledAt': 1,
+    'quotes.createdAt': 1,
+    'contracts.createdAt': 1,
+  };
+
+  async listLeads(
+    organizationId?: string,
+    query?: { stage?: string; search?: string },
+  ) {
+    // Reconcile in background without blocking the GET response
+    void this.syncSignedContractsIfAvailable();
+
+    const filter = this.buildLeadsFilter(organizationId, query);
     const docs = await this.leadModel
       .find(filter)
-      .sort({ createdAt: 1, _id: 1 })
+      .select(this.leadListProjection)
+      .sort({ createdAt: -1, _id: -1 })
+      .lean()
       .exec();
 
-    return docs.map((doc) => this.mapLead(doc));
+    return docs.map((doc) => this.mapLead(doc as LeadDocument));
+  }
+
+  async listLeadsPaginated(
+    organizationId: string | undefined,
+    query: {
+      stage?: string;
+      search?: string;
+      page?: string;
+      pageSize?: string;
+      sortBy?: string;
+      sortOrder?: string;
+    },
+  ) {
+    void this.syncSignedContractsIfAvailable();
+
+    const filter = this.buildLeadsFilter(organizationId, query);
+    const { page, pageSize, skip } = normalizeOffsetPagination(query, 10, 100);
+    const dir: 1 | -1 = query.sortOrder === 'asc' ? 1 : -1;
+    const sortSpec: Record<string, 1 | -1> =
+      query.sortBy === 'score'
+        ? { score: dir, _id: dir }
+        : { createdAt: dir, _id: dir };
+
+    const [docs, total] = await Promise.all([
+      this.leadModel
+        .find(filter)
+        .select(this.leadListProjection)
+        .sort(sortSpec)
+        .skip(skip)
+        .limit(pageSize)
+        .lean()
+        .exec(),
+      this.leadModel.countDocuments(filter).exec(),
+    ]);
+
+    return buildOffsetPaginatedResult(
+      docs.map((doc) => this.mapLead(doc as LeadDocument)),
+      total,
+      page,
+      pageSize,
+    );
   }
 
   async getSalesPipeline(query: SalesPipelineQuery = {}): Promise<SalesPipelineView> {
@@ -191,7 +326,7 @@ export class SalesCrmService {
       });
     }
 
-    await this.syncSignedContractsIfAvailable();
+    void this.syncSignedContractsIfAvailable();
 
     const clauses: FilterQuery<LeadDocument>[] = [];
     if (query.organizationId) {
@@ -237,7 +372,7 @@ export class SalesCrmService {
     const records = await this.leadModel
       .find(filter)
       .select('_id id company companyName title contactName source stage status score dealValue estimatedValue currency assignedTo assignedToUserId assignedToName assignments lastContactAt lastContactedAt createdAt updatedAt')
-      .sort({ createdAt: 1, _id: 1 })
+      .sort({ createdAt: -1, _id: -1 })
       .lean()
       .exec() as unknown as Array<Record<string, unknown>>;
 
@@ -320,17 +455,37 @@ export class SalesCrmService {
   }
 
   private async getOrganizationLegalProfile(doc: LeadDocument): Promise<Record<string, any> | null> {
+    if (!this.orgModel) return null;
     const orgId = doc.convertedOrganizationId || doc.organizationId;
-    if (!orgId || !this.orgModel || !Types.ObjectId.isValid(String(orgId))) {
-      return null;
-    }
     try {
-      const org = await this.orgModel
-        .findById(orgId)
-        .select('legalProfile')
-        .lean()
-        .exec();
-      return (org as any)?.legalProfile || null;
+      if (orgId && Types.ObjectId.isValid(String(orgId))) {
+        const org = await this.orgModel
+          .findById(orgId)
+          .select('type legalProfile')
+          .lean()
+          .exec();
+        const legal = (org as any)?.legalProfile;
+        if (legal && (org as any)?.type !== 'PLATFORM') {
+          return legal;
+        }
+      }
+      const email = doc.contactEmail?.toLowerCase().trim();
+      if (email && this.userModel) {
+        const customerUser = await this.userModel.findOne({ email }).select('_id organizationId').lean().exec();
+        const orClauses: Record<string, unknown>[] = [{ contactEmail: email }];
+        if (customerUser?._id) {
+          orClauses.push({ 'members.userId': customerUser._id }, { 'members.userId': customerUser._id.toString() });
+        }
+        const customerOrg = await this.orgModel
+          .findOne({ type: { $ne: 'PLATFORM' }, $or: orClauses })
+          .select('legalProfile')
+          .lean()
+          .exec();
+        if ((customerOrg as any)?.legalProfile) {
+          return (customerOrg as any).legalProfile;
+        }
+      }
+      return null;
     } catch {
       return null;
     }
@@ -338,13 +493,16 @@ export class SalesCrmService {
 
   async getLead(id: string) {
     let doc = await this.findLeadById(id);
-    try {
-      await this.reconcileLeadPaymentFromContract(doc);
+    const [updated, orgLegal] = await Promise.all([
+      this.reconcileLeadPaymentFromContract(doc).catch((err) => {
+        this.logger.warn(`Failed to reconcile lead payment from its contract: ${String(err)}`);
+        return false;
+      }),
+      this.getOrganizationLegalProfile(doc),
+    ]);
+    if (updated) {
       doc = await this.findLeadById(id);
-    } catch (err) {
-      this.logger.warn(`Failed to reconcile lead payment from its contract: ${String(err)}`);
     }
-    const orgLegal = await this.getOrganizationLegalProfile(doc);
     return this.mapLead(doc, orgLegal);
   }
 
@@ -904,7 +1062,11 @@ export class SalesCrmService {
 
   async getSalesReports(organizationId?: string, period: SalesReportPeriod = 'ALL') {
     const filter = this.buildSalesReportFilter(organizationId, period);
-    const leads = await this.leadModel.find(filter).exec();
+    const leads = await this.leadModel
+      .find(filter)
+      .select('stage source dealValue estimatedValue assignedToName assignedTo createdAt convertedAt')
+      .lean()
+      .exec();
     const totalLeads = leads.length;
     const wonLeadRecords = leads.filter((l) => l.stage === 'WON');
     const wonLeads = wonLeadRecords.length;
@@ -952,7 +1114,7 @@ export class SalesCrmService {
       .sort((a, b) => new Date((b as any).updatedAt || b.createdAt || 0).getTime() - new Date((a as any).updatedAt || a.createdAt || 0).getTime())
       .slice(0, 5)
       .map((lead) => ({
-        id: String((lead as any)._id ?? lead.id ?? ''),
+        id: String((lead as any)._id ?? (lead as any).id ?? ''),
         company: lead.company || 'Enterprise Client',
         repName: lead.assignedToName || 'Sales Team',
         dealValue: this.computeLeadContractRevenue(lead),
@@ -982,7 +1144,7 @@ export class SalesCrmService {
 
   async exportSalesReportsCsv(organizationId?: string, period: SalesReportPeriod = 'ALL') {
     const filter = this.buildSalesReportFilter(organizationId, period);
-    const leads = await this.leadModel.find(filter).sort({ createdAt: -1 }).exec();
+    const leads = await this.leadModel.find(filter).sort({ createdAt: -1, _id: -1 }).exec();
     const headers = 'ID,Company,Contact,Email,Phone,Source,Stage,Score,LastContactAt,Created\n';
     const rows = leads.map((l) => {
       const createdAtStr = l.createdAt ? new Date(l.createdAt).toISOString() : '';
@@ -1000,25 +1162,27 @@ export class SalesCrmService {
     const start = this.salesReportStart((filters?.dateRange as SalesReportPeriod) || 'ALL');
     if (start) filter.createdAt = { $gte: start };
 
-    const leads = await this.leadModel.find(filter).exec();
-
-    // Dynamically retrieve sales and administrative staff from userModel
-    let systemUsers: any[] = [];
-    try {
-      systemUsers = await this.userModel.find({}).select('_id fullName email roles isPlatformAdmin').exec();
-    } catch {
-      // fallback if userModel query fails
-    }
+    const [leads, systemUsers] = await Promise.all([
+      this.leadModel
+        .find(filter)
+        .select('assignedTo assignedToName assignedToUserId stage payment commercialTerms dealValue estimatedValue quotes contracts createdAt')
+        .lean()
+        .exec(),
+      this.userModel.find({}).select('_id fullName email roles isPlatformAdmin').lean().exec().catch(() => []),
+    ]);
 
     const repsMap = new Map<string, { id: string; name: string; email: string; region: string; avgResponse: number }>();
+    const seenRepIds = new Set<string>();
 
     // 1. Add all users who have an account in the platform
-    for (const u of systemUsers) {
+    for (const u of systemUsers as any[]) {
       const email = (u.email || '').trim().toLowerCase();
       if (!email) continue;
+      const repId = u._id.toString();
       const name = u.fullName || email.split('@')[0] || 'Sales Rep';
+      seenRepIds.add(repId);
       repsMap.set(email, {
-        id: u._id.toString(),
+        id: repId,
         name,
         email: u.email,
         region: 'North America',
@@ -1027,12 +1191,18 @@ export class SalesCrmService {
     }
 
     // 2. Discover any additional representatives assigned on actual leads
-    for (const l of leads) {
+    for (const l of leads as any[]) {
+      const assignedUserId = l.assignedToUserId ? l.assignedToUserId.toString() : undefined;
+      if (assignedUserId && seenRepIds.has(assignedUserId)) continue;
+
       const email = (l.assignedTo || '').trim().toLowerCase();
       const name = (l.assignedToName || l.assignedTo || '').trim();
       if (email && !repsMap.has(email)) {
+        const repId = assignedUserId || `rep-${name.toLowerCase().replace(/\s+/g, '-')}`;
+        if (seenRepIds.has(repId)) continue;
+        seenRepIds.add(repId);
         repsMap.set(email, {
-          id: l.assignedToUserId ? l.assignedToUserId.toString() : `rep-${name.toLowerCase().replace(/\s+/g, '-')}`,
+          id: repId,
           name: name || email.split('@')[0],
           email: l.assignedTo || email,
           region: 'APAC',
@@ -1041,8 +1211,11 @@ export class SalesCrmService {
       } else if (name && !email) {
         const key = name.toLowerCase();
         if (!repsMap.has(key)) {
+          const repId = assignedUserId || `rep-${key.replace(/\s+/g, '-')}`;
+          if (seenRepIds.has(repId)) continue;
+          seenRepIds.add(repId);
           repsMap.set(key, {
-            id: l.assignedToUserId ? l.assignedToUserId.toString() : `rep-${key.replace(/\s+/g, '-')}`,
+            id: repId,
             name,
             email: `${key.replace(/\s+/g, '.')}@alsm.io`,
             region: 'EMEA',
@@ -1152,17 +1325,28 @@ export class SalesCrmService {
 
   async getDiscountRequests(organizationId?: string) {
     let leads: LeadDocument[] = [];
+    const discountSelect = 'company companyName contactName contactEmail assignedToName quotes createdAt';
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
-      leads = await this.leadModel.find({
-        organizationId: new Types.ObjectId(organizationId),
-        'quotes.discountPercent': { $gt: 0 },
-      }).sort({ createdAt: -1 }).exec();
+      leads = await this.leadModel
+        .find({
+          organizationId: new Types.ObjectId(organizationId),
+          'quotes.discountPercent': { $gt: 0 },
+        })
+        .select(discountSelect)
+        .sort({ createdAt: -1, _id: -1 })
+        .lean()
+        .exec() as unknown as LeadDocument[];
     }
     // If no discount requests found in specific organization, fetch across all leads for manager visibility
     if (!leads || leads.length === 0) {
-      leads = await this.leadModel.find({
-        'quotes.discountPercent': { $gt: 0 },
-      }).sort({ createdAt: -1 }).exec();
+      leads = await this.leadModel
+        .find({
+          'quotes.discountPercent': { $gt: 0 },
+        })
+        .select(discountSelect)
+        .sort({ createdAt: -1, _id: -1 })
+        .lean()
+        .exec() as unknown as LeadDocument[];
     }
     return leads.flatMap((lead) => (lead.quotes || [])
       .filter((quote) => Number(quote.discountPercent ?? 0) > 0)
@@ -1206,7 +1390,7 @@ export class SalesCrmService {
         };
         return {
           requestId: quote.id,
-          leadId: lead.id,
+          leadId: String((lead as any)._id ?? lead.id ?? ''),
           leadCompany: lead.company || lead.companyName || lead.title,
           leadContact: lead.contactName || '',
           assignedTo: lead.assignedTo,
@@ -1353,11 +1537,16 @@ export class SalesCrmService {
     organizationId?: string,
     query?: { status?: string; search?: string; serviceType?: string },
   ) {
-    const filter: FilterQuery<LeadDocument> = {};
+    const filter: FilterQuery<LeadDocument> = { 'quotes.0': { $exists: true } };
     if (organizationId && Types.ObjectId.isValid(organizationId)) {
       filter.organizationId = new Types.ObjectId(organizationId);
     }
-    const leads = await this.leadModel.find(filter).sort({ updatedAt: -1 }).exec();
+    const leads = await this.leadModel
+      .find(filter)
+      .select('company companyName contactName contactEmail phone quotes updatedAt')
+      .sort({ updatedAt: -1, _id: -1 })
+      .lean()
+      .exec();
     const allQuotes: any[] = [];
 
     for (const lead of leads) {

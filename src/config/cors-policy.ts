@@ -34,5 +34,6 @@ export function createCorsOptions(value: string | undefined): CorsOptions {
       callback(null, origin !== null && allowed.has(origin));
     },
     credentials: true,
+    maxAge: 86400,
   };
 }

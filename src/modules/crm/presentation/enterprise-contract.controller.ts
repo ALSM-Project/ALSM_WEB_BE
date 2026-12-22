@@ -111,12 +111,17 @@ export class EnterpriseContractController {
   async getContractDetail(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') id: string,
+    @Query('includeMedia') includeMedia?: string,
   ) {
-    return this.contractService.getContractDetail(id, {
-      userId: user?.userId,
-      email: user?.email,
-      isPlatformAdmin: user?.isPlatformAdmin,
-    });
+    return this.contractService.getContractDetail(
+      id,
+      {
+        userId: user?.userId,
+        email: user?.email,
+        isPlatformAdmin: user?.isPlatformAdmin,
+      },
+      { includeMedia: includeMedia !== 'false' },
+    );
   }
 
   @Post()

@@ -70,3 +70,11 @@ PaymentSchema.index(
   { organizationId: 1, cassoTransactionId: 1 },
   { name: 'payment_confirmation_identity' },
 );
+PaymentSchema.index(
+  { cassoTransactionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { cassoTransactionId: { $type: 'string' } },
+    name: 'payment_casso_tx_unique',
+  },
+);

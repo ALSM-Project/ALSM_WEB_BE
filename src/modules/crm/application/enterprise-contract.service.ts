@@ -366,9 +366,9 @@ export class EnterpriseContractService {
     const { docs: items, limit, pagination } = await executeNativeCollectionKeyset({
       collection: this.contractsCol,
       baseFilter: query,
-      sortSpecs: [{ field: 'createdAt', direction: 1, nullable: false }],
+      sortSpecs: [{ field: 'createdAt', direction: -1, nullable: false }],
       sortBy: 'createdAt',
-      sortOrder: 'asc',
+      sortOrder: 'desc',
       cursor: params.cursor,
       limit: params.limit,
       defaultLimit: 15,
@@ -410,14 +410,19 @@ export class EnterpriseContractService {
     // Attach invoices & payment statuses
     const contractIds = items.map((doc) => doc._id.toString());
     const contractNumbers = items.map((doc) => doc.contractNumber);
-    const invoices = await this.invoicesCol
-      .find({
-        $or: [
-          { contractId: { $in: contractIds } },
-          { contractNumber: { $in: contractNumbers } },
-        ],
-      })
-      .toArray();
+    const invoices = contractIds.length > 0 || contractNumbers.length > 0
+      ? await this.invoicesCol
+          .find(
+            {
+              $or: [
+                { contractId: { $in: contractIds } },
+                { contractNumber: { $in: contractNumbers } },
+              ],
+            },
+            { projection: { _id: 1, contractId: 1, contractNumber: 1, status: 1 } },
+          )
+          .toArray()
+      : [];
 
     const invoiceMap = new Map<string, any>();
     invoices.forEach((inv) => {
@@ -614,6 +619,7 @@ export class EnterpriseContractService {
   async getContractDetail(
     contractIdOrNumber: string,
     user?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
+    options?: { includeMedia?: boolean },
   ) {
     const query: any = {};
     if (Types.ObjectId.isValid(contractIdOrNumber)) {
@@ -622,7 +628,23 @@ export class EnterpriseContractService {
       query.contractNumber = contractIdOrNumber;
     }
 
-    const doc = await this.contractsCol.findOne(query);
+    const projection =
+      options?.includeMedia === false
+        ? {
+            'parties.provider.signatureImageUrl': 0,
+            'parties.provider.signatureImage': 0,
+            'parties.provider.companySealUrl': 0,
+            'parties.provider.officialSealImage': 0,
+            'signingProcess.alsmSignatureImage': 0,
+            'signingProcess.alsmOfficialSealImage': 0,
+            'signingProcess.alsmSigner.signatureImageUrl': 0,
+            'signingProcess.alsmSigner.signatureImage': 0,
+            'signingProcess.alsmSigner.companySealUrl': 0,
+            'signingProcess.alsmSigner.officialSealImage': 0,
+          }
+        : undefined;
+
+    let doc = await this.contractsCol.findOne(query, projection ? { projection } : undefined);
     if (!doc) {
       throw new NotFoundException(`Contract "${contractIdOrNumber}" not found.`);
     }
@@ -656,21 +678,30 @@ export class EnterpriseContractService {
       invoice = await this.getOrCreateContractInvoice(doc);
     }
 
-    // Proactively poll Casso if contract/invoice is actively awaiting payment when user opens it
-    if (invoice && invoice.status !== 'PAID' && ['Signed', 'Pending Payment', 'Payment Verification', 'PENDING_PAYMENT'].includes(doc.status)) {
+    // Trigger Casso sync in the background without blocking the GET response on external bank API latency.
+    const shouldSyncLegacy =
+      invoice && invoice.status !== 'PAID' && ['Signed', 'Pending Payment', 'Payment Verification', 'PENDING_PAYMENT'].includes(doc.status);
+    const shouldSyncScheduled =
+      Boolean(doc.billingTerms) &&
+      ['SIGNED', 'ACTIVE'].includes(String(doc.status).toUpperCase()) &&
+      !doc.billingCompletedAt;
+
+    if (shouldSyncLegacy || shouldSyncScheduled) {
       try {
         const paymentService = this.moduleRef?.get(PaymentService, { strict: false });
         if (paymentService) {
-          const syncRes = await paymentService.syncCassoTransactions();
-          if (syncRes?.matched && syncRes.matched > 0) {
-            const reloadedInv = await this.invoicesCol.findOne({ _id: invoice._id });
-            if (reloadedInv) invoice = reloadedInv;
-            const reloadedCtr = await this.contractsCol.findOne({ _id: doc._id });
-            if (reloadedCtr) Object.assign(doc, reloadedCtr);
-          }
+          void paymentService.syncCassoTransactions().catch(() => {});
         }
-      } catch (e) {
+      } catch {
         // non-fatal
+      }
+    }
+
+    if (doc.billingTerms && doc.status === 'SIGNED' && doc.activationStatus !== 'COMPLETED') {
+      const activated = await this.contractBilling?.activateIfEligible(String(doc._id)).catch(() => false);
+      if (activated) {
+        const refreshed = await this.contractsCol.findOne({ _id: doc._id }, projection ? { projection } : undefined);
+        if (refreshed) doc = refreshed;
       }
     }
 
@@ -762,13 +793,58 @@ export class EnterpriseContractService {
     if (dto.billingTerms && this.config?.get<boolean>('CONTRACT_PAYMENT_NEW_TERMS_ENABLED') === false) {
       throw new ConflictException('Creation of new payment schedules is paused.');
     }
+
+    const incomingRequestId = (dto as any).createRequestId || (dto as any).requestId;
+    if (typeof incomingRequestId === 'string' && incomingRequestId.trim()) {
+      const existingByReq = await this.contractsCol.findOne(
+        { createRequestId: incomingRequestId.trim() },
+        {
+          projection: {
+            'parties.provider.signatureImageUrl': 0,
+            'parties.provider.signatureImage': 0,
+            'parties.provider.companySealUrl': 0,
+            'parties.provider.officialSealImage': 0,
+            'signingProcess.alsmSignatureImage': 0,
+            'signingProcess.alsmOfficialSealImage': 0,
+            'signingProcess.alsmSigner.signatureImageUrl': 0,
+            'signingProcess.alsmSigner.signatureImage': 0,
+            'signingProcess.alsmSigner.companySealUrl': 0,
+            'signingProcess.alsmSigner.officialSealImage': 0,
+          },
+        },
+      );
+      if (existingByReq) {
+        return await this.mapFullContract(existingByReq);
+      }
+    }
+
     const year = now.getUTCFullYear();
     const randomSuffix = randomUUID().replace(/-/g, '').slice(0, 4).toUpperCase();
     const contractNumber = `ALSM-CTR-${year}-${randomSuffix}`;
 
-    const organization = Types.ObjectId.isValid(dto.organizationId)
-      ? await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) })
-      : null;
+    const [organization, activeProviderProfile, receivingBank, existingLeadContract] = await Promise.all([
+      Types.ObjectId.isValid(dto.organizationId)
+        ? this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) })
+        : Promise.resolve(null),
+      this.connection.db!.collection('provider_company_profiles').findOne({ isActive: true }),
+      this.invoicePayments?.details(0, 'VND', contractNumber) ?? Promise.resolve(undefined),
+      dto.leadId && Types.ObjectId.isValid(dto.leadId)
+        ? this.contractsCol.findOne(
+            {
+              leadId: new Types.ObjectId(dto.leadId),
+              lifecycleStatus: {
+                $in: ['DRAFT', 'INTERNAL_REVIEW', 'CHANGES_REQUESTED', 'READY_FOR_SIGNATURE', 'SENT_TO_CUSTOMER'],
+              },
+            },
+            { projection: { contractNumber: 1, lifecycleStatus: 1 } },
+          )
+        : Promise.resolve(null),
+    ]);
+    if (existingLeadContract) {
+      throw new ConflictException(
+        `A contract (${existingLeadContract.contractNumber}) for this CRM Lead is already in progress (${existingLeadContract.lifecycleStatus}).`,
+      );
+    }
     if (!organization) {
       throw new BadRequestException({
         code: 'CONTRACT_ORGANIZATION_NOT_FOUND',
@@ -820,7 +896,7 @@ export class EnterpriseContractService {
       .digest('hex');
 
     // Resolve Provider Legal Information from DB Company Profile
-    let providerProfile = await this.connection.db!.collection('provider_company_profiles').findOne({ isActive: true });
+    let providerProfile = activeProviderProfile;
     if (!providerProfile) {
       providerProfile = await this.connection.db!.collection('provider_company_profiles').findOne({}, { sort: { version: -1 } });
     }
@@ -838,7 +914,6 @@ export class EnterpriseContractService {
     const providerEmail =
       providerProfile?.contactEmail || providerProfile?.signatoryConfig?.signerEmail || 'contracts@alsm.io';
     const providerPhone = providerProfile?.contactPhone || '+84 24 7300 8899';
-    const receivingBank = await this.invoicePayments?.details(0, 'VND', contractNumber);
     const providerBankName = receivingBank?.status === 'READY' ? receivingBank.bankName : '';
     const providerBankAccount =
       receivingBank?.status === 'READY' ? receivingBank.accountNumber : '';
@@ -872,11 +947,8 @@ export class EnterpriseContractService {
       authMethod: 'VNPT Cloud CA HSM Hardware Token',
     };
 
-    // Resolve Customer Organization Legal Profile if available
-    let orgDoc: any = null;
-    if (dto.organizationId && Types.ObjectId.isValid(dto.organizationId)) {
-      orgDoc = await this.orgsCol.findOne({ _id: new Types.ObjectId(dto.organizationId) });
-    }
+    // Resolve Customer Organization Legal Profile from the already-fetched organization document
+    const orgDoc: any = organization;
     const orgLegal = orgDoc?.legalProfile;
     const customerLegalName = orgLegal?.legalCompanyName || dto.customer.companyName || orgDoc?.name;
     const customerTaxId = orgLegal?.taxId || dto.customer.taxId;
@@ -1080,7 +1152,33 @@ export class EnterpriseContractService {
     };
 
     await this.contractsCol.insertOne(contractDoc);
-    return await this.mapFullContract(contractDoc);
+    // Strip heavy Base64 signature/seal images from the creation response payload
+    const responseDoc = {
+      ...contractDoc,
+      parties: {
+        ...contractDoc.parties,
+        provider: {
+          ...contractDoc.parties.provider,
+          signatureImageUrl: undefined,
+          signatureImage: undefined,
+          companySealUrl: undefined,
+          officialSealImage: undefined,
+        },
+      },
+      signingProcess: {
+        ...contractDoc.signingProcess,
+        alsmSignatureImage: undefined,
+        alsmOfficialSealImage: undefined,
+        alsmSigner: contractDoc.signingProcess?.alsmSigner
+          ? {
+              ...contractDoc.signingProcess.alsmSigner,
+              signatureImageUrl: undefined,
+              companySealUrl: undefined,
+            }
+          : undefined,
+      },
+    };
+    return await this.mapFullContract(responseDoc);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1102,9 +1200,23 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal Sales or Admin staff can update enterprise contracts.');
     }
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          'parties.provider.signatureImageUrl': 0,
+          'parties.provider.signatureImage': 0,
+          'parties.provider.companySealUrl': 0,
+          'parties.provider.officialSealImage': 0,
+          'signingProcess.alsmSignatureImage': 0,
+          'signingProcess.alsmOfficialSealImage': 0,
+          'signingProcess.alsmSigner.signatureImageUrl': 0,
+          'signingProcess.alsmSigner.signatureImage': 0,
+          'signingProcess.alsmSigner.companySealUrl': 0,
+          'signingProcess.alsmSigner.officialSealImage': 0,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     if (contract.signedBillingTerms || !['DRAFT', 'CHANGES_REQUESTED'].includes(contract.lifecycleStatus)) {
@@ -1180,7 +1292,7 @@ export class EnterpriseContractService {
       },
     );
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1191,9 +1303,28 @@ export class EnterpriseContractService {
     actorUserId: string,
     actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
   ) {
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          lifecycleStatus: 1,
+          reviewStatus: 1,
+          status: 1,
+          contractNumber: 1,
+          createdBy: 1,
+          assignedSalesId: 1,
+          organizationId: 1,
+          customerUserId: 1,
+          createdByUserId: 1,
+          customer: 1,
+          commercialTerms: 1,
+          effectiveDate: 1,
+          endDate: 1,
+          scope: 1,
+          'parties.customer': 1,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
     if (
       actor &&
@@ -1243,7 +1374,7 @@ export class EnterpriseContractService {
       await this.sendToCustomer(contractId, actorUserId, actor);
     }
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1258,9 +1389,26 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal Legal or Admin reviewers can review contracts.');
     }
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          lifecycleStatus: 1,
+          reviewStatus: 1,
+          status: 1,
+          contractNumber: 1,
+          createdBy: 1,
+          assignedSalesId: 1,
+          organizationId: 1,
+          customer: 1,
+          commercialTerms: 1,
+          effectiveDate: 1,
+          endDate: 1,
+          scope: 1,
+          'parties.customer': 1,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     const now = new Date();
@@ -1327,7 +1475,7 @@ export class EnterpriseContractService {
       }
     }
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1341,9 +1489,26 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal Sales or Admin staff can dispatch contracts to customers.');
     }
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          lifecycleStatus: 1,
+          contractNumber: 1,
+          organizationId: 1,
+          customer: 1,
+          commercialTerms: 1,
+          totalValue: 1,
+          currency: 1,
+          effectiveDate: 1,
+          endDate: 1,
+          scope: 1,
+          billingTerms: 1,
+          milestones: 1,
+          'parties.customer': 1,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     if (contract.lifecycleStatus !== 'READY_FOR_SIGNATURE' && contract.lifecycleStatus !== 'ALSM_SIGNED') {
@@ -1436,9 +1601,23 @@ export class EnterpriseContractService {
     actorUserId: string,
     actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[]; organizationId?: string },
   ) {
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          'parties.provider.signatureImageUrl': 0,
+          'parties.provider.signatureImage': 0,
+          'parties.provider.companySealUrl': 0,
+          'parties.provider.officialSealImage': 0,
+          'signingProcess.alsmSignatureImage': 0,
+          'signingProcess.alsmOfficialSealImage': 0,
+          'signingProcess.alsmSigner.signatureImageUrl': 0,
+          'signingProcess.alsmSigner.signatureImage': 0,
+          'signingProcess.alsmSigner.companySealUrl': 0,
+          'signingProcess.alsmSigner.officialSealImage': 0,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
     if (
       actor &&
@@ -1507,7 +1686,7 @@ export class EnterpriseContractService {
       }
     }
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1537,7 +1716,23 @@ export class EnterpriseContractService {
       throw new NotFoundException('Contract not found.');
     }
 
-    const contract = await this.contractsCol.findOne({ _id: new Types.ObjectId(contractId) });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          'parties.provider.signatureImageUrl': 0,
+          'parties.provider.signatureImage': 0,
+          'parties.provider.companySealUrl': 0,
+          'parties.provider.officialSealImage': 0,
+          'signingProcess.alsmSignatureImage': 0,
+          'signingProcess.alsmOfficialSealImage': 0,
+          'signingProcess.alsmSigner.signatureImageUrl': 0,
+          'signingProcess.alsmSigner.signatureImage': 0,
+          'signingProcess.alsmSigner.companySealUrl': 0,
+          'signingProcess.alsmSigner.officialSealImage': 0,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
@@ -1559,7 +1754,10 @@ export class EnterpriseContractService {
 
     let orgDoc: any = null;
     if (contract.organizationId && Types.ObjectId.isValid(String(contract.organizationId))) {
-      orgDoc = await this.orgsCol.findOne({ _id: new Types.ObjectId(String(contract.organizationId)) });
+      orgDoc = await this.orgsCol.findOne(
+        { _id: new Types.ObjectId(String(contract.organizationId)) },
+        { projection: { contactPhone: 1, 'legalProfile.contactPhone': 1 } },
+      );
     }
 
     const rawPhone =
@@ -1643,12 +1841,13 @@ export class EnterpriseContractService {
     }
 
     const code = randomInt(100_000, 1_000_000).toString();
-    const codeHash = await bcrypt.hash(code, 10);
-
-    await this.signingOtpsCol.updateMany(
-      { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
-      { $set: { consumedAt: now } },
-    );
+    const [codeHash] = await Promise.all([
+      bcrypt.hash(code, 10),
+      this.signingOtpsCol.updateMany(
+        { contractId: String(contract._id), userId: actor.userId, consumedAt: null },
+        { $set: { consumedAt: now } },
+      ),
+    ]);
     await this.signingOtpsCol.insertOne({
       contractId: String(contract._id),
       userId: actor.userId,
@@ -1716,9 +1915,23 @@ export class EnterpriseContractService {
       throw new NotFoundException('Contract not found.');
     }
 
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          'parties.provider.signatureImageUrl': 0,
+          'parties.provider.signatureImage': 0,
+          'parties.provider.companySealUrl': 0,
+          'parties.provider.officialSealImage': 0,
+          'signingProcess.alsmSignatureImage': 0,
+          'signingProcess.alsmOfficialSealImage': 0,
+          'signingProcess.alsmSigner.signatureImageUrl': 0,
+          'signingProcess.alsmSigner.signatureImage': 0,
+          'signingProcess.alsmSigner.companySealUrl': 0,
+          'signingProcess.alsmSigner.officialSealImage': 0,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     const isAlsm = dto.signerRole === 'ALSM_PROVIDER';
@@ -1749,7 +1962,7 @@ export class EnterpriseContractService {
         }
         billingSignerUserId = actor.userId;
       }
-      if (contract.signedBillingTerms) return this.getContractDetail(contractId);
+      if (contract.signedBillingTerms) return this.getContractDetail(contractId, undefined, { includeMedia: false });
       if (!['SENT_TO_CUSTOMER', 'CUSTOMER_SIGNED', 'ALSM_SIGNED', 'CUSTOMER_VIEWED'].includes(contract.lifecycleStatus)) {
         throw new BadRequestException('Send the approved contract to the customer before signing.');
       }
@@ -2136,48 +2349,34 @@ export class EnterpriseContractService {
       }
     }
 
-    // Auto-sync CRM Lead to Closed Won when contract is signed
-    if (bothSigned) {
-      await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email);
-    }
-    if (updatedSigningProcess.customerSigningStatus === 'SIGNED' || bothSigned) {
-      try {
-        await syncSignedContractToCrmLead(
-          this.connection.db,
-          {
-            ...contract,
-            signingProcess: updatedSigningProcess,
-            lifecycleStatus: nextLifecycle,
-            activationStatus: nextActivation,
-            status: nextStatus,
-            signedDate: now.toISOString().slice(0, 10),
-            updatedAt: now,
-          },
-          { updateContractBacklink: false },
-        );
-      } catch (syncErr) {
-        console.warn('Non-fatal CRM lead sync after contract sign:', syncErr);
-      }
+    // Auto-sync CRM Lead to Closed Won in background without blocking the signing response
+    if (bothSigned || updatedSigningProcess.customerSigningStatus === 'SIGNED') {
+      const signedSnapshot = {
+        ...contract,
+        signingProcess: updatedSigningProcess,
+        lifecycleStatus: nextLifecycle,
+        activationStatus: nextActivation,
+        status: nextStatus,
+        signedDate: now.toISOString().slice(0, 10),
+        updatedAt: now,
+      };
+      void (async () => {
+        if (bothSigned) {
+          await this.syncLeadToClosedWon(contract, now, signerRecord.name || signerRecord.email).catch((e) =>
+            console.warn('Non-fatal syncLeadToClosedWon error:', e),
+          );
+        }
+        await syncSignedContractToCrmLead(this.connection.db, signedSnapshot, {
+          updateContractBacklink: false,
+        }).catch((syncErr) => console.warn('Non-fatal CRM lead sync after contract sign:', syncErr));
+      })();
 
       if (this.paymentReminderJob) {
-        void this.paymentReminderJob
-          .processContractReminders(
-            {
-              ...contract,
-              signingProcess: updatedSigningProcess,
-              lifecycleStatus: nextLifecycle,
-              activationStatus: nextActivation,
-              status: nextStatus,
-              signedDate: now.toISOString().slice(0, 10),
-              updatedAt: now,
-            },
-            now,
-          )
-          .catch(() => undefined);
+        void this.paymentReminderJob.processContractReminders(signedSnapshot, now).catch(() => undefined);
       }
     }
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -3378,7 +3577,33 @@ export class EnterpriseContractService {
     }
 
     await this.contractsCol.insertOne(contractDoc);
-    return await this.mapFullContract(contractDoc);
+    // Strip heavy Base64 signature/seal images from the creation response payload
+    const responseDoc = {
+      ...contractDoc,
+      parties: {
+        ...contractDoc.parties,
+        provider: {
+          ...contractDoc.parties.provider,
+          signatureImageUrl: undefined,
+          signatureImage: undefined,
+          companySealUrl: undefined,
+          officialSealImage: undefined,
+        },
+      },
+      signingProcess: {
+        ...contractDoc.signingProcess,
+        alsmSignatureImage: undefined,
+        alsmOfficialSealImage: undefined,
+        alsmSigner: contractDoc.signingProcess?.alsmSigner
+          ? {
+              ...contractDoc.signingProcess.alsmSigner,
+              signatureImageUrl: undefined,
+              companySealUrl: undefined,
+            }
+          : undefined,
+      },
+    };
+    return await this.mapFullContract(responseDoc);
   }
 
   async getOrCreateContractInvoice(contract: any) {
@@ -3540,9 +3765,23 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal Sales or Admin staff can amend contracts.');
     }
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          'parties.provider.signatureImageUrl': 0,
+          'parties.provider.signatureImage': 0,
+          'parties.provider.companySealUrl': 0,
+          'parties.provider.officialSealImage': 0,
+          'signingProcess.alsmSignatureImage': 0,
+          'signingProcess.alsmOfficialSealImage': 0,
+          'signingProcess.alsmSigner.signatureImageUrl': 0,
+          'signingProcess.alsmSigner.signatureImage': 0,
+          'signingProcess.alsmSigner.companySealUrl': 0,
+          'signingProcess.alsmSigner.officialSealImage': 0,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     if (contract.billingTerms) throw new BadRequestException('Use signed payment schedule amendments for billing changes.');
@@ -3592,7 +3831,7 @@ export class EnterpriseContractService {
     );
     await this.syncActiveWorkspace(contract._id, 'Contract amended');
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   async renewContract(
@@ -3604,9 +3843,26 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal Sales or Admin staff can renew contracts.');
     }
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          lifecycleStatus: 1,
+          contractNumber: 1,
+          organizationId: 1,
+          customer: 1,
+          commercialTerms: 1,
+          totalValue: 1,
+          currency: 1,
+          effectiveDate: 1,
+          endDate: 1,
+          scope: 1,
+          billingTerms: 1,
+          milestones: 1,
+          'parties.customer': 1,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
     if (contract.billingTerms) throw new BadRequestException('Scheduled contracts must be renewed through a new signed agreement.');
     if (contractState(contract) === 'TERMINATED') {
@@ -3655,7 +3911,7 @@ export class EnterpriseContractService {
     );
     await this.syncActiveWorkspace(contract._id, 'Contract renewed');
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   async terminateContract(
@@ -3667,9 +3923,23 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal Sales, Legal, or Admin staff can terminate contracts.');
     }
-    const contract = await this.contractsCol.findOne({
-      _id: new Types.ObjectId(contractId),
-    });
+    const contract = await this.contractsCol.findOne(
+      { _id: new Types.ObjectId(contractId) },
+      {
+        projection: {
+          'parties.provider.signatureImageUrl': 0,
+          'parties.provider.signatureImage': 0,
+          'parties.provider.companySealUrl': 0,
+          'parties.provider.officialSealImage': 0,
+          'signingProcess.alsmSignatureImage': 0,
+          'signingProcess.alsmOfficialSealImage': 0,
+          'signingProcess.alsmSigner.signatureImageUrl': 0,
+          'signingProcess.alsmSigner.signatureImage': 0,
+          'signingProcess.alsmSigner.companySealUrl': 0,
+          'signingProcess.alsmSigner.officialSealImage': 0,
+        },
+      },
+    );
     if (!contract) throw new NotFoundException('Contract not found.');
 
     const now = new Date();
@@ -3726,7 +3996,7 @@ export class EnterpriseContractService {
       }
     }
 
-    return this.getContractDetail(contractId);
+    return this.getContractDetail(contractId, undefined, { includeMedia: false });
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -3876,6 +4146,7 @@ export class EnterpriseContractService {
       const fallbackOrg = await this.orgsCol.findOne({
         _id: new Types.ObjectId(currentId),
         type: { $nin: ['INTERNAL'] },
+        members: { $elemMatch: { userId: { $in: [user._id, String(user._id)] } } },
       });
       if (fallbackOrg) return fallbackOrg;
     }
@@ -3894,34 +4165,72 @@ export class EnterpriseContractService {
     if (actor && !(await this.isAuthorizedInternalActor(actor))) {
       throw new ForbiddenException('Only internal staff can list selectable customers.');
     }
-    const orgs = await this.orgsCol
-      .find({
-        type: { $nin: ['SELF_SERVICE'] },
-        name: { $not: /(?:'s Organization|'s Workspace|Personal Workspace)$/i },
-      })
-      .sort({ name: 1 })
-      .limit(100)
-      .toArray();
-    const leads = await this.leadsCol
-      .find({ stage: { $nin: ['LOST'] } })
-      .sort({ createdAt: -1 })
-      .limit(50)
-      .toArray();
+    const orgProjection = {
+      name: 1,
+      taxId: 1,
+      contactEmail: 1,
+      email: 1,
+      contactPhone: 1,
+      address: 1,
+      representativeName: 1,
+      representativeTitle: 1,
+      legalProfile: 1,
+    };
+    const leadProjection = {
+      company: 1,
+      companyName: 1,
+      contactName: 1,
+      contactEmail: 1,
+      email: 1,
+      signatoryEmail: 1,
+      phone: 1,
+      taxId: 1,
+      address: 1,
+      representativeName: 1,
+      representativeTitle: 1,
+      contactTitle: 1,
+      dealValue: 1,
+      estimatedValue: 1,
+      estimatedScreens: 1,
+      estimatedPrograms: 1,
+      stage: 1,
+    };
+    const [orgs, leads, recommended] = await Promise.all([
+      this.orgsCol
+        .find(
+          {
+            type: { $nin: ['SELF_SERVICE'] },
+            name: { $not: /(?:'s Organization|'s Workspace|Personal Workspace)$/i },
+          },
+          { projection: orgProjection },
+        )
+        .sort({ name: 1 })
+        .limit(100)
+        .toArray(),
+      this.leadsCol
+        .find({ stage: { $nin: ['LOST'] } }, { projection: leadProjection })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .toArray(),
+      this.findLeadCustomerOrganization(selection.leadId),
+    ]);
     if (
       selection.leadId &&
       Types.ObjectId.isValid(selection.leadId) &&
       !leads.some((lead) => String(lead._id) === selection.leadId)
     ) {
-      const selectedLead = await this.leadsCol.findOne({ _id: new Types.ObjectId(selection.leadId) });
+      const selectedLead = await this.leadsCol.findOne(
+        { _id: new Types.ObjectId(selection.leadId) },
+        { projection: leadProjection },
+      );
       if (selectedLead) leads.unshift(selectedLead);
     }
-    const recommended = await this.findLeadCustomerOrganization(selection.leadId);
     const requestedId = selection.organizationId;
     const requested =
       requestedId &&
       Types.ObjectId.isValid(requestedId) &&
       !orgs.some((organization) => String(organization._id) === requestedId)
-        ? await this.orgsCol.findOne({ _id: new Types.ObjectId(requestedId) })
+        ? await this.orgsCol.findOne({ _id: new Types.ObjectId(requestedId) }, { projection: orgProjection })
         : null;
     const organizations = new Map(orgs.map((organization) => [String(organization._id), organization]));
     for (const match of [recommended, requested]) {

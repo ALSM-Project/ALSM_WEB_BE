@@ -49,6 +49,9 @@ export class ValidationRun {
   @Prop({ min: 0 }) selectedFileCount?: number;
   @Prop({ min: 0 }) inputCharacterCount?: number;
   @Prop({ min: 0 }) truncatedFileCount?: number;
+  @Prop({ min: 0, max: 1 }) coverageRatio?: number;
+  @Prop({ min: 0 }) analyzedRangesCount?: number;
+  @Prop({ min: 0 }) skippedRangesCount?: number;
   @Prop({ min: 0 }) expectedFindingCount?: number;
   @Prop() resultsPersistedAt?: Date;
   @Prop() failureCode?: string;

@@ -58,7 +58,7 @@ async function test() {
     const leadId = oid();
     const unrelatedLead = oid();
     const crmTenant = oid();
-    const enterpriseContracts = new EnterpriseContractService(connection, undefined, undefined, undefined, undefined, undefined, service);
+    const enterpriseContracts = new EnterpriseContractService(connection, undefined, undefined, undefined, undefined, undefined, undefined, undefined, service);
     await collection('organizations').insertOne({
       _id: trialOrg, name: "Fixture Customer's Workspace", type: 'SELF_SERVICE',
       members: [{ userId: customer, role: 'OWNER' }, { userId: outsider, role: 'MEMBER' }],
@@ -249,7 +249,7 @@ async function test() {
     const payment = new PaymentService({}, {
       getActiveConfig: async () => ({
         approvedAt: new Date(), approvedBy: textId(admin), bankId: '970436',
-        accountNumber: bank, accountName: 'Synthetic fixture',
+        bankName: 'Vietcombank', accountNumber: bank, accountName: 'Synthetic fixture',
       }),
     }, {}, { get: key => key === 'CASSO_WEBHOOK_TOKEN' ? webhookToken : undefined }, {}, service);
     payment.recordWebhookLog = () => {};

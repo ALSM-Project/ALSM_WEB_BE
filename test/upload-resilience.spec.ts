@@ -42,6 +42,8 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
       store,
       create: jest.fn(async (doc: any) => {
         const saved: any = {
+          _id: new Types.ObjectId(),
+          __v: 0,
           ...doc,
           createdAt: new Date(),
           updatedAt: new Date(),
@@ -51,8 +53,8 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
         store.set(doc.sessionId, saved);
         return saved;
       }),
-      findOne: jest.fn((query: any) => ({
-        exec: async () => {
+      findOne: jest.fn((query: any) => {
+        const resolveDoc = async () => {
           const doc = store.get(query.sessionId);
           if (!doc) return null;
           if (query['batches.idempotencyKey']) {
@@ -60,6 +62,89 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
             return hasBatch ? doc : null;
           }
           return doc;
+        };
+        return {
+          exec: resolveDoc,
+          lean: () => ({ exec: resolveDoc }),
+        };
+      }),
+      findOneAndUpdate: jest.fn((filter: any, update: any) => ({
+        exec: async () => {
+          let doc = filter.sessionId ? store.get(filter.sessionId) : undefined;
+          if (!doc && filter._id) {
+            for (const candidate of store.values()) {
+              if (String(candidate._id) === String(filter._id)) {
+                doc = candidate;
+                break;
+              }
+            }
+          }
+          if (!doc) return null;
+          if (typeof filter.__v === 'number' && doc.__v !== filter.__v) return null;
+          if (update.$set) Object.assign(doc, update.$set);
+          if (update.$inc) {
+            for (const [k, v] of Object.entries(update.$inc)) {
+              doc[k] = (doc[k] ?? 0) + Number(v);
+            }
+          }
+          doc.updatedAt = new Date();
+          return doc;
+        },
+      })),
+      updateOne: jest.fn((filter: any, update: any, options?: any) => ({
+        exec: async () => {
+          const doc = filter.sessionId ? store.get(filter.sessionId) : undefined;
+          if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+          if (filter.status && typeof filter.status === 'string' && doc.status !== filter.status) {
+            return { matchedCount: 0, modifiedCount: 0 };
+          }
+          if (filter.status?.$ne && doc.status === filter.status.$ne) {
+            return { matchedCount: 0, modifiedCount: 0 };
+          }
+          const negIdem = filter['batches.idempotencyKey']?.$ne;
+          if (negIdem && (doc.batches || []).some((b: any) => b.idempotencyKey === negIdem)) {
+            return { matchedCount: 0, modifiedCount: 0 };
+          }
+          if (update.$push?.batches) {
+            doc.batches = [...(doc.batches || []), update.$push.batches];
+          }
+          if (update.$set) {
+            for (const [k, v] of Object.entries(update.$set)) {
+              if (!k.startsWith('manifest.$[item].')) {
+                doc[k] = v;
+              }
+            }
+            const itemFilter = options?.arrayFilters?.[0];
+            if (itemFilter) {
+              const allowedNames: string[] | undefined = itemFilter['item.fileName']?.$in;
+              const excludedStatuses: string[] | undefined = itemFilter['item.status']?.$nin;
+              doc.manifest = (doc.manifest || []).map((entry: any) => {
+                if (allowedNames && !allowedNames.includes(entry.fileName)) return entry;
+                if (excludedStatuses && excludedStatuses.includes(entry.status)) return entry;
+                const next = { ...entry };
+                for (const [k, v] of Object.entries(update.$set)) {
+                  if (k.startsWith('manifest.$[item].')) {
+                    next[k.slice('manifest.$[item].'.length)] = v;
+                  }
+                }
+                if (update.$unset) {
+                  for (const k of Object.keys(update.$unset)) {
+                    if (k.startsWith('manifest.$[item].')) {
+                      delete next[k.slice('manifest.$[item].'.length)];
+                    }
+                  }
+                }
+                return next;
+              });
+            }
+          }
+          if (update.$inc) {
+            for (const [k, v] of Object.entries(update.$inc)) {
+              doc[k] = (doc[k] ?? 0) + Number(v);
+            }
+          }
+          doc.updatedAt = new Date();
+          return { matchedCount: 1, modifiedCount: 1 };
         },
       })),
       find: jest.fn(() => ({ limit: () => ({ exec: async () => [] }) })),

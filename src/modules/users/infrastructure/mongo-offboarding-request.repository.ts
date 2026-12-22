@@ -73,7 +73,7 @@ export class MongoOffboardingRequestRepository implements IOffboardingRequestRep
         targetUserId: new Types.ObjectId(targetUserId),
         status: { $in: ['PENDING', 'PENDING_APPROVAL', 'DRAFT'] },
       })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .lean()
       .exec();
 
@@ -111,7 +111,7 @@ export class MongoOffboardingRequestRepository implements IOffboardingRequestRep
 
     const docs = await this.requestModel
       .find(query)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .lean()
       .exec();
 

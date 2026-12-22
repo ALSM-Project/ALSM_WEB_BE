@@ -45,9 +45,8 @@ export class RequireCurrentSessionService {
         (account.mustChangePassword && !passwordRemediation)
       )
         throw denied();
-      const matching = (await this.sessions.findActiveByUserId(userId)).find(
-        (session) => session.id === sessionId,
-      );
+      const activeSessions = await this.sessions.findActiveByUserId(userId);
+      const matching = activeSessions.find((session) => session.id === sessionId);
       if (
         !matching ||
         matching.userId !== userId ||
@@ -57,13 +56,14 @@ export class RequireCurrentSessionService {
         matching.expiresAt.getTime() <= Date.now()
       )
         throw denied();
-      // A lock saved while session storage was being read must also deny admission.
-      const current = await this.users.findById(userId);
+      // Re-verify authoritative account state after session lookup so lock/deactivation changes
+      // occurring concurrently during findActiveByUserId are never admitted.
+      const latestAccount = await this.users.findById(userId);
       if (
-        !current ||
-        current.id !== userId ||
-        !isAccountAdmitted(current) ||
-        (current.mustChangePassword && !passwordRemediation)
+        !latestAccount ||
+        latestAccount.id !== userId ||
+        !isAccountAdmitted(latestAccount) ||
+        (latestAccount.mustChangePassword && !passwordRemediation)
       )
         throw denied();
     } catch (error) {

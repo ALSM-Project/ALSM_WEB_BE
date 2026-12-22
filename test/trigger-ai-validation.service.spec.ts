@@ -21,6 +21,7 @@ import { ValidationRunStatus } from '../src/modules/validation/domain/validation
 describe('TriggerAiValidationService', () => {
   const validationRuns = {
     createOrGetActiveAiRun: jest.fn(),
+    listByConversionJob: jest.fn(),
     markFailed: jest.fn(),
   };
   const queue = { enqueue: jest.fn() };
@@ -76,6 +77,7 @@ describe('TriggerAiValidationService', () => {
       promptVersion: 'semantic-cobol-java-v1',
     });
     validationRuns.createOrGetActiveAiRun.mockResolvedValue({ run, created: true });
+    validationRuns.listByConversionJob.mockResolvedValue([]);
     validationRuns.markFailed.mockResolvedValue(undefined);
     queue.enqueue.mockResolvedValue(undefined);
   });

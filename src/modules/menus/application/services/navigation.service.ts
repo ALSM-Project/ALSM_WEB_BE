@@ -409,12 +409,13 @@ export class NavigationService {
     permissionsSet.add('contracts.view');
     permissionsSet.add('service_usage.view');
     permissionsSet.add('meetings.view');
-    permissionsSet.add('users.view');
     permissionsSet.add('organization.view');
 
     // Capabilities Engine: Strictly for WEB_3 (Enterprise Portal)
     const isWeb3 = app === ApplicationContext.WEB_3;
-    const isPlatformAdmin = userRoles.includes('ADMIN') || userRoles.includes('SYSTEM_ADMIN');
+    const isPlatformAdmin = userRoles.some((r) =>
+      ['ADMIN', 'SYSTEM_ADMIN', 'PLATFORM_ADMIN'].includes(String(r).toUpperCase()),
+    );
     const userCapabilities = isWeb3
       ? this.computeUserCapabilities(
           effectiveRole,
@@ -490,6 +491,20 @@ export class NavigationService {
           if (!isPermitted) continue;
         }
       } else {
+        // WEB_2: Restrict Administration group and its items strictly to Platform Admins
+        if (app === ApplicationContext.WEB_2 && !isPlatformAdmin) {
+          const itemKeyLower = (item.key || '').toLowerCase();
+          const itemLabelLower = (item.label || '').trim().toLowerCase();
+          const isAdminGroup =
+            item.id === 'web2_group_administration' ||
+            item.id === 'admin' ||
+            itemKeyLower === 'group.administration' ||
+            itemKeyLower === 'admin' ||
+            itemLabelLower === 'administration' ||
+            item.parentId === 'web2_group_administration';
+          if (isAdminGroup) continue;
+        }
+
         // WEB_1 and WEB_2: Preserve original behavior (Pure Permission & Role filtering, NO capability resolution, NO warning log)
         const isPermitted =
           required.length === 0 || required.every((req) => permissionsSet.has(req));

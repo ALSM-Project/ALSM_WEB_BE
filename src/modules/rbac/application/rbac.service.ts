@@ -407,6 +407,27 @@ export class RbacService {
     return updated;
   }
 
+  async getUserById(userId: string) {
+    const [u, roleIds] = await Promise.all([
+      this.rbacRepo.findUserById(userId),
+      this.rbacRepo.findUserRoles(userId),
+    ]);
+    if (!u) return null;
+    const roles = [...roleIds];
+    if (u.isPlatformAdmin && !roles.includes('ADMIN')) roles.push('ADMIN');
+    return {
+      id: u.id,
+      email: u.email,
+      fullName: u.fullName,
+      isPlatformAdmin: u.isPlatformAdmin,
+      isActive: u.isActive ?? true,
+      isLocked: u.isLocked,
+      lockReason: u.lockReason,
+      lockDuration: u.lockDuration,
+      roles,
+    };
+  }
+
   async getAllUsers(): Promise<
     Array<{
       id: string;

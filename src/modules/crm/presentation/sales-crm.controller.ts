@@ -73,10 +73,21 @@ export class SalesCrmController {
     @Query('search') search?: string,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortOrder') sortOrder?: string,
   ) {
     await this.teamAccess.reportingOrganization(user.userId, organizationId);
-    const items = await this.crmService.listLeads(organizationId, { stage, search });
-    return hasOffsetPaginationQuery({ page }) ? paginateArray(items, { page, pageSize }) : items;
+    if (hasOffsetPaginationQuery({ page })) {
+      return this.crmService.listLeadsPaginated(organizationId, {
+        stage,
+        search,
+        page,
+        pageSize,
+        sortBy,
+        sortOrder,
+      });
+    }
+    return this.crmService.listLeads(organizationId, { stage, search });
   }
 
   @Post('leads')

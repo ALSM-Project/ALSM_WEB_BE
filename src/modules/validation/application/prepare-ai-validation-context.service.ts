@@ -18,6 +18,9 @@ const REACT_TARGET_EXTENSIONS = new Set(['.tsx', '.jsx', '.ts', '.js']);
 
 export interface PreparedAiValidationContext {
   truncatedFileCount?: number;
+  coverageRatio?: number;
+  analyzedRangesCount?: number;
+  skippedRangesCount?: number;
   input: AiValidationInput;
   redactionCount: number;
   selectedFileCount: number;
@@ -64,6 +67,10 @@ export class PrepareAiValidationContextService {
 
     let redactionCount = 0;
     let truncatedFileCount = 0;
+    let totalLines = 0;
+    let analyzedLines = 0;
+    let analyzedRangesCount = 0;
+    let skippedRangesCount = 0;
     const prepare = (file: ValidationCodeFile): AiValidationCodeFile => {
       if (file.content.length > limits.maxFileCharacters) {
         this.contextTooLarge('A selected file exceeds the configured AI validation size limit');
@@ -77,20 +84,31 @@ export class PrepareAiValidationContextService {
 
       const sanitized = this.effectiveSanitizer.sanitizeCode(file.content, {
         filePath: file.path,
-        stripStandaloneCommentLines: isBmsOrDspf,
+        stripStandaloneCommentLines: true,
         allowBlocking: true,
       });
       redactionCount += sanitized.redactionCount;
 
+      const isJavaModel = !isBmsOrDspf && /Model\.java$/i.test(file.path);
+      const maxSnippetCharsPerFile = isBmsOrDspf
+        ? limits.maxFileCharacters
+        : isJavaModel
+          ? Math.min(limits.maxFileCharacters, 16_000)
+          : Math.min(limits.maxFileCharacters, 28_000);
+      const fullFileThresholdLines = isBmsOrDspf ? 2_000 : isJavaModel ? 250 : 600;
+
       const minimized = this.effectiveMinimizer.minimizeFile(
         { path: file.path, content: sanitized.content },
         {
-          maxSnippetCharsPerFile: isBmsOrDspf ? limits.maxFileCharacters : Math.min(limits.maxFileCharacters, 60_000),
-          // Keep full file context for BMS/DSPF and normal COBOL/Java files, while compacting huge files.
-          fullFileThresholdLines: isBmsOrDspf ? 2_000 : 1_200,
+          maxSnippetCharsPerFile,
+          fullFileThresholdLines,
         },
       );
       if (minimized.wasMinimized) truncatedFileCount++;
+      totalLines += minimized.lineCount;
+      analyzedLines += minimized.analyzedLineCount;
+      analyzedRangesCount += minimized.analyzedRangesCount;
+      skippedRangesCount += minimized.skippedRangesCount;
 
       return {
         path: file.path,
@@ -110,8 +128,13 @@ export class PrepareAiValidationContextService {
       this.contextTooLarge('Prepared context exceeds the configured AI validation size limit');
     }
 
+    const coverageRatio = totalLines > 0 ? Number((analyzedLines / totalLines).toFixed(4)) : 1;
+
     return {
       ...(truncatedFileCount ? { truncatedFileCount } : {}),
+      coverageRatio,
+      analyzedRangesCount,
+      skippedRangesCount,
       input: {
         conversionJobId: context.conversionJobId,
         sourceFiles: preparedSourceFiles,

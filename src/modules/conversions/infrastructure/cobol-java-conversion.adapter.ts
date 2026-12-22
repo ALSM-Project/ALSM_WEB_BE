@@ -50,6 +50,18 @@ interface ConversionReport {
 export class CobolJavaConversionAdapter implements OnModuleDestroy {
   private readonly logger = new Logger(CobolJavaConversionAdapter.name);
   private warmPool?: CobolWarmJvmPool;
+  private jarDigestCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+
+  private async getJarDigest(jarPath: string): Promise<string> {
+    const stat = await fs.promises.stat(jarPath);
+    const cached = this.jarDigestCache.get(jarPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.sha256;
+    }
+    const sha256 = createHash('sha256').update(await fs.promises.readFile(jarPath)).digest('hex');
+    this.jarDigestCache.set(jarPath, { mtimeMs: stat.mtimeMs, size: stat.size, sha256 });
+    return sha256;
+  }
 
   constructor(
     private readonly config: ConfigService,
@@ -68,10 +80,34 @@ export class CobolJavaConversionAdapter implements OnModuleDestroy {
     if (!enabled) return null;
     if (!this.warmPool) {
       const javaExecutable = this.config.get<string>('JAVA_EXECUTABLE') || 'java';
-      const poolSize = Number(this.config.get('ALSM_TOOL_WARM_POOL_SIZE')) || 2;
+      const configuredPool = Number(this.config.get('ALSM_TOOL_WARM_POOL_SIZE'));
+      const workerConcurrency = Number(this.config.get('CONVERSION_WORKER_CONCURRENCY')) || 2;
+      const poolSize =
+        Number.isFinite(configuredPool) && configuredPool > 0
+          ? configuredPool
+          : Math.min(4, Math.max(1, Math.trunc(workerConcurrency)));
       this.warmPool = new CobolWarmJvmPool(javaExecutable, jarPath, poolSize);
     }
     return this.warmPool;
+  }
+
+  async runWarmVerify(
+    jarPath: string,
+    projectDir: string,
+    outDir: string,
+    only: string[],
+    timeoutMs = 45_000,
+  ): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean } | null> {
+    const warmPool = this.getWarmPool(jarPath);
+    if (!warmPool) return null;
+    return warmPool.runBatch({
+      projectDir,
+      outDir,
+      basePackage: 'jp.co.alsm.batch',
+      only,
+      verify: false,
+      timeoutMs,
+    });
   }
 
   async execute(input: ConversionEngineInput): Promise<ConversionEngineOutput> {
@@ -171,10 +207,25 @@ export class CobolJavaConversionAdapter implements OnModuleDestroy {
       if (encoding) args.push('-encoding', encoding);
       // The build check (mvn compile of the result, stubbing what does not compile) needs Maven
       // on this machine and takes minutes on a large bundle, so it is opt-in.
-      if (String(this.config.get('CONVERSION_VERIFY_BUILD') ?? '').toLowerCase() !== 'true') {
+      const verify = String(this.config.get('CONVERSION_VERIFY_BUILD') ?? '').toLowerCase() === 'true';
+      if (!verify) {
         args.push('-noverify');
       }
-      const result = await runConversionTool(javaExecutable, args, { cwd: jobWorkDir, timeoutMs });
+      const warmPool = ownProgram && fs.existsSync(jarPath) ? this.getWarmPool(jarPath) : null;
+      const warmResult =
+        warmPool && ownProgram
+          ? await warmPool.runBatch({
+              projectDir: toolSourceDir,
+              outDir,
+              basePackage: BATCH_BASE_PACKAGE,
+              only: [ownProgram],
+              verify,
+              encoding: encoding || '',
+              timeoutMs,
+            })
+          : null;
+      const result =
+        warmResult ?? (await runConversionTool(javaExecutable, args, { cwd: jobWorkDir, timeoutMs }));
       if (result.timedOut) {
         throw new Error(`tool2java timed out after ${timeoutMs}ms`);
       }
@@ -271,10 +322,10 @@ export class CobolJavaConversionAdapter implements OnModuleDestroy {
         String(this.config.get('CONVERSION_VERIFY_BUILD') ?? '').toLowerCase() === 'true';
       await this.copyToolConfig(jarPath, workDir);
       const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-      const jarVersion = digest(await fs.promises.readFile(jarPath));
-      const toolConfig = await fs.promises
-        .readFile(path.join(workDir, 'Config.properties'))
-        .catch(() => Buffer.alloc(0));
+      const [jarVersion, toolConfig] = await Promise.all([
+        this.getJarDigest(jarPath),
+        fs.promises.readFile(path.join(workDir, 'Config.properties')).catch(() => Buffer.alloc(0)),
+      ]);
       const sources = await this.sourceSnapshot.prepare(
         organizationId,
         projectId,
@@ -287,10 +338,14 @@ export class CobolJavaConversionAdapter implements OnModuleDestroy {
       );
       const selected = new Map<string, ConversionEngineInput[]>();
       const prefix = 'sources/' + projectId + '/';
-      for (const input of inputs) {
-        const screen = input.screenId
-          ? await this.screens.findById(input.screenId, organizationId)
-          : null;
+      const resolvedScreens = await Promise.all(
+        inputs.map((input) =>
+          input.screenId ? this.screens.findById(input.screenId, organizationId) : Promise.resolve(null),
+        ),
+      );
+      for (let i = 0; i < inputs.length; i++) {
+        const input = inputs[i];
+        const screen = resolvedScreens[i];
         const reference = input.inputReference;
         if (
           !screen ||
@@ -394,37 +449,43 @@ export class CobolJavaConversionAdapter implements OnModuleDestroy {
       if (!report || !Array.isArray(report.succeeded) || !Array.isArray(report.failures)) {
         throw new Error('COBOL batch engine did not produce a supported conversion report');
       }
+      const publishTasks: Promise<void>[] = [];
       for (const [sourceFile, jobs] of selected) {
         const failures = report.failures.filter((item) => item.file === sourceFile);
         const succeeded = report.succeeded.filter((item) => item.file === sourceFile);
         for (const input of jobs) {
-          try {
-            if (failures.length) {
-              await this.recordFailures(input, failures);
-              throw new UnrecoverableError(
-                'COBOL translation failed: ' +
-                  failures
-                    .map(({ programId, reason }) => programId + ': ' + reason)
-                    .join(' | ')
-                    .slice(0, 1800),
-              );
-            }
-            if (succeeded.length !== 1)
-              throw new UnrecoverableError(
-                'COBOL program did not resolve uniquely in the project index',
-              );
-            output.set(
-              input.conversionJobId,
-              await this.publishProgram(outDir, input, succeeded[0]),
-            );
-          } catch (error) {
-            output.set(
-              input.conversionJobId,
-              error instanceof Error ? error : new Error('COBOL result publication failed'),
-            );
-          }
+          publishTasks.push(
+            (async () => {
+              try {
+                if (failures.length) {
+                  await this.recordFailures(input, failures);
+                  throw new UnrecoverableError(
+                    'COBOL translation failed: ' +
+                      failures
+                        .map(({ programId, reason }) => programId + ': ' + reason)
+                        .join(' | ')
+                        .slice(0, 1800),
+                  );
+                }
+                if (succeeded.length !== 1)
+                  throw new UnrecoverableError(
+                    'COBOL program did not resolve uniquely in the project index',
+                  );
+                output.set(
+                  input.conversionJobId,
+                  await this.publishProgram(outDir, input, succeeded[0]),
+                );
+              } catch (error) {
+                output.set(
+                  input.conversionJobId,
+                  error instanceof Error ? error : new Error('COBOL result publication failed'),
+                );
+              }
+            })(),
+          );
         }
       }
+      await Promise.all(publishTasks);
       return output;
     } finally {
       await fs.promises.rm(workDir, { recursive: true, force: true }).catch((error: unknown) => {

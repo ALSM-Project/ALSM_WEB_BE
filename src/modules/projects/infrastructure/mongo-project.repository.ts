@@ -86,7 +86,7 @@ export class MongoProjectRepository implements ProjectRepository {
       const orgObjId = toValidObjectId(organizationId);
       filter.organizationId = { $in: [orgObjId, organizationId] };
     }
-    return (await this.model.find(filter).sort({ createdAt: -1 }).exec()).map((doc) => this.map(doc));
+    return (await this.model.find(filter).sort({ createdAt: -1, _id: -1 }).lean().exec()).map((doc) => this.map(doc as ProjectDocument));
   }
 
   async findByCreatedBy(userId: string): Promise<ProjectRecord[]> {
@@ -95,7 +95,7 @@ export class MongoProjectRepository implements ProjectRepository {
       deletedAt: { $exists: false },
       $or: [{ createdBy: userObjId }, { createdBy: userId }],
     };
-    return (await this.model.find(filter).sort({ createdAt: -1 }).exec()).map((doc) => this.map(doc));
+    return (await this.model.find(filter).sort({ createdAt: -1, _id: -1 }).lean().exec()).map((doc) => this.map(doc as ProjectDocument));
   }
 
   async update(
@@ -212,7 +212,7 @@ export class MongoProjectRepository implements ProjectRepository {
     if (organizationId?.trim()) {
       filter.organizationId = { $in: [toValidObjectId(organizationId), organizationId] };
     }
-    return (await this.model.find(filter).sort({ createdAt: -1 }).exec()).map((doc) => this.map(doc));
+    return (await this.model.find(filter).sort({ createdAt: -1, _id: -1 }).exec()).map((doc) => this.map(doc));
   }
 
   async findByAssignedTeamLead(teamLeadId: string, organizationId?: string): Promise<ProjectRecord[]> {
@@ -224,7 +224,7 @@ export class MongoProjectRepository implements ProjectRepository {
     if (organizationId?.trim()) {
       filter.organizationId = { $in: [toValidObjectId(organizationId), organizationId] };
     }
-    return (await this.model.find(filter).sort({ createdAt: -1 }).exec()).map((doc) => this.map(doc));
+    return (await this.model.find(filter).sort({ createdAt: -1, _id: -1 }).exec()).map((doc) => this.map(doc));
   }
 
   async assignStaff(
@@ -286,7 +286,7 @@ export class MongoProjectRepository implements ProjectRepository {
 
   private map(doc: ProjectDocument): ProjectRecord {
     return {
-      id: doc.id,
+      id: doc.id ?? (doc._id ? String(doc._id) : ''),
       organizationId: (doc.organizationId || '').toString(),
       name: doc.name,
       description: doc.description,

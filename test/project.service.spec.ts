@@ -35,7 +35,10 @@ describe('ProjectService organization isolation', () => {
     authorization as unknown as OrganizationAuthorizationService,
     audit as unknown as AuditRepository,
   );
-  beforeEach(() => jest.resetAllMocks());
+  beforeEach(() => {
+    jest.resetAllMocks();
+    audit.append.mockResolvedValue(undefined);
+  });
   it('creates a project in the validated organization, never a body-provided one', async () => {
     organizations.resolve.mockResolvedValue({
       id: 'org-a',

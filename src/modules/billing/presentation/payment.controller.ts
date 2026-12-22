@@ -200,8 +200,13 @@ export class PaymentController {
       (tx) => tx.id === 0 || (tx.description && tx.description.toLowerCase().includes('thu nghiem')),
     );
 
-    // Validate the webhook auth (supports secure-token header, authorization header, and test call passthrough)
-    const isValid = this.paymentService.validateCassoWebhook(authHeader, secureToken, isTestCall);
+    // Validate the webhook auth (supports V2 HMAC X-Casso-Signature, V1 secure-token, and authorization header)
+    const isValid = this.paymentService.validateCassoWebhook(
+      authHeader,
+      secureToken,
+      isTestCall,
+      req?.body ?? payload,
+    );
     if (!isValid) {
       this.logger.warn(`Invalid Casso webhook authorization. Provider credentials did not match.`);
       throw new UnauthorizedException('Invalid webhook authorization');

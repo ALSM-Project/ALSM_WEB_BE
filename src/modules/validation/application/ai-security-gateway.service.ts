@@ -429,6 +429,22 @@ export class AiSecurityGatewayService {
         originalTargetChars: request.targetContent.length,
       };
     } catch (error) {
+      if (error instanceof AiRateLimitExceededError) {
+        await this.auditBlockedCall(
+          {
+            actorUserId: request.actorUserId,
+            organizationId: request.organizationId,
+            organization: request.organization,
+            projectId: request.projectId,
+            conversionJobId: request.conversionJobId,
+            conversionType: request.conversionType,
+            operation: 'AI_SUGGESTED_FIX',
+          },
+          'AI_RATE_LIMIT_BLOCKED',
+          error.code,
+        );
+        throw error;
+      }
       const code =
         error instanceof ValidationExecutionError
           ? error.code

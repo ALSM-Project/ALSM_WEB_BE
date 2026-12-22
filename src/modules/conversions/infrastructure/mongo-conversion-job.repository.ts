@@ -48,7 +48,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
     const orgObjId = toValidObjectId(organizationId);
     const docs = await this.model
       .find({ projectId: projObjId, organizationId: orgObjId })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .exec();
     return docs.map((doc) => this.map(doc));
   }
@@ -79,7 +79,7 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
         projectId: projObjId,
         $or: screenConditions,
       })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .exec();
     return docs.map((doc) => this.map(doc));
   }

@@ -104,7 +104,22 @@ export class ExportCodeService {
     const projectName = config.projectName || 'Modernized System';
     const fileTree = this.buildFileTree(config, projectName, screens, migratedData);
     const metrics = this.calculateMetrics(screens, fileTree);
-    return { fileTree, metrics };
+    const previewTree =
+      config.includeFileContent === false ? this.stripFileContents(fileTree) : fileTree;
+    return { fileTree: previewTree, metrics };
+  }
+
+  private stripFileContents(items: ExportFileItem[]): ExportFileItem[] {
+    return items.map((item) => {
+      if (item.type === 'dir') {
+        return {
+          ...item,
+          children: item.children ? this.stripFileContents(item.children) : undefined,
+        };
+      }
+      const { content: _content, binaryContent: _binaryContent, ...rest } = item;
+      return rest;
+    });
   }
 
   /**
@@ -168,13 +183,21 @@ export class ExportCodeService {
     };
   }
 
+  private cloneFileTree(items: ExportFileItem[]): ExportFileItem[] {
+    return items.map((item) =>
+      item.type === 'dir'
+        ? { ...item, children: item.children ? this.cloneFileTree(item.children) : undefined }
+        : { ...item },
+    );
+  }
+
   async applyReadyToRunOverlay(
     tree: ExportFileItem[],
     artifactType: ArtifactType,
     artifactBuffer: Buffer,
     config: ExportConfiguration,
   ): Promise<ExportFileItem[]> {
-    const cloned: ExportFileItem[] = JSON.parse(JSON.stringify(tree));
+    const cloned: ExportFileItem[] = this.cloneFileTree(tree);
     const rootChildren = cloned[0]?.type === 'dir' && cloned[0].children ? cloned[0].children : cloned;
     const projectName = config.projectName || 'Modernized System';
 
@@ -336,7 +359,11 @@ export class ExportCodeService {
           }
         } else if (item.binaryContent !== undefined) {
           const unixPermissions = item.name === 'mvnw' || item.name === 'import-data.sh' ? 0o755 : 0o644;
-          currentFolder.file(item.name, item.binaryContent, { unixPermissions });
+          const isPrecompressed = /\.(jar|zip|gz|png|jpg)$/i.test(item.name);
+          currentFolder.file(item.name, item.binaryContent, {
+            unixPermissions,
+            ...(isPrecompressed ? { compression: 'STORE' } : {}),
+          });
         } else if (item.content !== undefined) {
           const unixPermissions = item.name === 'mvnw' || item.name === 'import-data.sh' ? 0o755 : 0o644;
           currentFolder.file(item.name, item.content, { unixPermissions });
@@ -354,7 +381,7 @@ export class ExportCodeService {
       type: 'nodebuffer',
       platform: 'UNIX',
       compression: 'DEFLATE',
-      compressionOptions: { level: 9 },
+      compressionOptions: { level: 1 },
     });
   }
 
@@ -368,50 +395,56 @@ export class ExportCodeService {
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
     await this.projects.getForOrganization(projectId, organization.id);
 
+    const resolvedScreens = await Promise.all(
+      config.selectedScreenIds.map(async (screenId) => {
+        const jobsForScreen = await this.jobs.listByScreen(projectId, screenId, organization.id);
+        const latestCompleted = jobsForScreen
+          .filter((job) => job.status === ConversionJobStatus.COMPLETED && job.resultReference)
+          .sort((a, b) => (b.completedAt?.getTime() ?? 0) - (a.completedAt?.getTime() ?? 0))[0];
+
+        if (!latestCompleted?.resultReference) {
+          return {
+            ref: null as string | null,
+            screen: {
+              screenId,
+              componentName: this.getComponentName(screenId),
+              files: [],
+              language: 'typescript' as const,
+            },
+          };
+        }
+
+        const isJavaJob = latestCompleted.toolVersion === 'tool2java';
+        const stored = await this.storage.readFiles(latestCompleted.resultReference);
+        const files = isJavaJob
+          ? stored
+              .filter((f) => f.relativePath.toLowerCase().endsWith('.java'))
+              .map((f) => ({ relativePath: f.relativePath, content: f.content.toString('utf8') }))
+          : stored
+              .filter(
+                (f) =>
+                  f.relativePath.toLowerCase().endsWith('.tsx') &&
+                  !f.relativePath.toLowerCase().endsWith('routes.tsx'),
+              )
+              .map((f) => ({ relativePath: f.relativePath, content: f.content.toString('utf8') }));
+
+        return {
+          ref: `${screenId}:${latestCompleted.id}:${latestCompleted.resultReference}`,
+          screen: {
+            screenId,
+            componentName: this.getComponentName(files[0]?.relativePath ?? screenId),
+            files,
+            language: (isJavaJob ? 'java' : 'typescript') as 'java' | 'typescript',
+          },
+        };
+      }),
+    );
+
     const screens: ScreenExport[] = [];
     const conversionResultRefs: string[] = [];
-    for (const screenId of config.selectedScreenIds) {
-      const jobsForScreen = await this.jobs.listByScreen(projectId, screenId, organization.id);
-      const latestCompleted = jobsForScreen
-        .filter((job) => job.status === ConversionJobStatus.COMPLETED && job.resultReference)
-        .sort((a, b) => (b.completedAt?.getTime() ?? 0) - (a.completedAt?.getTime() ?? 0))[0];
-
-      if (!latestCompleted?.resultReference) {
-        screens.push({
-          screenId,
-          componentName: this.getComponentName(screenId),
-          files: [],
-          language: 'typescript',
-        });
-        continue;
-      }
-
-      conversionResultRefs.push(`${screenId}:${latestCompleted.id}:${latestCompleted.resultReference}`);
-
-      // toolVersion tells us which conversion engine produced this job's output:
-      // 'tool2java' (COBOL->Java) writes .java files, everything else (convert2fe,
-      // BMS/DSPF->React) writes .tsx files. Without this branch, COBOL jobs' real
-      // output was always filtered out by the .tsx-only check below.
-      const isJavaJob = latestCompleted.toolVersion === 'tool2java';
-      const stored = await this.storage.readFiles(latestCompleted.resultReference);
-      const files = isJavaJob
-        ? stored
-            .filter((f) => f.relativePath.toLowerCase().endsWith('.java'))
-            .map((f) => ({ relativePath: f.relativePath, content: f.content.toString('utf8') }))
-        : stored
-            .filter(
-              (f) =>
-                f.relativePath.toLowerCase().endsWith('.tsx') &&
-                !f.relativePath.toLowerCase().endsWith('routes.tsx'),
-            )
-            .map((f) => ({ relativePath: f.relativePath, content: f.content.toString('utf8') }));
-
-      screens.push({
-        screenId,
-        componentName: this.getComponentName(files[0]?.relativePath ?? screenId),
-        files,
-        language: isJavaJob ? 'java' : 'typescript',
-      });
+    for (const item of resolvedScreens) {
+      if (item.ref) conversionResultRefs.push(item.ref);
+      screens.push(item.screen);
     }
     return { screens, organizationId: organization.id, conversionResultRefs };
   }

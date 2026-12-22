@@ -137,6 +137,45 @@ export function selectContract(
   return { effective, contract: null, state: 'NONE' };
 }
 
+export const CONTRACT_ENTITLEMENT_PROJECTION = {
+  _id: 1,
+  organizationId: 1,
+  contractNumber: 1,
+  status: 1,
+  lifecycleStatus: 1,
+  activationStatus: 1,
+  activatedAt: 1,
+  effectiveDate: 1,
+  createdAt: 1,
+  endDate: 1,
+  serviceMode: 1,
+  contractType: 1,
+  plan: 1,
+  packageTitle: 1,
+  title: 1,
+  scope: 1,
+  screensQuota: 1,
+  maxScreens: 1,
+  programsQuota: 1,
+  maxPrograms: 1,
+  quotas: 1,
+  contractCapacity: 1,
+  storageGb: 1,
+  billingTerms: 1,
+  signedBillingTerms: 1,
+  billingCurrentTerms: 1,
+  billingSignedAt: 1,
+  billingMilestones: 1,
+  billingAmendments: 1,
+  billingPendingAmendment: 1,
+  billingCompletedAt: 1,
+  billingAccessStatus: 1,
+  legacyBillingLink: 1,
+  commercialTerms: 1,
+  totalValue: 1,
+  currency: 1,
+} as const;
+
 /** Reads the contracts of exactly one workspace and applies the selection rule. Errors propagate. */
 export async function resolveWorkspaceContract(
   db: EntitlementDb,
@@ -145,6 +184,9 @@ export async function resolveWorkspaceContract(
   options: { managed?: boolean; now?: Date } = {},
 ): Promise<ResolvedContracts> {
   if (!organizationId) return { effective: [], contract: null, state: 'NONE' };
-  const contracts = await db.collection('contracts').find(tenantFilter(organizationId)).toArray();
+  const contracts = await db
+    .collection('contracts')
+    .find(tenantFilter(organizationId), { projection: CONTRACT_ENTITLEMENT_PROJECTION })
+    .toArray();
   return selectContract(contracts, organization, options);
 }

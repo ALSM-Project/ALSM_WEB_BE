@@ -280,7 +280,18 @@ describe('ConversionJobService', () => {
       const sourceDir = path.join(tmpRoot, 'sources', 'p1');
       fs.mkdirSync(sourceDir, { recursive: true });
       const sourcePath = path.join(sourceDir, 'COACTUPC.cbl');
-      fs.writeFileSync(sourcePath, '       IDENTIFICATION DIVISION.\n', 'utf8');
+      fs.writeFileSync(
+        sourcePath,
+        [
+          '       IDENTIFICATION DIVISION.',
+          '       PROGRAM-ID. COACTUPC.',
+          '       PROCEDURE DIVISION.',
+          "           DSPLAY 'HI'.",
+          '           STOP RUN.',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
 
       screens.findById.mockResolvedValue({
         id: 's1',
@@ -307,8 +318,25 @@ describe('ConversionJobService', () => {
           });
           return {
             output: {
-              fixedSource: '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. COACTUPC.\n',
+              fixedSource: [
+                '       IDENTIFICATION DIVISION.',
+                '       PROGRAM-ID. COACTUPC.',
+                '       PROCEDURE DIVISION.',
+                "           DISPLAY 'HI'.",
+                '           STOP RUN.',
+                '',
+              ].join('\n'),
               summary: 'Fixed COBOL syntax',
+              deterministicApplied: false,
+              requiresReview: false,
+              semanticWarnings: [],
+              patches: [
+                {
+                  startLine: 4,
+                  endLine: 4,
+                  replacement: "           DISPLAY 'HI'.",
+                },
+              ],
             },
           };
         }),
@@ -329,7 +357,11 @@ describe('ConversionJobService', () => {
         openAiClient,
       );
 
-      await remediateService.aiRemediate('u1', 'org-a', 'p1', 's1');
+      const run = await remediateService.aiRemediate('u1', 'org-a', 'p1', 's1');
+      for (let i = 0; i < 500; i += 1) {
+        if (run.status === 'COMPLETED' || run.status === 'FAILED' || run.status === 'REQUIRES_REVIEW') break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
       expect(openAiClient.generateJson).toHaveBeenCalledTimes(1);
       expect(fs.readFileSync(sourcePath, 'utf8')).toContain('PROGRAM-ID. COACTUPC.');
       expect(jobs.create).toHaveBeenCalledWith(expect.objectContaining({ screenId: 's1' }));

@@ -31,7 +31,8 @@ export class OpenAiValidatorAdapter implements AiValidatorPort {
 
   async validate(input: AiValidationInput): Promise<AiValidationResult> {
     const metadata = this.getMetadata();
-    const maxFindings = this.config.getOrThrow<number>('AI_MAX_FINDINGS');
+    const configuredMax = this.config.getOrThrow<number>('AI_MAX_FINDINGS');
+    const maxFindings = Math.min(Math.max(1, configuredMax), 8);
     const prompt = buildAiValidationPrompt(input, metadata.promptVersion);
     const { output } = await this.openAiClient.generateJson({
       model: metadata.model,

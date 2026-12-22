@@ -21,6 +21,7 @@ import {
   ScreenStatus,
 } from '../../screens/domain/screen.types';
 import { CopybookDependencyBlockedError } from '../domain/copybook-dependency-blocked.error';
+import { classifyConversionError } from '../domain/conversion-error-classifier';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { ReadyToRunPrebuildService } from '../application/ready-to-run-prebuild.service';
 import { TriggerAiValidationService } from '../../validation/application/trigger-ai-validation.service';
@@ -347,10 +348,8 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'External conversion engine failed';
-      const code =
-        error instanceof CopybookDependencyBlockedError
-          ? 'COPYBOOK_DEPENDENCY_BLOCKED'
-          : 'CONVERSION_ENGINE_UNAVAILABLE';
+      const classified = classifyConversionError(error);
+      const code = classified.code;
       // A lost owner must not release or fail a newer owner's execution.
       if (leaseLost) throw error;
       const attemptsAllowed = queueJob.opts.attempts ?? 1;

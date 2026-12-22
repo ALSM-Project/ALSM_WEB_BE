@@ -8,7 +8,13 @@ describe('UC-68 sales reports', () => {
   let service: SalesCrmService;
 
   beforeEach(() => {
-    leadModel = { find: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }) };
+    leadModel = {
+      find: jest.fn().mockReturnValue({
+        select: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      }),
+    };
     service = new SalesCrmService(
       leadModel as never,
       {} as never,
@@ -35,8 +41,10 @@ describe('UC-68 sales reports', () => {
 
   it('exports only rows in the same organization and reporting period', async () => {
     const exec = jest.fn().mockResolvedValue([]);
-    const sort = jest.fn().mockReturnValue({ exec });
-    leadModel.find.mockReturnValue({ sort });
+    const lean = jest.fn().mockReturnValue({ exec });
+    const sort = jest.fn().mockReturnValue({ lean, exec });
+    const select = jest.fn().mockReturnValue({ sort, lean, exec });
+    leadModel.find.mockReturnValue({ select, sort });
 
     await service.exportSalesReportsCsv(organizationId, 'YTD');
 
@@ -45,6 +53,6 @@ describe('UC-68 sales reports', () => {
       expect.arrayContaining([expect.objectContaining({ organizationId: new Types.ObjectId(organizationId) })]),
     );
     expect(filter.createdAt.$gte).toEqual(new Date(Date.UTC(new Date().getUTCFullYear(), 0, 1)));
-    expect(sort).toHaveBeenCalledWith({ createdAt: -1 });
+    expect(sort).toHaveBeenCalledWith({ createdAt: -1, _id: -1 });
   });
 });

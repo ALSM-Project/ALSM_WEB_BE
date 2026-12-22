@@ -53,6 +53,127 @@ export class OrganizationUsageService {
     private readonly audit: AuditRepository,
   ) {}
 
+  /** Bulk-computes screen usage, active projects, and last job across many orgs in 4 queries instead of 4*N. */
+  private async computeBulkOrgMetrics(
+    orgs: OrganizationDocument[],
+    includeProjectAndLastJob: boolean,
+  ): Promise<Map<string, { screensCount: number; activeProjectsCount: number; lastCreatedAt?: Date }> | null> {
+    const db = this.conversionJobModel?.db;
+    if (!db || typeof db.collection !== 'function' || typeof this.conversionJobModel.aggregate !== 'function') {
+      return null;
+    }
+    if (orgs.length === 0) return new Map();
+
+    const now = new Date();
+    const defaultStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const orgObjIds = orgs.map((o) => o._id as Types.ObjectId);
+    const contractObjIds = Array.from(
+      new Set(
+        orgs
+          .map((o) => String(o.contractId ?? ''))
+          .filter((id) => Types.ObjectId.isValid(id)),
+      ),
+    ).map((id) => new Types.ObjectId(id));
+
+    const contractsPromise =
+      contractObjIds.length > 0
+        ? db
+            .collection('contracts')
+            .find(
+              { _id: { $in: contractObjIds } },
+              { projection: { activatedAt: 1, effectiveDate: 1, createdAt: 1 } },
+            )
+            .toArray()
+        : Promise.resolve([] as any[]);
+
+    const activeProjectsPromise =
+      includeProjectAndLastJob && typeof this.projectModel.aggregate === 'function'
+        ? this.projectModel.aggregate<{ _id: Types.ObjectId; count: number }>([
+            { $match: { organizationId: { $in: orgObjIds }, deletedAt: null } },
+            { $group: { _id: '$organizationId', count: { $sum: 1 } } },
+          ])
+        : Promise.resolve([] as Array<{ _id: Types.ObjectId; count: number }>);
+
+    const lastJobsPromise = includeProjectAndLastJob
+      ? this.conversionJobModel.aggregate<{ _id: Types.ObjectId; lastCreatedAt: Date }>([
+          { $match: { organizationId: { $in: orgObjIds } } },
+          { $group: { _id: '$organizationId', lastCreatedAt: { $max: '$createdAt' } } },
+        ])
+      : Promise.resolve([] as Array<{ _id: Types.ObjectId; lastCreatedAt: Date }>);
+
+    const contracts = await contractsPromise;
+    const contractMap = new Map(contracts.map((c: any) => [String(c._id), c]));
+
+    const sinceByOrgId = new Map<string, Date>();
+    let minSinceDate = defaultStart;
+    for (const org of orgs) {
+      const c = org.contractId ? contractMap.get(String(org.contractId)) : null;
+      const start =
+        c &&
+        [c.activatedAt, c.effectiveDate, c.createdAt]
+          .map((v) => (v ? new Date(v) : null))
+          .find((v) => v && Number.isFinite(v.getTime()));
+      const orgStart = start || defaultStart;
+      sinceByOrgId.set(String(org._id), orgStart);
+      if (orgStart < minSinceDate) minSinceDate = orgStart;
+    }
+
+    const [completedRows, activeProjRows, lastJobRows] = await Promise.all([
+      this.conversionJobModel.aggregate<{
+        organizationId: Types.ObjectId;
+        conversionType?: string;
+        item: unknown;
+        completedAt: Date;
+      }>([
+        {
+          $match: {
+            organizationId: { $in: orgObjIds },
+            status: 'COMPLETED',
+            completedAt: { $gte: minSinceDate },
+          },
+        },
+        {
+          $project: {
+            organizationId: 1,
+            conversionType: 1,
+            item: { $ifNull: ['$screenId', '$_id'] },
+            completedAt: 1,
+          },
+        },
+      ]),
+      activeProjectsPromise,
+      lastJobsPromise,
+    ]);
+
+    const seenItemsByOrg = new Map<string, Set<string>>();
+    for (const row of completedRows) {
+      const orgKey = String(row.organizationId);
+      const since = sinceByOrgId.get(orgKey) ?? defaultStart;
+      if (!row.completedAt || new Date(row.completedAt) < since) continue;
+      if (row.conversionType === 'COBOL_TO_JAVA') continue;
+      let set = seenItemsByOrg.get(orgKey);
+      if (!set) {
+        set = new Set<string>();
+        seenItemsByOrg.set(orgKey, set);
+      }
+      set.add(`${row.conversionType ?? ''}::${String(row.item)}`);
+    }
+
+    const projCountByOrg = new Map(activeProjRows.map((r) => [String(r._id), r.count]));
+    const lastJobByOrg = new Map(lastJobRows.map((r) => [String(r._id), r.lastCreatedAt]));
+
+    const result = new Map<string, { screensCount: number; activeProjectsCount: number; lastCreatedAt?: Date }>();
+    for (const org of orgs) {
+      const orgKey = String(org._id);
+      result.set(orgKey, {
+        screensCount: seenItemsByOrg.get(orgKey)?.size ?? 0,
+        activeProjectsCount: projCountByOrg.get(orgKey) ?? 0,
+        lastCreatedAt: lastJobByOrg.get(orgKey),
+      });
+    }
+    return result;
+  }
+
   /** Same count the customer sees on the billing page. */
   private async countConvertedScreens(org: OrganizationDocument): Promise<number> {
     const since = await usagePeriodStart(this.conversionJobModel, org);
@@ -144,8 +265,12 @@ export class OrganizationUsageService {
     const totalConsumedStorageGb = 0;
 
     const now = new Date();
+    const bulk = await this.computeBulkOrgMetrics(orgs, false);
+    const counts = bulk
+      ? orgs.map((org) => bulk.get(String(org._id))?.screensCount ?? 0)
+      : await Promise.all(orgs.map((org) => this.countConvertedScreens(org as unknown as OrganizationDocument)));
 
-    for (const org of orgs) {
+    orgs.forEach((org, idx) => {
       if (org.status === 'ACTIVE' || org.status === 'TRIAL') {
         activeOrganizations++;
       } else if (org.status === 'SUSPENDED') {
@@ -157,7 +282,7 @@ export class OrganizationUsageService {
       totalAllocatedScreenCapacity += screenCap;
       totalAllocatedStorageGb += storageCap;
 
-      const screensCount = await this.countConvertedScreens(org);
+      const screensCount = counts[idx] ?? 0;
       totalConsumedScreenCapacity += screensCount;
 
       let daysUntilExpiry: number | undefined;
@@ -169,13 +294,13 @@ export class OrganizationUsageService {
         }
       }
 
-      const health = this.computeUsageHealth(org, screensCount, screenCap, daysUntilExpiry);
+      const health = this.computeUsageHealth(org as unknown as OrganizationDocument, screensCount, screenCap, daysUntilExpiry);
       if (health === UsageHealthStatus.NEAR_LIMIT) {
         nearQuotaOrganizations++;
       } else if (health === UsageHealthStatus.EXCEEDED || health === UsageHealthStatus.AT_LIMIT) {
         exceededQuotaOrganizations++;
       }
-    }
+    });
 
     return {
       totalOrganizations,
@@ -228,16 +353,33 @@ export class OrganizationUsageService {
     const orgs = await this.orgModel.find(filter).sort({ createdAt: -1 }).exec();
     const now = new Date();
 
+    const bulk = await this.computeBulkOrgMetrics(orgs, true);
+    const perOrgMetrics = bulk
+      ? orgs.map((org) => {
+          const m = bulk.get(String(org._id));
+          return {
+            org,
+            screensCount: m?.screensCount ?? 0,
+            activeProjectsCount: m?.activeProjectsCount ?? 0,
+            lastJob: m?.lastCreatedAt ? { createdAt: m.lastCreatedAt } : null,
+          };
+        })
+      : await Promise.all(
+          orgs.map(async (org) => {
+            const orgId = org._id as Types.ObjectId;
+            const [screensCount, activeProjectsCount, lastJob] = await Promise.all([
+              this.countConvertedScreens(org),
+              this.projectModel.countDocuments({ organizationId: orgId, deletedAt: null }),
+              this.conversionJobModel.findOne({ organizationId: orgId }).sort({ createdAt: -1 }).select('createdAt').exec(),
+            ]);
+            return { org, screensCount, activeProjectsCount, lastJob };
+          }),
+        );
+
     const items: OrganizationUsageItem[] = [];
 
-    for (const org of orgs) {
-      const orgId = org._id as Types.ObjectId;
-
-      const [screensCount, activeProjectsCount, lastJob] = await Promise.all([
-        this.countConvertedScreens(org),
-        this.projectModel.countDocuments({ organizationId: orgId, deletedAt: null }),
-        this.conversionJobModel.findOne({ organizationId: orgId }).sort({ createdAt: -1 }).select('createdAt').exec(),
-      ]);
+    for (const { org, screensCount, activeProjectsCount, lastJob } of perOrgMetrics) {
+      const orgIdStr = (org as any).id || String(org._id);
 
       const screenCap = org.contractCapacity?.screenCapacity || org.limits?.maxScreens || 20;
       const projectCap = org.contractCapacity?.projectCapacity || org.limits?.maxProjects || 10;
@@ -267,14 +409,14 @@ export class OrganizationUsageService {
         contractStatus = 'TRIAL';
       }
 
-      const health = this.computeUsageHealth(org, screensCount, screenCap, daysUntilExpiry);
+      const health = this.computeUsageHealth(org as unknown as OrganizationDocument, screensCount, screenCap, daysUntilExpiry);
 
       if (query.health && health !== query.health) {
         continue;
       }
 
       items.push({
-        organizationId: org.id,
+        organizationId: orgIdStr,
         name: org.name,
         normalizedName: org.normalizedName,
         companyName: org.name,
@@ -381,42 +523,49 @@ export class OrganizationUsageService {
         .exec(),
     ]);
 
-    // Compute monthly usage trends (past 6 months)
-    const monthlyTrends: MonthlyUsageTrend[] = [];
+    // Compute monthly usage trends (past 6 months) in parallel
     const now = new Date();
-    for (let i = 5; i >= 0; i--) {
+    const monthBuckets = Array.from({ length: 6 }, (_, idx) => {
+      const i = 5 - idx;
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
       const nextMonth = new Date(d.getFullYear(), d.getMonth() + 1, 1);
-      const year = d.getFullYear();
-      const month = d.getMonth() + 1;
-      const monthLabel = d.toLocaleString('en-US', { month: 'short', year: 'numeric' });
+      return {
+        d,
+        nextMonth,
+        year: d.getFullYear(),
+        month: d.getMonth() + 1,
+        monthLabel: d.toLocaleString('en-US', { month: 'short', year: 'numeric' }),
+      };
+    });
 
-      const [screensInMonth, successfulJobs, failedJobs] = await Promise.all([
-        this.screenModel.countDocuments({
-          organizationId: orgId,
-          createdAt: { $gte: d, $lt: nextMonth },
-        }),
-        this.conversionJobModel.countDocuments({
-          organizationId: orgId,
-          status: 'COMPLETED',
-          createdAt: { $gte: d, $lt: nextMonth },
-        }),
-        this.conversionJobModel.countDocuments({
-          organizationId: orgId,
-          status: 'FAILED',
-          createdAt: { $gte: d, $lt: nextMonth },
-        }),
-      ]);
-
-      monthlyTrends.push({
-        year,
-        month,
-        monthLabel,
-        screensConverted: screensInMonth,
-        successfulJobs,
-        failedJobs,
-      });
-    }
+    const monthlyTrends: MonthlyUsageTrend[] = await Promise.all(
+      monthBuckets.map(async ({ d, nextMonth, year, month, monthLabel }) => {
+        const [screensInMonth, successfulJobs, failedJobs] = await Promise.all([
+          this.screenModel.countDocuments({
+            organizationId: orgId,
+            createdAt: { $gte: d, $lt: nextMonth },
+          }),
+          this.conversionJobModel.countDocuments({
+            organizationId: orgId,
+            status: 'COMPLETED',
+            createdAt: { $gte: d, $lt: nextMonth },
+          }),
+          this.conversionJobModel.countDocuments({
+            organizationId: orgId,
+            status: 'FAILED',
+            createdAt: { $gte: d, $lt: nextMonth },
+          }),
+        ]);
+        return {
+          year,
+          month,
+          monthLabel,
+          screensConverted: screensInMonth,
+          successfulJobs,
+          failedJobs,
+        };
+      }),
+    );
 
     const screenCap = org.contractCapacity?.screenCapacity || org.limits?.maxScreens || 20;
     const projectCap = org.contractCapacity?.projectCapacity || org.limits?.maxProjects || 10;
