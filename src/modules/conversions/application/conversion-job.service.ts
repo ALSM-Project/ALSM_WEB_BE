@@ -1780,8 +1780,8 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       await fs.promises.writeFile(patchedArchivePath, remediated.fixedSource, 'utf8');
       await fs.promises.writeFile(ctx.targetFilePath, remediated.fixedSource, 'utf8');
 
-      await this.audit
-        .append({
+      await Promise.resolve(
+        this.audit.append({
           actorUserId: ctx.userId,
           organizationId: ctx.organizationId,
           action: 'AI_REMEDIATION_APPLIED',
@@ -1798,8 +1798,8 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
             requiresReview: String(remediated.requiresReview),
             remediatedFileReference: `remediations/${ctx.projectId}/${run.runId}/${ctx.screenName}.patched`,
           },
-        })
-        .catch(() => {});
+        }),
+      ).catch(() => {});
 
       this.logger.log(
         `[AI Remediation] Patched ${ctx.screenName} (provider=${remediated.provider}, parserVerified=${parserVerified}, requiresReview=${remediated.requiresReview}): ${remediated.summary}`,

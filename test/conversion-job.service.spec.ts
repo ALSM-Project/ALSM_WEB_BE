@@ -1,6 +1,11 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ConversionJobService } from '../src/modules/conversions/application/conversion-job.service';
+import { AiOutboundAccountingService } from '../src/modules/validation/infrastructure/ai-outbound-accounting.service';
+import { OpenAiResponsesClient } from '../src/modules/validation/infrastructure/openai-responses.client';
 import {
   ConversionJobRepository,
   ConversionPriority,
@@ -266,5 +271,104 @@ describe('ConversionJobService', () => {
       response: expect.objectContaining({ code: 'CONVERSION_SOURCE_NOT_ACCESSIBLE' }),
     });
     expect(jobs.retry).not.toHaveBeenCalled();
+  });
+  it('executes aiRemediate inside an AI outbound scope so accounting does not reject with AI_OUTBOUND_POLICY_REQUIRED', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alsm-remediate-'));
+    const prevStorageRoot = process.env.STORAGE_ROOT;
+    process.env.STORAGE_ROOT = tmpRoot;
+    try {
+      const sourceDir = path.join(tmpRoot, 'sources', 'p1');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      const sourcePath = path.join(sourceDir, 'COACTUPC.cbl');
+      fs.writeFileSync(
+        sourcePath,
+        [
+          '       IDENTIFICATION DIVISION.',
+          '       PROGRAM-ID. COACTUPC.',
+          '       PROCEDURE DIVISION.',
+          "           DSPLAY 'HI'.",
+          '           STOP RUN.',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      screens.findById.mockResolvedValue({
+        id: 's1',
+        projectId: 'p1',
+        organizationId: 'org-a',
+        name: 'COACTUPC.cbl',
+      });
+      jobs.listByScreen.mockResolvedValue([
+        { id: 'job-failed', status: ConversionJobStatus.FAILED, errorMessage: 'ParseException' },
+      ]);
+
+      const aiConfig = new ConfigService({
+        AI_VALIDATION_ENABLED: true,
+        AI_PROVIDER: 'openai',
+        OPENAI_MODEL: 'gpt-5-mini',
+      });
+      const accounting = new AiOutboundAccountingService(aiConfig, {} as never);
+      const openAiClient = {
+        generateJson: jest.fn(async () => {
+          await expect(
+            accounting.send('openai', 'gpt-5-mini', { body: '{}' }, async () => new Response('{}')),
+          ).rejects.toMatchObject({
+            response: expect.objectContaining({ code: 'AI_PROVIDER_PROFILE_UNAPPROVED' }),
+          });
+          return {
+            output: {
+              fixedSource: [
+                '       IDENTIFICATION DIVISION.',
+                '       PROGRAM-ID. COACTUPC.',
+                '       PROCEDURE DIVISION.',
+                "           DISPLAY 'HI'.",
+                '           STOP RUN.',
+                '',
+              ].join('\n'),
+              summary: 'Fixed COBOL syntax',
+              deterministicApplied: false,
+              requiresReview: false,
+              semanticWarnings: [],
+              patches: [
+                {
+                  startLine: 4,
+                  endLine: 4,
+                  replacement: "           DISPLAY 'HI'.",
+                },
+              ],
+            },
+          };
+        }),
+      } as unknown as OpenAiResponsesClient;
+
+      const remediateService = new ConversionJobService(
+        jobs as unknown as ConversionJobRepository,
+        queue as unknown as ConversionQueuePort,
+        projects as unknown as ProjectService,
+        context as unknown as OrganizationContextService,
+        authorization as unknown as OrganizationAuthorizationService,
+        audit as unknown as AuditRepository,
+        screens as unknown as ScreenRepository,
+        { requireAssignment: jest.fn() } as unknown as ConversionProjectAccessService,
+        undefined,
+        undefined,
+        aiConfig,
+        openAiClient,
+      );
+
+      const run = await remediateService.aiRemediate('u1', 'org-a', 'p1', 's1');
+      for (let i = 0; i < 500; i += 1) {
+        if (run.status === 'COMPLETED' || run.status === 'FAILED' || run.status === 'REQUIRES_REVIEW') break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(openAiClient.generateJson).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(sourcePath, 'utf8')).toContain('PROGRAM-ID. COACTUPC.');
+      expect(jobs.create).toHaveBeenCalledWith(expect.objectContaining({ screenId: 's1' }));
+    } finally {
+      if (prevStorageRoot === undefined) delete process.env.STORAGE_ROOT;
+      else process.env.STORAGE_ROOT = prevStorageRoot;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
