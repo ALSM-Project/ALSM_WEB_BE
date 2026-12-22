@@ -131,9 +131,9 @@ describe('Internal Staff Portal & Platform Administration Workflows', () => {
 
       leadModel = {
         find: jest.fn().mockReturnValue({
-          sort: jest.fn().mockReturnValue({
-            exec: jest.fn().mockResolvedValue([mockLead]),
-          }),
+          select: jest.fn().mockReturnThis(),
+          sort: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockReturnThis(),
           exec: jest.fn().mockResolvedValue([mockLead]),
         }),
         findById: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(mockLead) }),
@@ -517,6 +517,8 @@ describe('Internal Staff Portal & Platform Administration Workflows', () => {
 
       const mockTempModel = {
         find: jest.fn().mockReturnValue({
+          select: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockReturnThis(),
           exec: jest
             .fn()
             .mockResolvedValue([

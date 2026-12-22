@@ -111,6 +111,7 @@ export class OpenAiResponsesClient {
           truncation: 'disabled',
         };
 
+    const startedAt = Date.now();
     const rawData = await this.requestWithRetries(
       endpoint,
       bodyPayload,
@@ -118,16 +119,68 @@ export class OpenAiResponsesClient {
       request.waitForRetry,
       request.maxRetriesOverride,
     );
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const finishReason = this.extractFinishReason(rawData);
+
+    if (finishReason === 'content_filter') {
+      this.logSanitizedFailure(endpoint, request.model, finishReason, 0, rawData.usage, latencyMs, 'PROVIDER_REFUSED');
+      throw new AiValidatorError(
+        'AI_PROVIDER_REFUSED',
+        'AI provider refused the validation request',
+      );
+    }
+    if (finishReason === 'length' || rawData.status === 'incomplete') {
+      this.logSanitizedFailure(endpoint, request.model, finishReason ?? 'incomplete', 0, rawData.usage, latencyMs, 'OUTPUT_TRUNCATED');
+      throw new AiValidatorError(
+        'AI_PROVIDER_RESPONSE_INVALID',
+        'AI provider returned a truncated validation response',
+        {
+          finalFailureClass: 'INVALID_OUTPUT',
+          httpStatus: 200,
+          attempts: 1,
+          retriesExhausted: false,
+          totalLatencyMs: latencyMs,
+        },
+      );
+    }
+
     const outputText = this.extractOutputText(rawData);
+    const cleaned = this.stripJsonFences(outputText);
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(this.stripJsonFences(outputText));
+      parsed = JSON.parse(cleaned);
     } catch {
-      throw new AiValidatorError(
-        'AI_PROVIDER_RESPONSE_INVALID',
-        'AI provider returned an invalid validation response',
-      );
+      const balanced = this.extractBalancedJsonObject(outputText);
+      if (balanced) {
+        try {
+          parsed = JSON.parse(balanced);
+        } catch {
+          parsed = undefined;
+        }
+      }
+      if (parsed === undefined) {
+        this.logSanitizedFailure(
+          endpoint,
+          request.model,
+          finishReason,
+          outputText.length,
+          rawData.usage,
+          latencyMs,
+          'MALFORMED_OR_NON_JSON_OUTPUT',
+        );
+        throw new AiValidatorError(
+          'AI_PROVIDER_RESPONSE_INVALID',
+          'AI provider returned an invalid validation response',
+          {
+          finalFailureClass: 'INVALID_OUTPUT',
+          httpStatus: 200,
+          attempts: 1,
+          retriesExhausted: false,
+          totalLatencyMs: latencyMs,
+        },
+        );
+      }
     }
 
     const output = validate ? validate(parsed) : (parsed as T);
@@ -159,15 +212,24 @@ export class OpenAiResponsesClient {
         ...(systemContent ? [{ role: 'system', content: systemContent }] : []),
         { role: 'user', content: userContent },
       ],
+      response_format: { type: 'json_object' },
       temperature: 0,
-      max_tokens: 4096,
+      max_tokens: Number(this.readOptionalConfig<number>('OPENAI_MAX_TOKENS') ?? 8192),
     };
   }
 
   private stripJsonFences(text: string): string {
     const trimmed = text.trim();
-    const match = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
-    return match ? match[1].trim() : trimmed;
+    const exactMatch = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
+    if (exactMatch) return exactMatch[1].trim();
+    const fencedBlock = trimmed.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/i);
+    if (fencedBlock) return fencedBlock[1].trim();
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return trimmed.slice(firstBrace, lastBrace + 1);
+    }
+    return trimmed;
   }
 
   private async requestWithRetries(
@@ -279,9 +341,25 @@ export class OpenAiResponsesClient {
       } satisfies RetryableFailure;
     }
 
+    let rawText = '';
     try {
+      if (typeof response.text === 'function') {
+        rawText = await response.text();
+        return JSON.parse(rawText.trim()) as Record<string, unknown>;
+      }
       return (await response.json()) as Record<string, unknown>;
     } catch {
+      const trimmed = rawText.trim().toLowerCase();
+      const isHtmlProxyError = trimmed.startsWith('<!doctype') || trimmed.startsWith('<html');
+      if (isHtmlProxyError) {
+        this.logger.warn(
+          `[OpenAI] Proxy returned HTML error page (status=${response.status}, size=${rawText.length})`,
+        );
+        throw {
+          error: new AiValidatorError('AI_PROVIDER_UNAVAILABLE', 'AI proxy returned an HTML error page'),
+          retryable: true,
+        } satisfies RetryableFailure;
+      }
       throw {
         error: new AiValidatorError(
           'AI_PROVIDER_RESPONSE_INVALID',
@@ -325,6 +403,81 @@ export class OpenAiResponsesClient {
     }
   }
 
+  private extractFinishReason(response: Record<string, unknown>): string | undefined {
+    if (Array.isArray(response.choices) && response.choices.length > 0) {
+      const firstChoice = response.choices[0] as Record<string, unknown> | undefined;
+      if (typeof firstChoice?.finish_reason === 'string') {
+        return firstChoice.finish_reason;
+      }
+    }
+    if (typeof response.status === 'string') {
+      return response.status;
+    }
+    return undefined;
+  }
+
+  private extractBalancedJsonObject(text: string): string | null {
+    const start = text.indexOf('{');
+    if (start < 0) return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return text.slice(start, i + 1);
+        }
+      }
+    }
+    return null;
+  }
+
+  private logSanitizedFailure(
+    endpoint: string,
+    model: string,
+    finishReason: string | undefined,
+    responseSize: number,
+    usage: unknown,
+    latencyMs: number,
+    reason: string,
+  ): void {
+    let endpointHost = 'unknown';
+    try {
+      endpointHost = new URL(endpoint).host;
+    } catch {
+      // ignore invalid URL
+    }
+    this.logger.warn(
+      JSON.stringify({
+        event: 'AI_PROVIDER_OUTPUT_DIAGNOSTIC',
+        provider: 'openai',
+        model,
+        endpointHost,
+        finishReason: finishReason ?? null,
+        responseSize,
+        usage: usage ?? null,
+        latencyMs,
+        reason,
+      }),
+    );
+  }
+
   private extractOutputText(response: Record<string, unknown>): string {
     if (Array.isArray(response.choices) && response.choices.length > 0) {
       const firstChoice = response.choices[0] as Record<string, unknown> | undefined;
@@ -332,6 +485,29 @@ export class OpenAiResponsesClient {
       if (typeof msg?.content === 'string' && msg.content.trim().length > 0) {
         return msg.content;
       }
+      if (Array.isArray(msg?.content)) {
+        const joined = msg.content
+          .map((part) =>
+            part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
+              ? (part as { text: string }).text
+              : '',
+          )
+          .join('')
+          .trim();
+        if (joined.length > 0) {
+          return joined;
+        }
+      }
+      this.logger.warn(
+        JSON.stringify({
+          event: 'AI_PROVIDER_EMPTY_CHOICE_CONTENT',
+          provider: 'openai',
+          model: response.model ?? null,
+          finishReason: firstChoice?.finish_reason ?? null,
+          contentType: typeof msg?.content,
+          usage: response.usage ?? null,
+        }),
+      );
     }
     if (response.status !== undefined && response.status !== 'completed') {
       throw new AiValidatorError(

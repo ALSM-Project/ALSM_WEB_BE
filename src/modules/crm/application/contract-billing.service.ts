@@ -9,7 +9,7 @@ import { EffectivePermissionsService } from '../../rbac/application/effective-pe
 import { NotificationsService } from '../../notifications/notifications.service';
 import { OrganizationRole } from '../../organizations/domain/organization.types';
 import { buildPaymentSchedule, ContractPaymentSchedule, DAY_MS, isVnd, PaymentStage, PaymentStageStatus, RESTRICTABLE_ACTIONS, stageTiming } from '../domain/contract-payment-schedule';
-import { contractState, coversManaged, coversSelfService, rankContracts, selectContract, tenantFilter } from '../domain/contract-entitlement';
+import { CONTRACT_ENTITLEMENT_PROJECTION, contractState, coversManaged, coversSelfService, rankContracts, selectContract, tenantFilter } from '../domain/contract-entitlement';
 import { provisionContractWorkspace, stableId } from './contract-provisioning';
 
 const closed = ['TERMINATED', 'CANCELLED', 'EXPIRED', 'REJECTED'];
@@ -52,9 +52,11 @@ export class ContractBillingService {
 
   private get db() { return this.connection.db!; }
 
-  private async getContract(id: string) {
+  private async getContract(id: string, projection?: Record<string, 1>) {
     if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Contract not found.');
-    const contract = await this.db.collection('contracts').findOne({ _id: new Types.ObjectId(id) });
+    const contract = await this.db
+      .collection('contracts')
+      .findOne({ _id: new Types.ObjectId(id) }, projection ? { projection } : undefined);
     if (!contract) throw new NotFoundException('Contract not found.');
     return contract;
   }
@@ -144,8 +146,38 @@ export class ContractBillingService {
   }
 
   async overview(id: string, userId: string, now = new Date()) {
-    const contract = await this.getContract(id);
+    const overviewProjection: Record<string, 1> = {
+      contractNumber: 1,
+      organizationId: 1,
+      organizationName: 1,
+      customerUserId: 1,
+      status: 1,
+      lifecycleStatus: 1,
+      activationStatus: 1,
+      serviceMode: 1,
+      effectiveDate: 1,
+      endDate: 1,
+      totalValue: 1,
+      currency: 1,
+      commercialTerms: 1,
+      customer: 1,
+      billingTerms: 1,
+      signedBillingTerms: 1,
+      billingCurrentTerms: 1,
+      billingSignedAt: 1,
+      billingCompletedAt: 1,
+      billingSignerUserId: 1,
+      billingMilestones: 1,
+      legacyBillingLink: 1,
+    };
+    let contract = await this.getContract(id, overviewProjection);
     const { user, internal } = await this.authorize(contract, userId);
+    if (contract.status === 'SIGNED' && contract.activationStatus !== 'COMPLETED') {
+      const activated = await this.activateIfEligible(id, now).catch(() => false);
+      if (activated) {
+        contract = await this.getContract(id, overviewProjection);
+      }
+    }
     const projects = internal ? await this.db.collection('projects').find({ contractId: id,
       organizationId: { $in: [contract.organizationId, String(contract.organizationId)] } },
     { projection: { name: 1 } }).limit(50).toArray() : [];
@@ -698,15 +730,20 @@ export class ContractBillingService {
       (managed ? coversManaged(contract.serviceMode) : coversSelfService(contract.serviceMode));
 
     const pinned = Types.ObjectId.isValid(String(project.contractId ?? ''))
-      ? await this.getContract(String(project.contractId))
+      ? await this.getContract(String(project.contractId), CONTRACT_ENTITLEMENT_PROJECTION)
       : project.contractNumber
-        ? await this.db.collection('contracts').findOne({ contractNumber: project.contractNumber, ...tenant })
+        ? await this.db
+            .collection('contracts')
+            .findOne({ contractNumber: project.contractNumber, ...tenant }, { projection: CONTRACT_ENTITLEMENT_PROJECTION })
         : null;
     if (pinned && String(pinned.organizationId) !== organizationId) throw new ForbiddenException();
     if (!pinned && project.contractNumber) return denyAi();
 
     const organization = await this.db.collection('organizations').findOne({ _id: new Types.ObjectId(organizationId) });
-    const contracts = await this.db.collection('contracts').find(tenant).toArray();
+    const contracts = await this.db
+      .collection('contracts')
+      .find(tenant, { projection: CONTRACT_ENTITLEMENT_PROJECTION })
+      .toArray();
     const resolved = selectContract(contracts, organization, { managed });
     if (pinned) {
       const state = contractState(pinned);
@@ -768,8 +805,9 @@ export class ContractBillingService {
     const tenant = { organizationId: { $in: [organizationId, new Types.ObjectId(organizationId)] } };
     if (contractId || contractNumber) {
       if (contractId && !Types.ObjectId.isValid(contractId)) throw new BadRequestException('Invalid contract ID.');
-      const contract = Types.ObjectId.isValid(contractId ?? '') ? await contracts.findOne({ ...tenant, _id: new Types.ObjectId(contractId) })
-        : await contracts.findOne({ ...tenant, contractNumber });
+      const contract = Types.ObjectId.isValid(contractId ?? '')
+        ? await contracts.findOne({ ...tenant, _id: new Types.ObjectId(contractId) }, { projection: CONTRACT_ENTITLEMENT_PROJECTION })
+        : await contracts.findOne({ ...tenant, contractNumber }, { projection: CONTRACT_ENTITLEMENT_PROJECTION });
       if (!contract) throw new ForbiddenException('The project contract must belong to the organization.');
       if (contractNumber && contractNumber !== contract.contractNumber) throw new ForbiddenException('Contract reference does not match.');
       if (contract.billingTerms && ((managed && !['WE_CONVERT_FOR_YOU','HYBRID'].includes(contract.serviceMode)) ||
@@ -779,7 +817,7 @@ export class ContractBillingService {
       await this.assertAction(contract, 'PROJECT_CREATE');
       return contract.billingTerms ? String(contract._id) : undefined;
     }
-    const scoped = await contracts.find(tenant).toArray();
+    const scoped = await contracts.find(tenant, { projection: CONTRACT_ENTITLEMENT_PROJECTION }).toArray();
     const organization = await this.db.collection('organizations').findOne({ _id: new Types.ObjectId(organizationId) });
     const service = managed === undefined ? {} : { managed };
     const resolved = selectContract(scoped, organization, service);

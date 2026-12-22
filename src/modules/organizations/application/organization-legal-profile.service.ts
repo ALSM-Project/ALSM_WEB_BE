@@ -156,8 +156,9 @@ export class OrganizationLegalProfileService {
     try {
       const leadsCol = this.orgModel.db?.collection('leads');
       if (leadsCol && typeof leadsCol.updateMany === 'function') {
+        const orgIds = [org._id, org._id.toString()];
         await leadsCol.updateMany(
-          { $or: [{ convertedOrganizationId: org._id }, { organizationId: org._id }] },
+          { $or: [{ convertedOrganizationId: { $in: orgIds } }, { organizationId: { $in: orgIds } }] },
           {
             $set: {
               company: updatedLegalProfile.legalCompanyName,

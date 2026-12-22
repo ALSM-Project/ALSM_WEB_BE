@@ -14,11 +14,26 @@ export class EffectivePermissionsService {
     private readonly tempRoleModel?: Model<TemporaryRoleDocument>,
   ) {}
 
-  async getUserRoles(userId: string): Promise<string[]> {
-    const baseRoles = await this.rbacRepo.findUserRoles(userId);
-    const roleIds = [...baseRoles];
+  async getUserRoles(userId: string, preloadedUser?: any): Promise<string[]> {
+    const userObjId = toValidObjectId(userId);
+    const [baseRoles, user, activeTempRoles] = await Promise.all([
+      this.rbacRepo.findUserRoles(userId),
+      preloadedUser !== undefined ? Promise.resolve(preloadedUser) : this.rbacRepo.findUserById(userId),
+      this.tempRoleModel
+        ? this.tempRoleModel
+            .find({
+              userId: userObjId,
+              status: 'ACTIVE',
+              expiresAt: { $gt: new Date() },
+            })
+            .select('roleId')
+            .lean()
+            .exec()
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
 
-    const user = await this.rbacRepo.findUserById(userId);
+    const roleIds = [...baseRoles];
     if (user?.role && !roleIds.includes(user.role)) {
       roleIds.push(user.role);
     }
@@ -26,24 +41,9 @@ export class EffectivePermissionsService {
       roleIds.push('ADMIN');
     }
 
-    if (this.tempRoleModel) {
-      try {
-        const userObjId = toValidObjectId(userId);
-        const activeTempRoles = await this.tempRoleModel
-          .find({
-            userId: userObjId,
-            status: 'ACTIVE',
-            expiresAt: { $gt: new Date() },
-          })
-          .exec();
-
-        for (const tr of activeTempRoles) {
-          if (tr.roleId && !roleIds.includes(tr.roleId)) {
-            roleIds.push(tr.roleId);
-          }
-        }
-      } catch {
-        // Fallback gracefully if temp role model is uninitialized
+    for (const tr of activeTempRoles as Array<{ roleId?: string }>) {
+      if (tr.roleId && !roleIds.includes(tr.roleId)) {
+        roleIds.push(tr.roleId);
       }
     }
 
@@ -57,7 +57,7 @@ export class EffectivePermissionsService {
       return allPerms.map((p) => p.key);
     }
 
-    const roleIds = await this.getUserRoles(userId);
+    const roleIds = await this.getUserRoles(userId, user);
     if (roleIds.length === 0) return [];
 
     const permissionKeys = await this.rbacRepo.findRolePermissionsByRoleIds(roleIds);

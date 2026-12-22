@@ -52,6 +52,7 @@ export class ExportController {
     return this.exportCodeService.generateExportPreview(user.userId, organizationId, projectId, {
       ...dto,
       projectId,
+      includeFileContent: dto.includeFileContent ?? false,
     });
   }
 

@@ -90,7 +90,7 @@ export class MongoDataMigrationDatasetRepository implements DataMigrationDataset
         projectId: new Types.ObjectId(projectId),
         organizationId: new Types.ObjectId(organizationId),
       })
-      .sort({ createdAt: 1 })
+      .sort({ createdAt: -1, _id: -1 })
       .exec();
     return docs.map((d) => this.toRecord(d));
   }
@@ -236,7 +236,7 @@ export class MongoDataMigrationJobRepository implements DataMigrationJobReposito
         projectId: new Types.ObjectId(projectId),
         organizationId: new Types.ObjectId(organizationId),
       })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .exec();
     return docs.map((d) => this.toRecord(d));
   }
@@ -261,7 +261,7 @@ export class MongoDataMigrationJobRepository implements DataMigrationJobReposito
     if (query.status) filter.status = query.status;
     const docs = await this.model
       .find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(Math.min(100, Math.max(1, query.limit ?? 50)))
       .exec();
     return docs.map((d) => this.toRecord(d));

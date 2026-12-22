@@ -68,7 +68,7 @@ export class MongoResourceTransferRequestRepository
       q.status = filter.status;
     }
 
-    const docs = await this.model.find(q).sort({ createdAt: -1 }).exec();
+    const docs = await this.model.find(q).sort({ createdAt: -1, _id: -1 }).exec();
     return docs.map((d) => this.map(d));
   }
 

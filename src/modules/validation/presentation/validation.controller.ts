@@ -103,6 +103,74 @@ export class ValidationController {
     return result.run;
   }
 
+  @Get('projects/:projectId/validation-summary')
+  @ApiOperation({ summary: 'Get aggregated project-wide AI validation summary' })
+  @ApiParam({ name: 'projectId', description: 'Project ID' })
+  async getProjectSummary(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+  ) {
+    return this.validationReads.getProjectSummary(user.userId, organizationId, projectId);
+  }
+
+  @Post('projects/:projectId/static-validation')
+  @UseGuards(ManagedWorkGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Run fast deterministic static & cross-program validation across all completed programs' })
+  async runStaticValidation(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+  ) {
+    return this.validationReads.runProjectStaticValidation(user.userId, organizationId, projectId);
+  }
+
+  @Post('projects/:projectId/validation-runs/bulk')
+  @UseGuards(ManagedWorkGuard)
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({ summary: 'Queue AI validation runs for multiple conversion jobs in a project' })
+  async triggerBulk(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+    @Body() body: { conversionJobIds?: string[]; mode?: 'FAILED_ONLY' | 'ALL_ELIGIBLE' | 'SELECTED' },
+  ) {
+    let targetIds = Array.isArray(body?.conversionJobIds) ? body.conversionJobIds : [];
+    if (body?.mode === 'FAILED_ONLY' || body?.mode === 'ALL_ELIGIBLE') {
+      const summary = await this.validationReads.getProjectSummary(user.userId, organizationId, projectId);
+      targetIds = summary.programs
+        .filter((p) => {
+          if (!p.conversionJobId || p.conversionStatus !== 'COMPLETED') return false;
+          if (body.mode === 'FAILED_ONLY') return p.statusCategory === 'FAILED';
+          return p.statusCategory !== 'QUEUED' && p.statusCategory !== 'WAITING_FOR_RATE_LIMIT' && p.statusCategory !== 'PROCESSING';
+        })
+        .map((p) => p.conversionJobId as string);
+    }
+
+    const queued: string[] = [];
+    const skipped: Array<{ conversionJobId: string; reason: string }> = [];
+    for (const conversionJobId of targetIds) {
+      try {
+        const res = await this.triggerAiValidation.execute(
+          user.userId,
+          organizationId,
+          projectId,
+          conversionJobId,
+          undefined,
+          body?.mode === 'ALL_ELIGIBLE' || body?.mode === 'SELECTED',
+        );
+        queued.push(res.run.id);
+      } catch (err) {
+        skipped.push({
+          conversionJobId,
+          reason: err instanceof Error ? err.message : 'Unable to queue validation',
+        });
+      }
+    }
+    return { queuedCount: queued.length, queuedRunIds: queued, skipped };
+  }
+
   @Get('projects/:projectId/conversions/:conversionJobId/validation-runs')
   @ApiOperation({ summary: 'List validation runs for a conversion job' })
   @ApiParam({ name: 'projectId', description: 'Project ID' })

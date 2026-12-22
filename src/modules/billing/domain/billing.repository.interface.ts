@@ -151,6 +151,12 @@ export interface IPaymentRepository {
     paidAt?: Date,
     cassoTxId?: string,
   ): Promise<PaymentProps | null>;
+  claimPending?(
+    id: string,
+    paidAt: Date,
+    cassoTxId: string,
+  ): Promise<PaymentProps | null>;
+  releaseClaim?(id: string): Promise<void>;
 }
 
 export interface BankConfigProps {

@@ -273,6 +273,8 @@ describe('UC-93 Revoke Temporary Role Specification Tests', () => {
 
       const activeTempModel = {
         find: jest.fn().mockReturnValue({
+          select: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockReturnThis(),
           exec: jest.fn().mockResolvedValue([
             { roleId: 'TEAM_LEAD', status: 'ACTIVE', expiresAt: new Date(Date.now() + 3600000) },
           ]),
@@ -290,6 +292,8 @@ describe('UC-93 Revoke Temporary Role Specification Tests', () => {
 
       const revokedTempModel = {
         find: jest.fn().mockReturnValue({
+          select: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockReturnThis(),
           exec: jest.fn().mockResolvedValue([]),
         }),
       };

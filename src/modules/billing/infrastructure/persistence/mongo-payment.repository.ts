@@ -47,12 +47,49 @@ export class MongoPaymentRepository implements IPaymentRepository {
     paidAt?: Date,
     cassoTxId?: string,
   ): Promise<PaymentProps | null> {
+    const filter: Record<string, unknown> = { _id: id };
+    if (status === PaymentStatus.COMPLETED) {
+      filter.status = PaymentStatus.PENDING;
+    }
     const update: Record<string, unknown> = { status };
     if (paidAt) update.paidAt = paidAt;
     if (cassoTxId) update.cassoTransactionId = cassoTxId;
 
-    const doc = await this.model.findByIdAndUpdate(id, update, { new: true }).exec();
+    const doc = await this.model.findOneAndUpdate(filter, update, { new: true }).exec();
 
     return doc ? PaymentMapper.toDomain(doc) : null;
+  }
+
+  async claimPending(
+    id: string,
+    paidAt: Date,
+    cassoTxId: string,
+  ): Promise<PaymentProps | null> {
+    const doc = await this.model
+      .findOneAndUpdate(
+        { _id: id, status: PaymentStatus.PENDING },
+        {
+          $set: {
+            status: PaymentStatus.COMPLETED,
+            paidAt,
+            cassoTransactionId: cassoTxId,
+          },
+        },
+        { new: true },
+      )
+      .exec();
+    return doc ? PaymentMapper.toDomain(doc) : null;
+  }
+
+  async releaseClaim(id: string): Promise<void> {
+    await this.model
+      .updateOne(
+        { _id: id, status: PaymentStatus.COMPLETED },
+        {
+          $set: { status: PaymentStatus.PENDING },
+          $unset: { paidAt: '', cassoTransactionId: '' },
+        },
+      )
+      .exec();
   }
 }

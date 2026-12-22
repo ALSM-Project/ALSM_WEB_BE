@@ -9,7 +9,9 @@ import { ConversionJob } from '../src/modules/conversions/infrastructure/convers
 
 describe('Enterprise Quotes and Service Usage', () => {
   const leadFindQuery = {
+    select: jest.fn().mockReturnThis(),
     sort: jest.fn().mockReturnThis(),
+    lean: jest.fn().mockReturnThis(),
     exec: jest.fn(),
   };
   const leadModel = {

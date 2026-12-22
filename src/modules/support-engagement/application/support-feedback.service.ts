@@ -71,7 +71,7 @@ export class SupportFeedbackService {
 
     const docs = await this.feedbackModel
       .find({ $or: orFilter })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .lean();
 
     return docs.map((d) => this.mapDoc(d));

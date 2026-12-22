@@ -14,6 +14,9 @@ export interface CompleteValidationRunInput {
   selectedFileCount: number;
   inputCharacterCount: number;
   truncatedFileCount?: number;
+  coverageRatio?: number;
+  analyzedRangesCount?: number;
+  skippedRangesCount?: number;
 }
 
 export interface PersistValidationResultsInput
@@ -41,6 +44,10 @@ export interface ValidationRunRepository {
   ): Promise<ValidationRunRecord | null>;
   listByConversionJob(
     conversionJobId: string,
+    projectId: string,
+    organizationId: string,
+  ): Promise<ValidationRunRecord[]>;
+  listByProject(
     projectId: string,
     organizationId: string,
   ): Promise<ValidationRunRecord[]>;

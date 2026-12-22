@@ -289,7 +289,16 @@ export class AiOutboundAccountingService implements OnModuleInit, OnModuleDestro
       throw new ValidationExecutionError('AI_USAGE_UNAVAILABLE', 'AI usage tracking is unavailable', false);
     }
     const context = scope.getStore();
-    if (!context || context.provider !== provider || context.model !== model) {
+    const fallbackModels =
+      provider === 'openai'
+        ? (this.config.get<string>('OPENAI_FALLBACK_MODELS') ?? '')
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean)
+        : [];
+    const modelAuthorized =
+      context && (context.model === model || fallbackModels.includes(model));
+    if (!context || context.provider !== provider || !modelAuthorized) {
       throw new ValidationExecutionError('AI_OUTBOUND_POLICY_REQUIRED', 'AI gateway authorization is required', false);
     }
     await context.authorize();
@@ -334,8 +343,12 @@ export class AiOutboundAccountingService implements OnModuleInit, OnModuleDestro
       const cooldown = await this.client().pttl(cooldownKey);
       outcome = cooldown > 0 ? [0, cooldown] : await reserve();
       if (outcome[0] === -2) {
-        const recent = await attempts.findOne({ requestAt: { $gt: new Date(Date.now() - DAY) } },
-          { projection: { _id: 1 } });
+        const sharedRecoveryDisabled =
+          this.config.get<boolean>('VALIDATION_DISPATCH_RECOVERY_ENABLED') === false;
+        const recent = sharedRecoveryDisabled
+          ? null
+          : await attempts.findOne({ requestAt: { $gt: new Date(Date.now() - DAY) } },
+            { projection: { _id: 1 } });
         if (recent) {
           // A concurrent first request may have initialized the same epoch.
           outcome = await reserve();

@@ -186,17 +186,24 @@ export class CrmConversationService {
             organizationId: orgId,
             deletedAt: { $exists: false },
           })
+          .select('_id name assignedTeamLeadName conversionRequestId')
           .lean();
 
-        for (const proj of projects) {
-          const existing = await this.conversationModel
-            .findOne({
-              projectId: proj._id,
-              organizationId: orgId,
-            })
-            .lean();
+        const projectIds = projects.map((p) => p._id);
+        const existingConvs =
+          projectIds.length > 0
+            ? await this.conversationModel
+                .find({
+                  projectId: { $in: projectIds },
+                  organizationId: orgId,
+                })
+                .select('projectId')
+                .lean()
+            : [];
+        const existingProjectIds = new Set(existingConvs.map((c) => String(c.projectId)));
 
-          if (!existing) {
+        for (const proj of projects) {
+          if (!existingProjectIds.has(String(proj._id))) {
             const teamLead = proj.assignedTeamLeadName || 'Solutions Architect';
             const participants = [
               {
@@ -292,7 +299,7 @@ export class CrmConversationService {
 
     const items = await this.conversationModel
       .find(filter)
-      .sort({ lastMessageAt: -1, createdAt: -1 })
+      .sort({ lastMessageAt: -1, createdAt: -1, _id: -1 })
       .lean();
 
     const cleaned = await this.pruneDanglingLeadIds(items);
@@ -713,14 +720,56 @@ export class CrmConversationService {
       });
       await targetLead.save();
     } else {
-      const company = dto.companyName || conv.companyName || conv.customerName || 'Modernization Client';
+      let customerOrg: any = null;
+      if (this.leadModel.db && typeof (this.leadModel.db as any).collection === 'function') {
+        const orgsCol = this.leadModel.db.collection('organizations');
+        if (conv.organizationId && Types.ObjectId.isValid(conv.organizationId)) {
+          customerOrg = await orgsCol.findOne({ _id: new Types.ObjectId(conv.organizationId.toString()) });
+        }
+        const normalizedCustomerEmail = (conv.customerEmail || '').toLowerCase().trim();
+        if ((!customerOrg || customerOrg.type === 'PLATFORM' || !customerOrg.legalProfile?.taxId) && normalizedCustomerEmail) {
+          const customerUser = await this.leadModel.db
+            .collection('users')
+            .findOne({ email: normalizedCustomerEmail }, { projection: { _id: 1, organizationId: 1 } });
+          const orgOrClauses: any[] = [{ contactEmail: normalizedCustomerEmail }];
+          if (customerUser?._id) {
+            orgOrClauses.push({ 'members.userId': customerUser._id }, { 'members.userId': customerUser._id.toString() });
+          }
+          if (customerUser?.organizationId && Types.ObjectId.isValid(customerUser.organizationId)) {
+            orgOrClauses.push({ _id: new Types.ObjectId(customerUser.organizationId.toString()) });
+          }
+          const matchedOrg = await orgsCol.findOne({
+            type: { $ne: 'PLATFORM' },
+            $or: orgOrClauses,
+          });
+          if (matchedOrg) {
+            customerOrg = matchedOrg;
+          }
+        }
+      }
+
+      const orgLegal = customerOrg?.legalProfile || {};
+      const isGenericWorkspaceName = (val?: string) =>
+        !val || /^(personal workspace|client workspace)$/i.test(val.trim());
+      const resolvedOrgCompany = !isGenericWorkspaceName(customerOrg?.name) ? customerOrg?.name : undefined;
+      const resolvedConvCompany = !isGenericWorkspaceName(conv.companyName) ? conv.companyName : undefined;
+      const company =
+        dto.companyName ||
+        orgLegal.legalCompanyName ||
+        resolvedOrgCompany ||
+        resolvedConvCompany ||
+        conv.companyName ||
+        conv.customerName ||
+        'Modernization Client';
       const title = `${company} - Modernization Deal`;
       const sourceRef = `conv_${conv._id.toString()}_${Date.now()}`;
       let orgId: Types.ObjectId;
-      if (organizationId && Types.ObjectId.isValid(organizationId)) {
-        orgId = new Types.ObjectId(organizationId);
+      if (customerOrg?._id && customerOrg.type !== 'PLATFORM') {
+        orgId = new Types.ObjectId(customerOrg._id.toString());
       } else if (conv.organizationId && Types.ObjectId.isValid(conv.organizationId)) {
-        orgId = conv.organizationId;
+        orgId = new Types.ObjectId(conv.organizationId.toString());
+      } else if (organizationId && Types.ObjectId.isValid(organizationId)) {
+        orgId = new Types.ObjectId(organizationId);
       } else {
         let defaultOrg: any = null;
         if (this.leadModel.db && typeof (this.leadModel.db as any).collection === 'function') {
@@ -765,7 +814,12 @@ export class CrmConversationService {
         contactName: conv.customerName,
         company,
         companyName: company,
-        phone: conv.customerPhone,
+        phone: conv.customerPhone || orgLegal.contactPhone,
+        taxId: orgLegal.taxId,
+        address: orgLegal.registeredAddress,
+        representativeName: orgLegal.legalRepresentative || conv.customerName,
+        representativeTitle: orgLegal.representativeTitle,
+        signatoryEmail: orgLegal.contactEmail || (conv.customerEmail || '').toLowerCase().trim(),
         source: 'CONVERSATION',
         stage: 'NEW',
         score: 65,

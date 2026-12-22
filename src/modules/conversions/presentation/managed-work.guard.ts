@@ -42,12 +42,14 @@ export class ManagedWorkGuard implements CanActivate {
     const projectId =
       request.params.projectId ?? (await this.jobs.findByIdAnyOrganization(request.params.id))?.projectId;
     // findById without an organization never matches, so it must not be used here.
-    const project = projectId ? await this.projects.findUnscopedById?.(projectId) : null;
+    const [project, roles] = await Promise.all([
+      projectId ? this.projects.findUnscopedById?.(projectId) : Promise.resolve(null),
+      this.permissions.getUserRoles(userId),
+    ]);
     if (!project) {
       throw new NotFoundException({ code: 'PROJECT_NOT_FOUND', message: 'Project was not found' });
     }
 
-    const roles = await this.permissions.getUserRoles(userId);
     if (roles.some((role) => STAFF_ROLES.has(role.toUpperCase()))) return true;
     if ((await this.permissions.getEffectivePermissions(userId)).includes('partner_project.start_conversion')) {
       return true;

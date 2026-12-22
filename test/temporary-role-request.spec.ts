@@ -287,6 +287,8 @@ describe('UC-95 Request Temporary Role Specification Tests', () => {
       // tempRoleModel only finds active ones with expiresAt > now
       const mockActiveTempModel = {
         find: jest.fn().mockReturnValue({
+          select: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockReturnThis(),
           exec: jest.fn().mockResolvedValue([]), // No active temporary roles (pending is REVOKED)
         }),
       };

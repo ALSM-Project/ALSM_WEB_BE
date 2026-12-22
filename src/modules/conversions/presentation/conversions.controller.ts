@@ -284,16 +284,29 @@ export class ConversionsController {
     return this.conversions.retry(user.userId, organizationId, id, body?.reason);
   }
 
+  @Get('projects/:projectId/screens/:screenId/ai-remediate/latest')
+  @ApiOperation({ summary: 'Get latest AI remediation run status and validated patch metadata' })
+  @ApiParam({ name: 'projectId', description: 'Project ID' })
+  @ApiParam({ name: 'screenId', description: 'Screen/Program ID' })
+  async getLatestAiRemediation(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+    @Param('screenId') screenId: string,
+  ) {
+    return this.conversions.getLatestAiRemediation(user.userId, organizationId, projectId, screenId);
+  }
+
   @Post('projects/:projectId/screens/:screenId/ai-remediate')
   @UseGuards(ManagedWorkGuard)
   @ApiOperation({
-    summary: 'Apply AI syntax patch to a failed COBOL program and re-run conversion',
+    summary: 'Start async AI syntax remediation and re-run conversion',
     description:
-      'Patches known parser blockers in the source code using AI rules and starts a fresh conversion job.',
+      'Launches a non-blocking AI remediation run with deterministic rules, closed-loop parser verification, and conversion.',
   })
   @ApiParam({ name: 'projectId', description: 'Project ID' })
   @ApiParam({ name: 'screenId', description: 'Screen/Program ID' })
-  @ApiResponse({ status: 201, description: 'AI patch applied and conversion job queued' })
+  @ApiResponse({ status: 201, description: 'AI remediation run started' })
   async aiRemediate(
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationId: string | undefined,

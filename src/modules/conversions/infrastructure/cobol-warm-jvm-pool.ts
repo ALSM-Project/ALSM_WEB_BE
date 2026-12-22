@@ -143,7 +143,15 @@ export class CobolWarmJvmPool {
   }
 
   private acquireSlot(): Promise<WarmSlot | null> {
-    const idle = this.slots.find((s) => !s.busy);
+    const warmIdle = this.slots.find(
+      (s) =>
+        !s.busy &&
+        s.port !== null &&
+        s.proc !== null &&
+        s.proc.exitCode === null &&
+        !s.proc.killed,
+    );
+    const idle = warmIdle ?? this.slots.find((s) => !s.busy);
     if (idle) {
       idle.busy = true;
       return Promise.resolve(idle);

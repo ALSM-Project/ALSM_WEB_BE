@@ -232,7 +232,7 @@ export class TemporaryRoleService {
       .populate('userId', 'fullName email')
       .populate('grantedBy', 'fullName email')
       .populate('requestedBy', 'fullName email')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .exec();
 
     return docs;
@@ -244,7 +244,7 @@ export class TemporaryRoleService {
       .find({ userId: userObjId })
       .populate('grantedBy', 'fullName email')
       .populate('requestedBy', 'fullName email')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .exec();
   }
 
@@ -936,7 +936,7 @@ export class TemporaryRoleService {
 
     const recentHistory = await this.tempRoleModel
       .find({ userId: userObjId })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(5)
       .exec();
 

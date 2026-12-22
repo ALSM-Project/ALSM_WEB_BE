@@ -12,6 +12,10 @@ export interface MinimizedCodeFile {
   /** Raw snippet text without line numbers (for metrics). */
   rawSnippet: string;
   lineCount: number;
+  analyzedLineCount: number;
+  analyzedRangesCount: number;
+  skippedRangesCount: number;
+  coverageRatio: number;
   originalCharCount: number;
   minimizedCharCount: number;
   wasMinimized: boolean;
@@ -53,6 +57,10 @@ export class ContextMinimizationService {
         numberedSnippet: numbered,
         rawSnippet: normalized,
         lineCount,
+        analyzedLineCount: lineCount,
+        analyzedRangesCount: lineCount > 0 ? 1 : 0,
+        skippedRangesCount: 0,
+        coverageRatio: 1,
         originalCharCount: normalized.length,
         minimizedCharCount: normalized.length,
         wasMinimized: false,
@@ -108,25 +116,46 @@ export class ContextMinimizationService {
     const outRaw: string[] = [];
     let currentChars = 0;
 
+    const includedIndices: number[] = [];
     for (const idx of sorted) {
       const numberedLine = `${idx + 1} | ${lines[idx]}`;
       if (currentChars + lines[idx].length + 1 > maxChars) {
         break;
       }
+      includedIndices.push(idx);
       outNumbered.push(numberedLine);
       outRaw.push(lines[idx]);
       currentChars += lines[idx].length + 1;
     }
 
+    let analyzedRangesCount = 0;
+    let skippedRangesCount = 0;
+    let prevIdx = -2;
+    for (const idx of includedIndices) {
+      if (idx !== prevIdx + 1) {
+        analyzedRangesCount += 1;
+        if (prevIdx >= 0 || idx > 0) skippedRangesCount += 1;
+      }
+      prevIdx = idx;
+    }
+    if (includedIndices.length > 0 && includedIndices[includedIndices.length - 1] < lineCount - 1) {
+      skippedRangesCount += 1;
+    }
+
     const rawSnippet = outRaw.join('\n');
+    const coverageRatio = lineCount > 0 ? Number((includedIndices.length / lineCount).toFixed(4)) : 1;
     return {
       path: file.path,
       numberedSnippet: outNumbered.join('\n'),
       rawSnippet,
       lineCount,
+      analyzedLineCount: includedIndices.length,
+      analyzedRangesCount,
+      skippedRangesCount,
+      coverageRatio,
       originalCharCount: normalized.length,
       minimizedCharCount: rawSnippet.length,
-      wasMinimized: sorted.length < lineCount || rawSnippet.length < normalized.length,
+      wasMinimized: includedIndices.length < lineCount || rawSnippet.length < normalized.length,
     };
   }
 

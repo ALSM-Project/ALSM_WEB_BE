@@ -8,16 +8,39 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
   Optional,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { Queue, Worker } from 'bullmq';
+import {
+  AiRemediationRun,
+  AiRemediationRunDocument,
+} from '../infrastructure/ai-remediation-run.schema';
 import { OpenAiResponsesClient } from '../../validation/infrastructure/openai-responses.client';
 import { GeminiJsonClient } from '../../validation/infrastructure/gemini-json.client';
+import { CobolJavaConversionAdapter } from '../infrastructure/cobol-java-conversion.adapter';
+import { withAiOutboundScope } from '../../validation/infrastructure/ai-outbound-accounting.service';
+import { AiSecurityGatewayService } from '../../validation/application/ai-security-gateway.service';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
+import { isErrorRemediableByAi } from '../domain/conversion-error-classifier';
+import {
+  buildCobolRemediationContext,
+  CobolPatchEdit,
+  computeSourceHash,
+  parseConversionDiagnostic,
+  tryDeterministicCobolFix,
+  validateAndApplyCobolPatches,
+} from './cobol-remediation-helpers';
+import { runConversionTool } from '../infrastructure/conversion-tool-runner.util';
 import { DEFAULT_MAX_BULK_CONVERSION_ITEMS } from '../../../config/conversion-limits';
 import { AUDIT_REPOSITORY, AuditRepository } from '../../audit/domain/audit.repository';
 import { OrganizationAuthorizationService } from '../../organizations/application/organization-authorization.service';
@@ -67,6 +90,46 @@ export interface BulkConversionStartResult {
 
 export type OperationalServiceModel = 'PLATFORM_BASED' | 'MANAGED_SERVICES';
 export type FailureCategory = 'INFRASTRUCTURE' | 'SOURCE_OR_VALIDATION' | 'UNKNOWN';
+
+export type AiRemediationRunStatus =
+  | 'QUEUED'
+  | 'PREPARING_CONTEXT'
+  | 'AI_ANALYZING'
+  | 'VALIDATING_PATCH'
+  | 'RECONVERTING'
+  | 'COMPLETED'
+  | 'REQUIRES_REVIEW'
+  | 'FAILED';
+
+export interface AiRemediationRunRecord {
+  runId: string;
+  projectId: string;
+  screenId: string;
+  organizationId: string;
+  status: AiRemediationRunStatus;
+  createdAt: string;
+  updatedAt: string;
+  diagnosticErrorCode?: string;
+  diagnosticErrorMessage?: string;
+  sourceHash?: string;
+  provider?: string;
+  model?: string;
+  deterministicApplied?: boolean;
+  parserVerified?: boolean;
+  requiresReview?: boolean;
+  semanticWarnings?: string[];
+  summary?: string;
+  patches?: Array<{
+    search: string;
+    replace: string;
+    explanation?: string;
+    semanticImpact?: string;
+  }>;
+  conversionJobId?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  timingsMs?: Record<string, number>;
+}
 
 export interface OperationalJobSummary {
   id: string;
@@ -189,8 +252,34 @@ const IN_FLIGHT_STALE_AFTER_MS = 15 * 60 * 1000;
 const FAIRNESS_WINDOW_MS = 6 * 60 * 60 * 1000;
 const CUSTOMER_PRIORITY = ConversionPriority.NORMAL;
 @Injectable()
-export class ConversionJobService {
+export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ConversionJobService.name);
+  private readonly aiRemediationRuns = new Map<string, AiRemediationRunRecord>();
+  private readonly latestAiRemediationByScreen = new Map<string, string>();
+  private remediationQueue?: Queue<{
+    runId: string;
+    userId: string;
+    organizationHeader?: string;
+    organizationId: string;
+    projectId: string;
+    projectSourcesDir: string;
+    screenId: string;
+    screenName: string;
+    targetFilePath: string;
+    latestFailedJob?: ConversionJobRecord;
+  }>;
+  private remediationWorker?: Worker<{
+    runId: string;
+    userId: string;
+    organizationHeader?: string;
+    organizationId: string;
+    projectId: string;
+    projectSourcesDir: string;
+    screenId: string;
+    screenName: string;
+    targetFilePath: string;
+    latestFailedJob?: ConversionJobRecord;
+  }>;
 
   constructor(
     @Inject(CONVERSION_JOB_REPOSITORY) private readonly jobs: ConversionJobRepository,
@@ -206,7 +295,79 @@ export class ConversionJobService {
     @Optional() private readonly config?: ConfigService,
     @Optional() private readonly openAiClient?: OpenAiResponsesClient,
     @Optional() private readonly geminiClient?: GeminiJsonClient,
+    @Optional() private readonly aiGateway?: AiSecurityGatewayService,
+    @Optional()
+    @InjectModel(AiRemediationRun.name)
+    private readonly remediationRunModel?: Model<AiRemediationRunDocument>,
+    @Optional() private readonly cobolAdapter?: CobolJavaConversionAdapter,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    const workerEnabled = Boolean(this.config?.get<boolean>('CONVERSION_WORKER_ENABLED'));
+    const redisHost = this.config?.get<string>('REDIS_HOST');
+    const redisPort = this.config?.get<number>('REDIS_PORT');
+    if (!workerEnabled || !redisHost || !redisPort) {
+      return;
+    }
+
+    const connection = {
+      host: redisHost,
+      port: redisPort,
+      password: this.config?.get<string>('REDIS_PASSWORD') || undefined,
+      maxRetriesPerRequest: null as null,
+    };
+
+    this.remediationQueue = new Queue('ai-remediation', {
+      connection: {
+        ...connection,
+        maxRetriesPerRequest: 1,
+        connectTimeout: 3000,
+        commandTimeout: 5000,
+        enableOfflineQueue: false,
+      },
+    });
+    this.remediationQueue.on('error', (err) => {
+      this.logger.warn(`AI remediation queue Redis error: ${String(err)}`);
+    });
+
+    this.remediationWorker = new Worker(
+      'ai-remediation',
+      async (job) => {
+        const data = job.data;
+        const run = await this.loadRunRecord(data.runId);
+        if (!run) return;
+        await this.executeAiRemediationRun(run, data);
+      },
+      {
+        connection,
+        concurrency: Number(this.config?.get('AI_REMEDIATION_CONCURRENCY') ?? 2),
+      },
+    );
+    this.remediationWorker.on('error', (err) => {
+      this.logger.warn(`AI remediation worker error: ${String(err)}`);
+    });
+
+    if (this.remediationRunModel) {
+      // Recover any runs left in-flight from a prior process crash
+      await this.remediationRunModel
+        .updateMany(
+          { status: { $in: ['PREPARING_CONTEXT', 'AI_ANALYZING', 'VALIDATING_PATCH'] } },
+          {
+            $set: {
+              status: 'FAILED',
+              errorCode: 'REMEDIATION_INTERRUPTED_BY_RESTART',
+              errorMessage: 'AI remediation worker restarted before completion; safe to retry.',
+            },
+          },
+        )
+        .catch(() => {});
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.remediationWorker?.close().catch(() => {});
+    await this.remediationQueue?.close().catch(() => {});
+  }
 
   async create(
     userId: string,
@@ -1302,12 +1463,74 @@ export class ConversionJobService {
     }
   }
 
+  private async loadRunRecord(runId: string): Promise<AiRemediationRunRecord | null> {
+    const cached = this.aiRemediationRuns.get(runId);
+    if (cached) return cached;
+    if (!this.remediationRunModel) return null;
+    const doc = await this.remediationRunModel.findOne({ runId }).lean().exec().catch(() => null);
+    if (!doc) return null;
+    const rec: AiRemediationRunRecord = {
+      runId: doc.runId,
+      projectId: doc.projectId,
+      screenId: doc.screenId,
+      organizationId: doc.organizationId,
+      status: doc.status as AiRemediationRunStatus,
+      createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
+      updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : new Date().toISOString(),
+      diagnosticErrorCode: doc.diagnosticErrorCode,
+      diagnosticErrorMessage: doc.diagnosticErrorMessage,
+      sourceHash: doc.sourceHash,
+      provider: doc.provider,
+      model: doc.model,
+      deterministicApplied: doc.deterministicApplied,
+      parserVerified: doc.parserVerified,
+      requiresReview: doc.requiresReview,
+      semanticWarnings: doc.semanticWarnings,
+      summary: doc.summary,
+      patches: doc.patches,
+      conversionJobId: doc.conversionJobId,
+      errorCode: doc.errorCode,
+      errorMessage: doc.errorMessage,
+      timingsMs: doc.timingsMs,
+    };
+    this.aiRemediationRuns.set(runId, rec);
+    return rec;
+  }
+
+  async getLatestAiRemediation(
+    userId: string,
+    organizationHeader: string | undefined,
+    projectId: string,
+    screenId: string,
+  ): Promise<AiRemediationRunRecord | null> {
+    const organization = await this.organizationContext.resolve(
+      userId,
+      organizationHeader,
+      projectId,
+    );
+    if (this.remediationRunModel) {
+      const doc = await this.remediationRunModel
+        .findOne({ organizationId: organization.id, projectId, screenId })
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec()
+        .catch(() => null);
+      if (doc) {
+        return this.loadRunRecord(doc.runId);
+      }
+    }
+    const key = `${organization.id}:${projectId}:${screenId}`;
+    const runId = this.latestAiRemediationByScreen.get(key);
+    if (!runId) return null;
+    return this.aiRemediationRuns.get(runId) ?? null;
+  }
+
   async aiRemediate(
     userId: string,
     organizationHeader: string | undefined,
     projectId: string,
     screenId: string,
-  ): Promise<ConversionJobRecord> {
+  ): Promise<AiRemediationRunRecord> {
     // Checked before the stored source is patched, not only when the new job is created.
     const { organization } = await this.resolveWritableProject(userId, organizationHeader, projectId);
     const screen = await this.screens.findById(screenId, organization.id);
@@ -1335,26 +1558,418 @@ export class ConversionJobService {
     const latestFailedJob = recentJobs.find(
       (j) => j.status === ConversionJobStatus.FAILED || j.status === ConversionJobStatus.DEAD,
     );
-    const content = fs.readFileSync(targetFilePath, 'utf8');
-    const remediated = await this.remediateSourceWithLlm(
-      screen.name,
-      content,
-      latestFailedJob?.errorMessage,
-    );
 
-    fs.writeFileSync(targetFilePath, remediated.fixedSource, 'utf8');
-    this.logger.log(
-      `[AI Remediation] LLM patched ${screen.name} at ${targetFilePath}: ${remediated.summary}`,
-    );
+    if (
+      latestFailedJob &&
+      !isErrorRemediableByAi(latestFailedJob.errorCode, latestFailedJob.errorMessage)
+    ) {
+      throw new UnprocessableEntityException({
+        code: 'AI_REMEDIATION_NOT_APPLICABLE',
+        message: `AI remediation cannot fix infrastructure/dependency error (${latestFailedJob.errorCode || 'UNKNOWN'}).`,
+      });
+    }
 
-    return this.create(userId, organizationHeader, projectId, { screenId });
+    const screenKey = `${organization.id}:${projectId}:${screenId}`;
+    const activeStatuses = [
+      'QUEUED',
+      'PREPARING_CONTEXT',
+      'AI_ANALYZING',
+      'VALIDATING_PATCH',
+      'RECONVERTING',
+    ];
+    if (this.remediationRunModel) {
+      const activeDoc = await this.remediationRunModel
+        .findOne({
+          organizationId: organization.id,
+          projectId,
+          screenId,
+          status: { $in: activeStatuses },
+        })
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec()
+        .catch(() => null);
+      if (activeDoc) {
+        const loaded = await this.loadRunRecord(activeDoc.runId);
+        if (loaded) return loaded;
+      }
+    }
+    const existingRunId = this.latestAiRemediationByScreen.get(screenKey);
+    const existingRun = existingRunId ? this.aiRemediationRuns.get(existingRunId) : undefined;
+    if (existingRun && activeStatuses.includes(existingRun.status)) {
+      return existingRun;
+    }
+
+    const now = new Date().toISOString();
+    const runId = randomUUID();
+    const run: AiRemediationRunRecord = {
+      runId,
+      projectId,
+      screenId,
+      organizationId: organization.id,
+      status: 'QUEUED',
+      createdAt: now,
+      updatedAt: now,
+      diagnosticErrorCode: latestFailedJob?.errorCode,
+      diagnosticErrorMessage: latestFailedJob?.errorMessage,
+      timingsMs: {},
+    };
+    this.aiRemediationRuns.set(runId, run);
+    this.latestAiRemediationByScreen.set(screenKey, runId);
+
+    if (this.remediationRunModel) {
+      await this.remediationRunModel
+        .create({
+          runId,
+          organizationId: organization.id,
+          projectId,
+          screenId,
+          createdBy: userId,
+          status: 'QUEUED',
+          diagnosticErrorCode: latestFailedJob?.errorCode,
+          diagnosticErrorMessage: latestFailedJob?.errorMessage,
+          timingsMs: {},
+        })
+        .catch((err) => this.logger.warn(`Failed to persist AI remediation run ${runId}: ${String(err)}`));
+    }
+
+    const jobPayload = {
+      runId,
+      userId,
+      organizationHeader,
+      organizationId: organization.id,
+      projectId,
+      projectSourcesDir,
+      screenId,
+      screenName: screen.name,
+      targetFilePath,
+      latestFailedJob,
+    };
+
+    if (this.remediationQueue) {
+      try {
+        await this.remediationQueue.add(`ai-remediate-${runId}`, jobPayload, {
+          jobId: runId,
+          attempts: 1,
+          removeOnComplete: 50,
+          removeOnFail: 50,
+        });
+        return run;
+      } catch (err) {
+        this.logger.warn(`BullMQ ai-remediation enqueue failed (${String(err)}); executing in-process.`);
+      }
+    }
+
+    void this.executeAiRemediationRun(run, jobPayload);
+
+    return run;
+  }
+
+  private updateRun(run: AiRemediationRunRecord, patch: Partial<AiRemediationRunRecord>): void {
+    Object.assign(run, patch, { updatedAt: new Date().toISOString() });
+    if (this.remediationRunModel) {
+      void this.remediationRunModel
+        .updateOne({ runId: run.runId }, { $set: patch })
+        .exec()
+        .catch(() => {});
+    }
+  }
+
+  private async executeAiRemediationRun(
+    run: AiRemediationRunRecord,
+    ctx: {
+      userId: string;
+      organizationHeader?: string | undefined;
+      organizationId: string;
+      projectId: string;
+      projectSourcesDir: string;
+      screenId: string;
+      screenName: string;
+      targetFilePath: string;
+      latestFailedJob?: ConversionJobRecord;
+    },
+  ): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      this.updateRun(run, { status: 'PREPARING_CONTEXT' });
+      const content = await fs.promises.readFile(ctx.targetFilePath, 'utf8');
+      const sourceHash = computeSourceHash(content);
+      this.updateRun(run, { sourceHash });
+
+      const conversionType =
+        ctx.latestFailedJob?.conversionType ??
+        (/\.(bms|dspf|txt)$/i.test(ctx.screenName)
+          ? ConversionType.BMS_DSPF_TO_REACT
+          : ConversionType.COBOL_TO_JAVA);
+
+      const remediated = await this.remediateSourceWithLlm(
+        {
+          organizationId: ctx.organizationId,
+          projectId: ctx.projectId,
+          conversionJobId: ctx.latestFailedJob?.id ?? ctx.screenId,
+          conversionType,
+          fileName: ctx.screenName,
+          sourceContent: content,
+          errorMessage: ctx.latestFailedJob?.errorMessage,
+        },
+        run,
+      );
+
+      this.updateRun(run, {
+        status: 'VALIDATING_PATCH',
+        provider: remediated.provider,
+        model: remediated.model,
+        deterministicApplied: remediated.deterministicApplied,
+        requiresReview: remediated.requiresReview,
+        semanticWarnings: remediated.semanticWarnings,
+        summary: remediated.summary,
+        patches: remediated.patches,
+      });
+
+      // Closed-loop parser check on a temporary working copy before mutating stored source
+      let parserVerified = false;
+      const tVerify = Date.now();
+      if (conversionType === ConversionType.COBOL_TO_JAVA) {
+        const verification = await this.verifyPatchedCobolWithEngine(
+          ctx.projectSourcesDir,
+          ctx.targetFilePath,
+          ctx.screenName,
+          remediated.fixedSource,
+        );
+        run.timingsMs = { ...(run.timingsMs ?? {}), parserVerification: Date.now() - tVerify };
+        if (verification.executed && !verification.passed) {
+          this.updateRun(run, {
+            status: 'FAILED',
+            parserVerified: false,
+            errorCode: 'AI_PATCH_FAILED_PARSER_VALIDATION',
+            errorMessage:
+              verification.errorMessage ||
+              'AI patch did not pass COBOL parser verification; original source preserved.',
+            timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+          });
+          return;
+        }
+        parserVerified = verification.executed && verification.passed;
+      }
+
+      // Ensure source file has not been modified concurrently before applying patch
+      const currentDiskContent = await fs.promises.readFile(ctx.targetFilePath, 'utf8');
+      if (computeSourceHash(currentDiskContent) !== sourceHash) {
+        this.updateRun(run, {
+          status: 'FAILED',
+          errorCode: 'SOURCE_VERSION_CONFLICT',
+          errorMessage: 'Source file changed during AI remediation; original source preserved.',
+          timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+        });
+        return;
+      }
+
+      // Preserve original source in a durable versioned archive + record audit trail
+      const storageRoot = process.env.STORAGE_ROOT || './storage';
+      const remediationArchiveDir = path.resolve(
+        storageRoot,
+        `remediations/${ctx.projectId}/${run.runId}`,
+      );
+      await fs.promises.mkdir(remediationArchiveDir, { recursive: true });
+      await fs.promises.writeFile(
+        path.join(remediationArchiveDir, `${ctx.screenName}.original`),
+        currentDiskContent,
+        'utf8',
+      );
+      const patchedArchivePath = path.join(remediationArchiveDir, `${ctx.screenName}.patched`);
+      await fs.promises.writeFile(patchedArchivePath, remediated.fixedSource, 'utf8');
+      await fs.promises.writeFile(ctx.targetFilePath, remediated.fixedSource, 'utf8');
+
+      await this.audit
+        .append({
+          actorUserId: ctx.userId,
+          organizationId: ctx.organizationId,
+          action: 'AI_REMEDIATION_APPLIED',
+          resourceType: 'SCREEN',
+          resourceId: ctx.screenId,
+          metadata: {
+            runId: run.runId,
+            projectId: ctx.projectId,
+            screenName: ctx.screenName,
+            sourceHash,
+            provider: remediated.provider,
+            model: remediated.model,
+            parserVerified: String(parserVerified),
+            requiresReview: String(remediated.requiresReview),
+            remediatedFileReference: `remediations/${ctx.projectId}/${run.runId}/${ctx.screenName}.patched`,
+          },
+        })
+        .catch(() => {});
+
+      this.logger.log(
+        `[AI Remediation] Patched ${ctx.screenName} (provider=${remediated.provider}, parserVerified=${parserVerified}, requiresReview=${remediated.requiresReview}): ${remediated.summary}`,
+      );
+
+      this.updateRun(run, {
+        status: 'RECONVERTING',
+        parserVerified,
+      });
+
+      const job = await this.create(ctx.userId, ctx.organizationHeader, ctx.projectId, {
+        screenId: ctx.screenId,
+      });
+
+      this.updateRun(run, {
+        status: remediated.requiresReview ? 'REQUIRES_REVIEW' : 'COMPLETED',
+        conversionJobId: job.id,
+        timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+      });
+    } catch (error) {
+      const errObj = error as { code?: string; message?: string; response?: { code?: string; message?: string } };
+      const code = errObj?.code || errObj?.response?.code || 'AI_REMEDIATION_FAILED';
+      const message =
+        errObj?.message || errObj?.response?.message || 'AI remediation failed unexpectedly';
+      this.logger.warn(`[AI Remediation] Run ${run.runId} failed (${code}): ${message}`);
+      this.updateRun(run, {
+        status: 'FAILED',
+        errorCode: code,
+        errorMessage: message,
+        timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+      });
+    }
+  }
+
+  private async verifyPatchedCobolWithEngine(
+    projectSourcesDir: string,
+    targetFilePath: string,
+    screenName: string,
+    patchedSource: string,
+  ): Promise<{ executed: boolean; passed: boolean; errorMessage?: string }> {
+    const configuredJar = this.config?.get<string>('TOOL2JAVA_JAR_PATH');
+    const jarCandidates = [
+      configuredJar ? path.resolve(process.cwd(), configuredJar) : '',
+      path.resolve(process.cwd(), '../ALSM_TOOL_BE/target/akaBatch-1.0.jar'),
+      path.resolve(process.cwd(), '../ALSM_TOOL/tool2java/target/akaBatch-1.0.jar'),
+    ].filter(Boolean);
+    const jarPath = jarCandidates.find((p) => fs.existsSync(p));
+    if (!jarPath) {
+      return { executed: false, passed: false };
+    }
+
+    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'alsm-ai-verify-'));
+    const tempProjectDir = path.join(workDir, 'src');
+    const tempOutDir = path.join(workDir, 'out');
+    try {
+      const relTarget = path.relative(projectSourcesDir, targetFilePath);
+      await fs.promises.cp(projectSourcesDir, tempProjectDir, {
+        recursive: true,
+        filter: (src) => {
+          const st = fs.statSync(src);
+          if (st.isDirectory()) return true;
+          const rel = path.relative(projectSourcesDir, src);
+          if (rel === relTarget) return true;
+          return /\.(cpy|mac|copy)$/i.test(src);
+        },
+      });
+      const tempTarget = path.join(tempProjectDir, relTarget);
+      await fs.promises.mkdir(path.dirname(tempTarget), { recursive: true });
+      await fs.promises.writeFile(tempTarget, patchedSource, 'utf8');
+      await fs.promises.mkdir(tempOutDir, { recursive: true });
+
+      const configProp = [
+        path.join(path.dirname(jarPath), 'Config.properties'),
+        path.join(path.dirname(jarPath), '..', 'Config.properties'),
+      ].find((p) => fs.existsSync(p));
+      if (configProp) {
+        await fs.promises.copyFile(configProp, path.join(workDir, 'Config.properties')).catch(() => {});
+      }
+
+      const javaExe = this.config?.get<string>('JAVA_EXECUTABLE') || 'java';
+      const relUnix = relTarget.split(path.sep).join('/');
+      const warmRes = await this.cobolAdapter?.runWarmVerify(
+        jarPath,
+        tempProjectDir,
+        tempOutDir,
+        [relUnix],
+        45_000,
+      );
+      const res =
+        warmRes ??
+        (await runConversionTool(
+          javaExe,
+          [
+            '-XX:+TieredCompilation',
+            '-XX:TieredStopAtLevel=1',
+            '-Xms128m',
+            '-Xmx512m',
+            '-jar',
+            jarPath,
+            '-project',
+            tempProjectDir,
+            '-odir',
+            tempOutDir,
+            '-basePackage',
+            'jp.co.alsm.batch',
+            '-only',
+            relUnix,
+            '-noverify',
+          ],
+          { cwd: workDir, timeoutMs: 45_000 },
+        ));
+
+      const reportPath = path.join(tempOutDir, 'conversion_report.json');
+      if (fs.existsSync(reportPath)) {
+        const report = JSON.parse(await fs.promises.readFile(reportPath, 'utf8')) as {
+          converted?: number;
+          failures?: Array<{ programId?: string; reason?: string }>;
+        };
+        if ((report.converted ?? 0) > 0 && (!report.failures || report.failures.length === 0)) {
+          return { executed: true, passed: true };
+        }
+        const reason = report.failures?.[0]?.reason || `${screenName} failed parser verification`;
+        return { executed: true, passed: false, errorMessage: reason };
+      }
+      return {
+        executed: true,
+        passed: res.code === 0 && !res.timedOut,
+        errorMessage: res.stderr || res.stdout || 'Parser verification failed',
+      };
+    } catch (err) {
+      return {
+        executed: true,
+        passed: false,
+        errorMessage: err instanceof Error ? err.message : 'Parser verification error',
+      };
+    } finally {
+      await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   private async remediateSourceWithLlm(
-    fileName: string,
-    sourceContent: string,
-    errorMessage?: string,
-  ): Promise<{ fixedSource: string; summary: string }> {
+    params: {
+      organizationId: string;
+      projectId: string;
+      conversionJobId: string;
+      conversionType: ConversionType;
+      fileName: string;
+      sourceContent: string;
+      errorMessage?: string;
+    },
+    run?: AiRemediationRunRecord,
+  ): Promise<{
+    fixedSource: string;
+    summary: string;
+    provider: string;
+    model: string;
+    deterministicApplied: boolean;
+    requiresReview: boolean;
+    semanticWarnings: string[];
+    patches: CobolPatchEdit[];
+  }> {
+    const {
+      organizationId,
+      projectId,
+      conversionJobId,
+      conversionType,
+      fileName,
+      sourceContent,
+      errorMessage,
+    } = params;
     const rawEnabled =
       this.config?.get<boolean | string>('AI_VALIDATION_ENABLED') ??
       process.env.AI_VALIDATION_ENABLED;
@@ -1365,82 +1980,246 @@ export class ConversionJobService {
       });
     }
 
-    const provider =
-      this.config?.get<string>('AI_PROVIDER') ?? process.env.AI_PROVIDER ?? 'openai';
+    const tContext = Date.now();
+    const diagnostic = parseConversionDiagnostic(errorMessage);
+    const deterministic = tryDeterministicCobolFix(sourceContent, fileName, diagnostic);
+    if (deterministic) {
+      if (run) {
+        run.timingsMs = { ...(run.timingsMs ?? {}), contextAndRules: Date.now() - tContext };
+      }
+      return {
+        fixedSource: deterministic.fixedSource,
+        summary:
+          deterministic.appliedEdits[0]?.explanation ||
+          'Deterministic ANSI-85 syntax normalization applied',
+        provider: 'deterministic-rules',
+        model: 'cobol-rule-normalizer-v1',
+        deterministicApplied: true,
+        requiresReview: deterministic.requiresReview,
+        semanticWarnings: deterministic.semanticWarnings,
+        patches: deterministic.appliedEdits,
+      };
+    }
+
+    const context = buildCobolRemediationContext(sourceContent, diagnostic);
+    if (run) {
+      run.timingsMs = { ...(run.timingsMs ?? {}), contextAndRules: Date.now() - tContext };
+      this.updateRun(run, { status: 'AI_ANALYZING' });
+    }
+
+    const normalizedProvider = (
+      this.config?.get<string>('AI_PROVIDER') ??
+      process.env.AI_PROVIDER ??
+      'openai'
+    )
+      .trim()
+      .toLowerCase();
+    const isClaudeOrOpenAi = normalizedProvider === 'openai' || normalizedProvider === 'claude';
     const isBms = /\.(bms|dspf|txt)$/i.test(fileName);
+    const operation = isBms ? 'BMS_VALIDATION' : 'COBOL_VALIDATION';
     const instructions = [
       `You are a senior ${isBms ? 'IBM 3270 BMS / IBM i DSPF' : 'IBM Enterprise COBOL'} compiler & modernization engineer.`,
-      'Fix ONLY the syntax/parse issues preventing the conversion engine from parsing the source file.',
+      'Return ONLY minimal, targeted search-and-replace edits to fix the parse/syntax error without rewriting the entire file.',
       isBms
         ? 'Preserve all DFHMSD/DFHMDI/DFHMDF macro names, POS/LENGTH/ATTRB attributes, and column-72 continuation characters.'
-        : 'Preserve all business logic, file I/O, and ANSI-85 fixed-format columns (keep sequence/indicator area in cols 1-7 and code within cols 8-72). Do not remove business paragraphs.',
-      'Return strictly JSON matching {"fixedSource": string, "summary": string} where fixedSource is the complete corrected source file.',
+        : 'Preserve all business logic, financial/currency semantics, file I/O, and ANSI-85 fixed-format columns (cols 1-7 indicator/sequence, cols 8-72 code).',
+      'Each edit.search must be an exact multi-line or single-line substring copied verbatim from the provided source.',
+      'If relatedOccurrences are provided, fix ALL related occurrences of the same root cause in one response.',
+      'Keep explanation and semanticImpact concise (1 sentence, <= 120 chars each) so JSON output is never truncated.',
+      'Return strictly JSON matching {"edits": [{"search": string, "replace": string, "explanation": string, "semanticImpact": string}], "summary": string}.',
     ].join(' ');
 
     const schema = {
       type: 'object',
       additionalProperties: false,
-      required: ['fixedSource', 'summary'],
+      required: ['edits', 'summary'],
       properties: {
-        fixedSource: { type: 'string', minLength: 10 },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['search', 'replace'],
+            properties: {
+              search: { type: 'string', minLength: 1 },
+              replace: { type: 'string' },
+              explanation: { type: 'string' },
+              semanticImpact: { type: 'string' },
+            },
+          },
+        },
         summary: { type: 'string', minLength: 1 },
       },
     };
 
-    const validateOutput = (raw: unknown): { fixedSource: string; summary: string } => {
+    const applyEdits = (raw: unknown) => {
       if (!raw || typeof raw !== 'object') {
-        throw new Error('AI remediation returned invalid JSON object');
+        throw new UnprocessableEntityException('AI remediation returned invalid JSON object');
       }
       const obj = raw as Record<string, unknown>;
-      if (typeof obj.fixedSource !== 'string' || obj.fixedSource.trim().length === 0) {
-        throw new Error('AI remediation returned empty fixedSource');
+      const edits = Array.isArray(obj.edits) ? (obj.edits as CobolPatchEdit[]) : [];
+      if (edits.length === 0) {
+        throw new UnprocessableEntityException('AI remediation returned no edits');
+      }
+      const applied = validateAndApplyCobolPatches(sourceContent, context.sourceHash, edits);
+      if (applied.appliedCount === 0) {
+        throw new UnprocessableEntityException(
+          'AI remediation edits did not match any lines in the source file',
+        );
       }
       return {
-        fixedSource: obj.fixedSource,
+        fixedSource: applied.fixedSource,
         summary: typeof obj.summary === 'string' ? obj.summary.slice(0, 300) : 'LLM syntax fix applied',
+        requiresReview: applied.requiresReview,
+        semanticWarnings: applied.semanticWarnings,
+        patches: applied.appliedEdits,
       };
     };
 
     const payload = {
       fileName,
       errorMessage: errorMessage ?? 'Unknown parser/conversion error',
-      sourceContent,
+      diagnostic: {
+        line: diagnostic.line,
+        column: diagnostic.column,
+        encounteredToken: diagnostic.encounteredToken,
+        lineShiftDetected: context.lineShiftDetected,
+        ambiguousLocation: context.ambiguousLocation,
+        anchorReason: context.anchorReason,
+      },
+      excerptStartLine: context.excerptStartLine,
+      excerptEndLine: context.excerptEndLine,
+      ...(context.dataDeclarationsExcerpt ? { relevantDeclarations: context.dataDeclarationsExcerpt } : {}),
+      ...(context.relatedOccurrences ? { rootCauseGroup: context.rootCauseGroup, relatedOccurrences: context.relatedOccurrences } : {}),
+      ...(context.copybookReferences.length > 0 ? { copybooks: context.copybookReferences } : {}),
+      sourceContent: context.excerpt,
     };
 
-    if (provider === 'openai' && this.openAiClient) {
-      const model =
-        this.config?.get<string>('OPENAI_MODEL') ?? process.env.OPENAI_MODEL ?? 'gpt-5-mini';
-      const result = await this.openAiClient.generateJson(
-        {
-          model,
-          instructions,
-          input: payload,
-          schemaName: 'alsm_source_remediation',
-          schema,
-        },
-        validateOutput,
-      );
-      return result.output;
+    const policyRequest = {
+      organizationId,
+      projectId,
+      conversionJobId,
+      conversionType,
+      operation: operation as 'COBOL_VALIDATION' | 'BMS_VALIDATION',
+    };
+
+    // Policy check once per execution scope (reused by outbound scope authorize)
+    const tPolicy = Date.now();
+    if (this.aiGateway) {
+      await this.aiGateway.assertPolicy(policyRequest);
+    }
+    if (run) {
+      run.timingsMs = { ...(run.timingsMs ?? {}), policyCheck: Date.now() - tPolicy };
     }
 
-    if (provider === 'gemini' && this.geminiClient) {
+    const invokeOpenAi = async () => {
+      const model =
+        this.config?.get<string>('OPENAI_MODEL') ?? process.env.OPENAI_MODEL ?? 'gpt-5-mini';
+      const tAi = Date.now();
+      const result = await withAiOutboundScope(
+        {
+          provider: 'openai',
+          model,
+          organizationId,
+          projectId,
+          operation,
+          authorize: async () => undefined,
+        },
+        () =>
+          this.openAiClient!.generateJson(
+            {
+              model,
+              instructions,
+              input: payload,
+              schemaName: 'alsm_source_remediation',
+              schema,
+            },
+            applyEdits,
+          ),
+      );
+      if (run) {
+        run.timingsMs = { ...(run.timingsMs ?? {}), providerRequest: Date.now() - tAi };
+      }
+      return {
+        ...result.output,
+        provider: 'openai',
+        model: String(result.modelVersion ?? model),
+        deterministicApplied: false,
+      };
+    };
+
+    const invokeGemini = async () => {
       const model =
         this.config?.get<string>('GEMINI_MODEL') ??
         process.env.GEMINI_MODEL ??
         'gemini-2.5-flash';
-      const result = await this.geminiClient.generateJson(
-        model,
+      const tAi = Date.now();
+      const result = await withAiOutboundScope(
         {
-          systemInstruction: { parts: [{ text: instructions }] },
-          contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0,
-          },
+          provider: 'gemini',
+          model,
+          organizationId,
+          projectId,
+          operation,
+          authorize: async () => undefined,
         },
-        validateOutput,
+        () =>
+          this.geminiClient!.generateJson(
+            model,
+            {
+              systemInstruction: { parts: [{ text: instructions }] },
+              contents: [{ role: 'user', parts: [{ text: JSON.stringify(payload) }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                temperature: 0,
+              },
+            },
+            applyEdits,
+          ),
       );
-      return result.output;
+      if (run) {
+        run.timingsMs = { ...(run.timingsMs ?? {}), providerRequest: Date.now() - tAi };
+      }
+      return {
+        ...result.output,
+        provider: 'gemini',
+        model: String(result.modelVersion ?? model),
+        deterministicApplied: false,
+      };
+    };
+
+    if (isClaudeOrOpenAi && this.openAiClient) {
+      const allowCrossProviderFallback =
+        String(
+          this.config?.get<string>('AI_ALLOW_CROSS_PROVIDER_FALLBACK') ??
+            process.env.AI_ALLOW_CROSS_PROVIDER_FALLBACK ??
+            'false',
+        ).toLowerCase() === 'true';
+      try {
+        return await invokeOpenAi();
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        const canFallbackToGemini =
+          allowCrossProviderFallback &&
+          Boolean(this.geminiClient) &&
+          Boolean(this.config?.get<string>('GEMINI_API_KEY') ?? process.env.GEMINI_API_KEY) &&
+          code !== 'AI_PROVIDER_AUTHENTICATION_FAILED' &&
+          code !== 'AI_RATE_LIMIT_EXCEEDED' &&
+          !(err instanceof HttpException);
+        if (!canFallbackToGemini) {
+          throw err;
+        }
+        this.logger.warn(
+          `[AI Remediation] Primary provider "${normalizedProvider}" failed (${code ?? 'UNKNOWN'}); falling back to approved Gemini provider.`,
+        );
+        return invokeGemini();
+      }
+    }
+
+    if (normalizedProvider === 'gemini' && this.geminiClient) {
+      return invokeGemini();
     }
 
     throw new ServiceUnavailableException({

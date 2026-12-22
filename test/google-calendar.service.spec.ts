@@ -73,6 +73,7 @@ describe('GoogleCalendarService calendar-only SDK import', () => {
           ],
         }),
       }),
+      { timeout: 10_000 },
     );
   });
 });

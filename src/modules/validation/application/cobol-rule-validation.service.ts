@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import {
   AiValidationFindingDraft,
@@ -68,6 +69,15 @@ export interface CobolRuleValidationResult {
 @Injectable()
 export class CobolRuleValidationService {
   private readonly logger = new Logger(CobolRuleValidationService.name);
+  private readonly cobolParseCache = new Map<
+    string,
+    {
+      variables: CobolRawVariable[];
+      paragraphs: CobolRawParagraph[];
+      hasExecSql: boolean;
+      hasFileIo: boolean;
+    }
+  >();
 
   /**
    * Chuẩn hóa tên biến/hàm (bỏ tiền tố WS-, OUT-, IN-, dấu gạch ngang sang camelCase)
@@ -89,6 +99,11 @@ export class CobolRuleValidationService {
     hasExecSql: boolean;
     hasFileIo: boolean;
   } {
+    const cacheKey = createHash('sha256').update(content).digest('hex');
+    const cached = this.cobolParseCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
     const lines = content.split(/\r?\n/);
     const variables: CobolRawVariable[] = [];
     const paragraphs: CobolRawParagraph[] = [];
@@ -194,7 +209,13 @@ export class CobolRuleValidationService {
       }
     }
 
-    return { variables, paragraphs, hasExecSql, hasFileIo };
+    const result = { variables, paragraphs, hasExecSql, hasFileIo };
+    if (this.cobolParseCache.size >= 500) {
+      const oldestKey = this.cobolParseCache.keys().next().value;
+      if (oldestKey) this.cobolParseCache.delete(oldestKey);
+    }
+    this.cobolParseCache.set(cacheKey, result);
+    return result;
   }
 
   /**
@@ -329,12 +350,123 @@ export class CobolRuleValidationService {
       if (parsed.hasFileIoOps) hasFileIoOps = true;
     }
 
-    return this.runValidationRules(
+    const baseResult = this.runValidationRules(
       primaryCobolFile.path,
       primaryJavaFile.path,
       { variables: cobolVariables, paragraphs: cobolParagraphs, hasExecSql, hasFileIo },
       { fields: javaFields, methods: javaMethods, hasDatabaseOps, hasFileIoOps },
     );
+
+    const extraFindings: AiValidationFindingDraft[] = [];
+
+    // 5. QUY TẮC: LEVEL 1 - JAVA STUB / PLACEHOLDER DETECTION
+    for (const tf of targetFiles) {
+      if (
+        /throw\s+new\s+UnsupportedOperationException\s*\(/i.test(tf.content) ||
+        /Stub\s+generated\s+because|TODO:\s*implement\s+stub/i.test(tf.content)
+      ) {
+        extraFindings.push({
+          category: ValidationFindingCategory.MISSING_OPERATION,
+          severity: ValidationFindingSeverity.CRITICAL,
+          title: `[CONVERSION_INTEGRITY] Generated Java stub detected in ${tf.path}`,
+          explanation: `Generated Java artifact '${tf.path}' contains an unimplemented stub or UnsupportedOperationException instead of full COBOL business logic.`,
+          suggestion: `Re-run COBOL-to-Java conversion after resolving the underlying parser/compile error, or implement the missing business methods manually.`,
+          sourceLocation: { file: primaryCobolFile.path, startLine: 1, endLine: 1 },
+          targetLocation: { file: tf.path, startLine: 1, endLine: 1 },
+          expectedBehavior: `All converted COBOL paragraphs and data structures must be translated into executable Java logic.`,
+          actualBehavior: `Java file contains stub / UnsupportedOperationException placeholder.`,
+          confidence: 0.99,
+        });
+      }
+    }
+
+    // 6. QUY TẮC: SET ADDRESS OF -> CONTINUE PLACEHOLDER RISK
+    for (const sf of sourceFiles) {
+      const lines = sf.content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^\s*\d{0,6}\s*\*/.test(line)) continue;
+        if (/\bSET\s+ADDRESS\s+OF\b/i.test(line)) {
+          const allJava = targetFiles.map((t) => t.content).join('\n');
+          const hasPointerBinding = /setAddressOf|DFHCOMMAREA|commarea|ByteBuffer|MemorySegment/i.test(allJava);
+          if (!hasPointerBinding) {
+            extraFindings.push({
+              category: ValidationFindingCategory.CONTROL_FLOW_MISMATCH,
+              severity: ValidationFindingSeverity.HIGH,
+              title: `[CONTROL_FLOW_MISMATCH] SET ADDRESS OF pointer binding may be dropped`,
+              explanation: `COBOL uses 'SET ADDRESS OF' at line ${i + 1}, which CicsNormalizer/translator may normalize to CONTINUE without binding the target memory/linkage reference in Java.`,
+              suggestion: `Verify that the Java target binds the linkage/COMMAREA object reference explicitly instead of executing a no-op.`,
+              sourceLocation: { file: sf.path, startLine: i + 1, endLine: i + 1 },
+              targetLocation: { file: primaryJavaFile.path, startLine: 1, endLine: 1 },
+              expectedBehavior: `Target linkage structure should share or receive the referenced storage address/object.`,
+              actualBehavior: `No explicit address/COMMAREA reference binding detected in generated Java.`,
+              confidence: 0.85,
+            });
+          }
+          break;
+        }
+      }
+    }
+
+    // 7. QUY TẮC: NUMVAL-C / TEST-NUMVAL(-C) & CR/DB SIGN SEMANTICS
+    for (const sf of sourceFiles) {
+      const match = sf.content.match(/\bFUNCTION\s+(TEST-NUMVAL-C|TEST-NUMVAL|NUMVAL-C)\b/i);
+      if (match) {
+        const allJava = targetFiles.map((t) => t.content).join('\n');
+        const usesLibNumval = /\bnumValC\s*\(|\bparseNumber\s*\(|\btestNumval/i.test(allJava);
+        const hasCrDb = /(?:CR|DB)\b/i.test(sf.content);
+        if (usesLibNumval && hasCrDb) {
+          extraFindings.push({
+            category: ValidationFindingCategory.LOGIC_MISMATCH,
+            severity: ValidationFindingSeverity.HIGH,
+            title: `[NUMERIC_SEMANTICS] NUMVAL-C CR/DB credit/debit sign handling requires verification`,
+            explanation: `COBOL invokes FUNCTION ${match[1]} in a program containing CR/DB indicators. Standard FieldFormat.normalizeNumberString strips 'CR'/'DB' without negating the value, unlike IBM Enterprise COBOL NUMVAL-C.`,
+            suggestion: `Verify negative sign preservation for CR/DB inputs and empty-string handling in CobolFunction.numValC / FieldFormat.parseNumber.`,
+            sourceLocation: { file: sf.path, startLine: 1, endLine: 1 },
+            targetLocation: { file: primaryJavaFile.path, startLine: 1, endLine: 1 },
+            expectedBehavior: `Values ending in CR or DB must be parsed as negative numbers per IBM COBOL NUMVAL-C semantics.`,
+            actualBehavior: `Generated Java delegates to runtime helper that may strip CR/DB without negation.`,
+            confidence: 0.88,
+          });
+        }
+      }
+    }
+
+    // 8. QUY TẮC: MISSING CALL TARGET IN JAVA
+    for (const sf of sourceFiles) {
+      const lines = sf.content.split(/\r?\n/);
+      const allJava = targetFiles.map((t) => t.content).join('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^\s*\d{0,6}\s*\*/.test(line)) continue;
+        const callMatch = line.match(/\bCALL\s+['"]([A-Z0-9_-]+)['"]/i);
+        if (callMatch) {
+          const callee = callMatch[1];
+          const calleeUpper = callee.toUpperCase();
+          if (calleeUpper === 'CEE3ABD' || calleeUpper === 'CEEDAYS' || calleeUpper === 'MVSWAIT') continue;
+          const normalizedCallee = callee.replace(/[-_]/g, '').toLowerCase();
+          if (!allJava.toLowerCase().includes(normalizedCallee)) {
+            extraFindings.push({
+              category: ValidationFindingCategory.MISSING_OPERATION,
+              severity: ValidationFindingSeverity.HIGH,
+              title: `[MISSING_CALL] COBOL CALL '${callee}' not found in generated Java`,
+              explanation: `COBOL calls subprogram '${callee}' at line ${i + 1}, but no corresponding CallSupport or service invocation for '${callee}' was found in the generated Java code.`,
+              suggestion: `Ensure '${callee}' is invoked via CallSupport or injected Spring bean with matching USING parameters.`,
+              sourceLocation: { file: sf.path, startLine: i + 1, endLine: i + 1 },
+              targetLocation: { file: primaryJavaFile.path, startLine: 1, endLine: 1 },
+              expectedBehavior: `Subprogram '${callee}' must be invoked with equivalent parameters.`,
+              actualBehavior: `No reference to '${callee}' detected in generated Java.`,
+              confidence: 0.9,
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      findings: [...baseResult.findings, ...extraFindings],
+      summary: baseResult.summary,
+    };
   }
 
   /**
@@ -584,6 +716,80 @@ export class CobolRuleValidationService {
         javaFieldsCount: java.fields.length,
         javaMethodsCount: java.methods.length,
       },
+    };
+  }
+
+  /**
+   * LEVEL 4: Cross-Program Dependency & Interface Contract Validation across a project.
+   */
+  analyzeCrossProgramDependencies(
+    programs: Array<{ programName: string; sourceFiles: Array<{ path: string; content: string }> }>,
+  ): {
+    programsAnalyzed: number;
+    callEdges: Array<{ caller: string; callee: string; callerUsingCount: number; calleeUsingCount: number | null; status: 'MATCH' | 'PARAM_MISMATCH' | 'MISSING_TARGET' }>;
+    sharedCopybooks: string[];
+    missingTargetsCount: number;
+    paramMismatchesCount: number;
+  } {
+    const knownPrograms = new Map<string, { usingCount: number }>();
+    const copybookUsers = new Map<string, Set<string>>();
+
+    for (const prog of programs) {
+      const baseName = prog.programName.replace(/\.(cbl|cob)$/i, '').toUpperCase();
+      const combinedSource = prog.sourceFiles.map((f) => f.content).join('\n');
+      const procUsing = combinedSource.match(/\bPROCEDURE\s+DIVISION\s+USING\s+([^.]+)\./i);
+      const usingCount = procUsing
+        ? procUsing[1].trim().split(/[\s,]+/).filter((t) => t && !/^(BY|REFERENCE|CONTENT|VALUE)$/i.test(t)).length
+        : 0;
+      knownPrograms.set(baseName, { usingCount });
+
+      const copyMatches = combinedSource.matchAll(/\bCOPY\s+([A-Z0-9_-]+)/gi);
+      for (const m of copyMatches) {
+        const cpy = m[1].toUpperCase();
+        if (!copybookUsers.has(cpy)) copybookUsers.set(cpy, new Set());
+        copybookUsers.get(cpy)!.add(baseName);
+      }
+    }
+
+    const callEdges: Array<{
+      caller: string;
+      callee: string;
+      callerUsingCount: number;
+      calleeUsingCount: number | null;
+      status: 'MATCH' | 'PARAM_MISMATCH' | 'MISSING_TARGET';
+    }> = [];
+
+    for (const prog of programs) {
+      const caller = prog.programName.replace(/\.(cbl|cob)$/i, '').toUpperCase();
+      const combinedSource = prog.sourceFiles.map((f) => f.content).join('\n');
+      const callMatches = combinedSource.matchAll(/\bCALL\s+['"]([A-Z0-9_-]+)['"](?:\s+USING\s+([^.\n]+))?/gi);
+      for (const m of callMatches) {
+        const callee = m[1].toUpperCase();
+        const callerUsingCount = m[2]
+          ? m[2].trim().split(/[\s,]+/).filter((t) => t && !/^(BY|REFERENCE|CONTENT|VALUE|END-CALL)$/i.test(t)).length
+          : 0;
+        const target = knownPrograms.get(callee);
+        if (!target) {
+          callEdges.push({ caller, callee, callerUsingCount, calleeUsingCount: null, status: 'MISSING_TARGET' });
+        } else if (target.usingCount !== callerUsingCount) {
+          callEdges.push({ caller, callee, callerUsingCount, calleeUsingCount: target.usingCount, status: 'PARAM_MISMATCH' });
+        } else {
+          callEdges.push({ caller, callee, callerUsingCount, calleeUsingCount: target.usingCount, status: 'MATCH' });
+        }
+      }
+    }
+
+    const sharedCopybooks = Array.from(copybookUsers.entries())
+      .filter(([, users]) => users.size > 1)
+      .map(([cpy]) => cpy)
+      .sort();
+
+    return {
+      programsAnalyzed: programs.length,
+      callEdges,
+      sharedCopybooks,
+      missingTargetsCount: callEdges.filter((e) => e.status === 'MISSING_TARGET').length,
+      paramMismatchesCount: callEdges.filter((e) => e.status === 'PARAM_MISMATCH').length,
     };
   }
 

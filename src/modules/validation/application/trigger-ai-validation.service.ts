@@ -69,6 +69,7 @@ export class TriggerAiValidationService {
     projectId: string,
     conversionJobId: string,
     rawTargetFilePath?: string,
+    forceRerun = false,
   ): Promise<TriggerAiValidationResult> {
     const { organization } = await this.resolveProject(userId, organizationHeader, projectId);
 
@@ -103,6 +104,30 @@ export class TriggerAiValidationService {
         });
 
     const targetFilePath = this.normalizeTargetFilePath(rawTargetFilePath);
+    const fingerprint = validationArtifactFingerprint(conversion);
+
+    // Incremental validation cache: reuse clean AI_COMPLETED result when fingerprint, provider, model, and prompt match.
+    if (!forceRerun && !targetFilePath) {
+      const existingRuns = await this.validationRuns.listByConversionJob(
+        conversionJobId,
+        projectId,
+        organization.id,
+      );
+      const cached = existingRuns.find(
+        (r) =>
+          r.status === ValidationRunStatus.COMPLETED &&
+          r.aiValidationEnabled &&
+          r.executionOutcome === 'AI_COMPLETED' &&
+          r.artifactFingerprint === fingerprint &&
+          r.provider === metadata.provider &&
+          r.model === metadata.model &&
+          r.promptVersion === metadata.promptVersion &&
+          (r.truncatedFileCount ?? 0) === 0,
+      );
+      if (cached) {
+        return { run: cached, created: false };
+      }
+    }
 
     try {
       await this.queue.assertAdmissionAvailable?.();

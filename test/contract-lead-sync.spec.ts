@@ -240,11 +240,13 @@ describe('Contract-to-CRM Lead Sync & Chronological Ordering', () => {
     expect(collections.leads[1].contracts[0].contractNumber).toBe('ALSM-CTR-2026-0002');
   });
 
-  it('SalesCrmService.listLeads reconciles signed contracts, preserves org filter on search, and sorts oldest-to-newest', async () => {
+  it('SalesCrmService.listLeads reconciles signed contracts, preserves org filter on search, and sorts newest-to-oldest', async () => {
     const orgId = new Types.ObjectId();
     const execMock = jest.fn().mockResolvedValue([]);
-    const sortMock = jest.fn().mockReturnValue({ exec: execMock });
-    const findMock = jest.fn().mockReturnValue({ sort: sortMock });
+    const leanMock = jest.fn().mockReturnValue({ exec: execMock });
+    const sortMock = jest.fn().mockReturnValue({ lean: leanMock, exec: execMock });
+    const selectMock = jest.fn().mockReturnValue({ sort: sortMock, lean: leanMock, exec: execMock });
+    const findMock = jest.fn().mockReturnValue({ select: selectMock, sort: sortMock });
 
     const { db, collections } = createInMemoryDb({
       organizations: [{ _id: orgId, type: 'PLATFORM' }],
@@ -270,13 +272,14 @@ describe('Contract-to-CRM Lead Sync & Chronological Ordering', () => {
     const service = new SalesCrmService(leadModel, {} as any, { append: jest.fn() } as any);
 
     await service.listLeads(orgId.toString(), { search: 'Old' });
+    await new Promise((resolve) => setImmediate(resolve));
 
     expect(collections.leads).toHaveLength(1);
     expect(findMock).toHaveBeenCalledTimes(1);
     const filterArg = findMock.mock.calls[0][0];
     expect(Array.isArray(filterArg.$and)).toBe(true);
     expect(filterArg.$and).toHaveLength(2);
-    expect(sortMock).toHaveBeenCalledWith({ createdAt: 1, _id: 1 });
+    expect(sortMock).toHaveBeenCalledWith({ createdAt: -1, _id: -1 });
   });
 });
 

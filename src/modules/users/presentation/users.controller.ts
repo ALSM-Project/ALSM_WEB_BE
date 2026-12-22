@@ -43,8 +43,7 @@ export class UsersController {
   @ApiResponse({ status: 200, description: 'User retrieved successfully' })
   @ApiResponse({ status: 404, description: 'User not found' })
   async getById(@Param('id') id: string) {
-    const all = await this.rbacService.getAllUsers();
-    const user = all.find((u) => u.id === id);
+    const user = await this.rbacService.getUserById(id);
     if (!user) {
       throw new NotFoundException(`User with ID ${id} not found`);
     }

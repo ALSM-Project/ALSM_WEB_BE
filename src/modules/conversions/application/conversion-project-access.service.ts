@@ -102,7 +102,10 @@ export class ConversionProjectAccessService {
   }
 
   async listQueueProjects(userId: string, organizationHeader?: string): Promise<ProjectRecord[]> {
-    const permissions = await this.permissions.getEffectivePermissions(userId);
+    const [permissions, roles] = await Promise.all([
+      this.permissions.getEffectivePermissions(userId),
+      this.permissions.getUserRoles(userId),
+    ]);
     if (
       !permissions.some((permission) =>
         ['conversions.queue.view', 'quality-review.manage'].includes(permission),
@@ -113,8 +116,10 @@ export class ConversionProjectAccessService {
         message: 'You do not have permission to view this queue',
       });
     }
-    if (!(await this.isConversionStaff(userId))) {
-      if (await this.isOperationsMonitor(userId)) {
+    const conversionStaff = roles.some((role) => role.toUpperCase() === 'CONVERSION_STAFF');
+    const operationsMonitor = roles.some((role) => OPERATIONS_MONITOR_ROLES.has(role.toUpperCase()));
+    if (!conversionStaff) {
+      if (operationsMonitor) {
         const cleanOrgHeader = organizationHeader?.trim();
         const allProjects = cleanOrgHeader
           ? await this.projects.findAll(cleanOrgHeader)
@@ -168,7 +173,10 @@ export class ConversionProjectAccessService {
     userId: string,
     organizationHeader?: string,
   ): Promise<OperationalMonitoringScope> {
-    const permissions = await this.permissions.getEffectivePermissions(userId);
+    const [permissions, roles] = await Promise.all([
+      this.permissions.getEffectivePermissions(userId),
+      this.permissions.getUserRoles(userId),
+    ]);
     if (
       !permissions.some((permission) =>
         ['conversions.queue.view', 'quality-review.manage'].includes(permission),
@@ -180,8 +188,9 @@ export class ConversionProjectAccessService {
       });
     }
 
-    const conversionStaff = await this.isConversionStaff(userId);
-    if (!conversionStaff && (await this.isOperationsMonitor(userId))) {
+    const conversionStaff = roles.some((role) => role.toUpperCase() === 'CONVERSION_STAFF');
+    const operationsMonitor = roles.some((role) => OPERATIONS_MONITOR_ROLES.has(role.toUpperCase()));
+    if (!conversionStaff && operationsMonitor) {
       const cleanOrgHeader = organizationHeader?.trim();
       const [allOrgs, allProjects] = await Promise.all([
         this.organizations.findAll ? this.organizations.findAll() : Promise.resolve([]),

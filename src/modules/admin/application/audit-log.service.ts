@@ -128,7 +128,7 @@ export class AuditLogService {
     const logs = await this.auditModel
       .find(filter)
       .populate('actorUserId', 'fullName email')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(maxLimit)
       .exec();
 
@@ -150,7 +150,7 @@ export class AuditLogService {
     const logs = await this.auditModel
       .find(filter)
       .populate('actorUserId', 'fullName email')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(maxLimit)
       .exec();
 

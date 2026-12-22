@@ -212,7 +212,7 @@ export class MongoContractAggregateRepository implements ContractAggregateReposi
   }
 
   async listForLead(leadId: string, organizationId: string): Promise<ContractWithCurrentVersion[]> {
-    const rows = await this.contracts.find({ leadId, organizationId }).sort({ createdAt: 1, _id: 1 }).exec();
+    const rows = await this.contracts.find({ leadId, organizationId }).sort({ createdAt: -1, _id: -1 }).exec();
     const results: ContractWithCurrentVersion[] = [];
     for (const row of rows) {
       const version = await this.versions.findById(row.currentVersionId).exec();
@@ -275,7 +275,7 @@ export class MongoContractAggregateRepository implements ContractAggregateReposi
         ],
       },
       reviewStatus: { $in: ['APPROVED', 'CHANGES_REQUESTED', 'REJECTED'] },
-    }).sort({ updatedAt: -1 }).exec();
+    }).sort({ updatedAt: -1, _id: -1 }).exec();
     const results: ContractWithCurrentVersion[] = [];
     for (const row of rows) {
       const current = await this.loadCurrent(row);

@@ -450,9 +450,14 @@ export class AuthService {
       throw new UnauthorizedException({ code: 'UNAUTHORIZED', message: 'User is unavailable' });
     }
 
-    const roles = await this.effectivePermissionsService.getUserRoles(userId);
-    const effectivePermissions =
-      await this.effectivePermissionsService.getEffectivePermissions(userId);
+    const [roles, effectivePermissions, org] = await Promise.all([
+      this.effectivePermissionsService.getUserRoles(userId),
+      this.effectivePermissionsService.getEffectivePermissions(userId),
+      this.ensureUserOrganization(
+        user,
+        user.fullName ? `${user.fullName}'s Workspace` : 'Personal Workspace',
+      ),
+    ]);
 
     const hasPassword = Boolean(user.passwordHash);
     const twoFactorEnabled = Boolean(user.mfa?.enabled);
@@ -460,13 +465,8 @@ export class AuthService {
     if (hasPassword) providers.push('PASSWORD');
     providers.push('GOOGLE');
 
-    const org = await this.ensureUserOrganization(
-      user,
-      user.fullName ? `${user.fullName}'s Workspace` : 'Personal Workspace',
-    );
-
     let hasWeb3Access = false;
-    if (this.connection?.db) {
+    if (this.connection?.db && !user.isPlatformAdmin) {
       try {
         const personIds = [userId, ...(Types.ObjectId.isValid(userId) ? [new Types.ObjectId(userId)] : [])];
         // Portal access follows the workspace's contracts, or a contract this very account is the

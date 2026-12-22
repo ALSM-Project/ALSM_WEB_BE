@@ -56,7 +56,7 @@ export class MongoExportBundleRepository implements ExportBundleRepository {
         projectId: toValidObjectId(projectId),
         organizationId: toValidObjectId(organizationId),
       })
-      .sort({ exportedAt: -1 })
+      .sort({ exportedAt: -1, _id: -1 })
       .exec();
     return docs.map(mapExportBundle);
   }

@@ -80,7 +80,12 @@ export class ProviderCompanyProfileService {
    * Lists all historical versions of the company profile.
    */
   async getProfileVersions(): Promise<ProviderCompanyProfileDocument[]> {
-    return this.profileModel.find().sort({ version: -1 }).exec();
+    return this.profileModel
+      .find()
+      .select('-companyLogo -signatureImageUrl -companySealUrl -officialSealImage')
+      .sort({ version: -1 })
+      .lean()
+      .exec() as Promise<ProviderCompanyProfileDocument[]>;
   }
 
   /**

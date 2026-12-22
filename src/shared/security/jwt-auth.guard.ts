@@ -45,8 +45,11 @@ export class JwtAuthGuard implements CanActivate {
     }
     // A signed user token is not proof of a live session. Keep authoritative
     // assurance outside the JWT catch so storage outages retain their safe 503.
+    const authStart = performance.now();
     const remediation = Reflect.getMetadata(PASSWORD_REMEDIATION, context.getHandler()) === true;
     await this.sessions.execute(payload.sub, payload.sid, payload.sv, remediation);
+    (request as RequestWithContext & { __currentSessionVerified?: boolean }).__currentSessionVerified = true;
+    request._authMs = performance.now() - authStart;
     const roles = payload.roles || (payload.role ? [payload.role] : undefined);
     request.user = {
       userId: payload.sub,

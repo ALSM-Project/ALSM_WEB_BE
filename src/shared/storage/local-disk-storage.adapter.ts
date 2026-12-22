@@ -81,17 +81,19 @@ export class LocalDiskStorageAdapter implements StoragePort {
     } catch {
       return;
     }
-    for (const entry of entries) {
-      const fullPath = path.join(currentDir, entry.name);
-      if (entry.isDirectory()) {
-        await this.collect(rootDir, fullPath, out);
-      } else if (entry.isFile()) {
-        out.push({
-          relativePath: path.relative(rootDir, fullPath).split(path.sep).join('/'),
-          content: await fs.promises.readFile(fullPath),
-        });
-      }
-    }
+    await Promise.all(
+      entries.map(async (entry) => {
+        const fullPath = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          await this.collect(rootDir, fullPath, out);
+        } else if (entry.isFile()) {
+          out.push({
+            relativePath: path.relative(rootDir, fullPath).split(path.sep).join('/'),
+            content: await fs.promises.readFile(fullPath),
+          });
+        }
+      }),
+    );
   }
 
   private sanitizeSegment(segment: string): string {

@@ -105,24 +105,27 @@ export class UploadConversionSourceService {
       });
     }
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
-    await this.contractBilling?.assertProjectAction(projectId, organization.id, 'SOURCE_UPLOAD');
     this.authorization.require(organization, userId, [
       OrganizationRole.OWNER,
       OrganizationRole.ADMIN,
       OrganizationRole.MEMBER,
     ]);
-    const project = await this.projects.getForOrganization(projectId, organization.id);
+    const [, project, existingBatchResult] = await Promise.all([
+      this.contractBilling?.assertProjectAction(projectId, organization.id, 'SOURCE_UPLOAD') ??
+        Promise.resolve(),
+      this.projects.getForOrganization(projectId, organization.id),
+      options?.sessionId && options?.idempotencyKey && this.uploadSessions
+        ? this.uploadSessions.findBatchResponse<UploadConversionSourceResult>(
+            options.sessionId,
+            projectId,
+            options.idempotencyKey,
+          )
+        : Promise.resolve(null),
+    ]);
     const allowedExtensions = ALLOWED_EXTENSIONS[project.conversionType];
 
-    if (options?.sessionId && options?.idempotencyKey && this.uploadSessions) {
-      const existingBatchResult = await this.uploadSessions.findBatchResponse<UploadConversionSourceResult>(
-        options.sessionId,
-        project.id,
-        options.idempotencyKey,
-      );
-      if (existingBatchResult) {
-        return existingBatchResult;
-      }
+    if (existingBatchResult) {
+      return existingBatchResult;
     }
 
     // If caller opted into mixed-bundle classification on COBOL_TO_JAVA projects, separate
@@ -236,6 +239,56 @@ export class UploadConversionSourceService {
       finalFiles.map((file) => ({ relativePath: file.originalname, content: file.buffer })),
     );
 
+    // Async session mode: persist files + batch receipt now, defer Screen upserts, dependency
+    // analysis and audit to the background upload-processing worker on finalize.
+    if (options?.sessionId && options?.idempotencyKey && options?.deferDependencyAnalysis && this.uploadSessions) {
+      let dataDatasets: DataMigrationDatasetRecord[] | undefined;
+      if (dataCandidateUploads.length > 0 && this.dataMigration) {
+        const ingested = await this.dataMigration.uploadDatasets(
+          userId,
+          organizationHeader,
+          project.id,
+          dataCandidateUploads,
+        );
+        dataDatasets = ingested.datasets;
+      }
+
+      const detectedDataEntries =
+        project.conversionType === ConversionType.COBOL_TO_JAVA
+          ? [
+              ...(dataDatasets?.map((d) => d.fileName) ?? []),
+              ...ignored.filter((entry) => SUPPORTED_DATA_EXTENSIONS.includes(path.extname(entry).toLowerCase())),
+            ]
+          : [];
+
+      const deferredPayload: UploadConversionSourceResult = {
+        inputReference,
+        files: finalFiles.map((file) => ({ name: file.originalname, sizeBytes: file.size })),
+        screens: [],
+        ignoredEntries: ignored,
+        ...(dataDatasets ? { dataDatasets } : {}),
+        ...(detectedDataEntries.length > 0 ? { detectedDataEntries } : {}),
+      };
+
+      await this.uploadSessions.recordBatchSuccess(
+        options.sessionId,
+        project.id,
+        {
+          batchId: options.batchId || options.idempotencyKey,
+          idempotencyKey: options.idempotencyKey,
+          status: 'COMPLETED',
+          inputReference,
+          fileNames: finalFiles.map((f) => f.originalname),
+          receivedAt: new Date(),
+          responseSnapshot: deferredPayload,
+        },
+        new Map(),
+        'UPLOADED',
+      );
+
+      return deferredPayload;
+    }
+
     // Check existing screens for this project to avoid redundant duplicate records
     let existingScreens: ScreenRecord[] = [];
     try {
@@ -306,25 +359,32 @@ export class UploadConversionSourceService {
     if (project.conversionType === ConversionType.COBOL_TO_JAVA && !options?.deferDependencyAnalysis) {
       const allProjectFiles: { name: string; content: string }[] = [];
       const projectSourcesDir = this.storage.resolvePath(`sources/${project.id}`);
-      if (fs.existsSync(projectSourcesDir)) {
-        const collectFiles = (dir: string) => {
-          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const collectFilesAsync = async (dir: string): Promise<void> => {
+        let entries: fs.Dirent[];
+        try {
+          entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        await Promise.all(
+          entries.map(async (entry) => {
             const fullPath = path.join(dir, entry.name);
-            if (entry.isDirectory()) collectFiles(fullPath);
-            else if (entry.isFile()) {
+            if (entry.isDirectory()) {
+              await collectFilesAsync(fullPath);
+            } else if (entry.isFile()) {
               try {
                 allProjectFiles.push({
                   name: entry.name,
-                  content: fs.readFileSync(fullPath, 'utf8'),
+                  content: await fs.promises.readFile(fullPath, 'utf8'),
                 });
               } catch {
                 // ignore unreadable
               }
             }
-          }
-        };
-        collectFiles(projectSourcesDir);
-      }
+          }),
+        );
+      };
+      await collectFilesAsync(projectSourcesDir);
       if (allProjectFiles.length === 0) {
         allProjectFiles.push(
           ...finalFiles.map((file) => ({ name: file.originalname, content: file.buffer.toString('utf8') })),
@@ -411,25 +471,21 @@ export class UploadConversionSourceService {
 
     if (options?.sessionId && options?.idempotencyKey && this.uploadSessions) {
       const screenIdByName = new Map(screens.map((s) => [s.name.toLowerCase(), s.id]));
-      await this.uploadSessions
-        .recordBatchSuccess(
-          options.sessionId,
-          project.id,
-          {
-            batchId: options.batchId || options.idempotencyKey,
-            idempotencyKey: options.idempotencyKey,
-            status: 'COMPLETED',
-            inputReference,
-            fileNames: finalFiles.map((f) => f.originalname),
-            receivedAt: new Date(),
-            responseSnapshot: responsePayload,
-          },
-          screenIdByName,
-          options.deferDependencyAnalysis ? 'UPLOADED' : 'COMPLETED',
-        )
-        .catch((err) => {
-          this.logger.warn(`Failed to record upload session batch: ${String(err)}`);
-        });
+      await this.uploadSessions.recordBatchSuccess(
+        options.sessionId,
+        project.id,
+        {
+          batchId: options.batchId || options.idempotencyKey,
+          idempotencyKey: options.idempotencyKey,
+          status: 'COMPLETED',
+          inputReference,
+          fileNames: finalFiles.map((f) => f.originalname),
+          receivedAt: new Date(),
+          responseSnapshot: responsePayload,
+        },
+        screenIdByName,
+        options.deferDependencyAnalysis ? 'UPLOADED' : 'COMPLETED',
+      );
     }
 
     return responsePayload;

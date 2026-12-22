@@ -35,6 +35,7 @@ export interface ExportConfiguration {
   selectedScreenIds: string[];
   exportMode?: ExportMode;
   publicApiBaseUrl?: string;
+  includeFileContent?: boolean;
 }
 
 export interface BundleMetrics {

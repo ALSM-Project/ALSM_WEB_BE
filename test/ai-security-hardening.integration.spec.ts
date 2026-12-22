@@ -250,6 +250,34 @@ integration('AI Security Hardening Acceptance (real AppModule, HTTP, MongoDB)', 
       { $setOnInsert: { key: 'organizations.manage', description: 'Manage organizations' } },
       { upsert: true },
     );
+    await connection.collection('permissions').updateOne(
+      { key: 'quality-review.manage' },
+      { $setOnInsert: { key: 'quality-review.manage', description: 'Manage AI quality review' } },
+      { upsert: true },
+    );
+    await connection.collection('permissions').updateOne(
+      { key: 'conversion.execute' },
+      { $setOnInsert: { key: 'conversion.execute', description: 'Execute conversion' } },
+      { upsert: true },
+    );
+
+    const staffRoleId = new Types.ObjectId();
+    const ownerRoleId = new Types.ObjectId();
+    await connection.collection('roles').insertMany([
+      { _id: staffRoleId, id: staffRoleId.toString(), name: 'CONVERSION_STAFF', isSystem: true },
+      { _id: ownerRoleId, id: ownerRoleId.toString(), name: 'CUSTOMER_OWNER', isSystem: true },
+    ]);
+    await connection.collection('role_permissions').insertMany([
+      { roleId: staffRoleId.toString(), permissionKey: 'quality-review.manage' },
+      { roleId: staffRoleId.toString(), permissionKey: 'conversion.execute' },
+      { roleId: ownerRoleId.toString(), permissionKey: 'quality-review.manage' },
+      { roleId: ownerRoleId.toString(), permissionKey: 'conversion.execute' },
+    ]);
+    await connection.collection('user_roles').insertMany([
+      { userId: assignedStaffUser.toString(), roleId: staffRoleId.toString() },
+      { userId: unassignedStaffUser.toString(), roleId: staffRoleId.toString() },
+      { userId: ownerUser.toString(), roleId: ownerRoleId.toString() },
+    ]);
 
     const userSpecs = [
       { _id: ownerUser, role: 'CUSTOMER', isPlatformAdmin: false },
@@ -299,9 +327,14 @@ integration('AI Security Hardening Acceptance (real AppModule, HTTP, MongoDB)', 
         name: 'Synthetic Bank Corp',
         type: 'ENTERPRISE',
         status: 'ACTIVE',
-        engagementType: 'Managed Service',
-        serviceMode: 'ALSM_MANAGED',
+        engagementType: 'Enterprise',
+        serviceMode: 'HYBRID',
         aiPrivacyPolicy: 'EXTERNAL_AI_ALLOWED',
+        aiConsent: {
+          policy: 'EXTERNAL_AI_ALLOWED',
+          validation: true,
+          suggestedFix: true,
+        },
         limits: {
           maxScreens: 50,
           maxPrograms: 50,
@@ -374,6 +407,18 @@ integration('AI Security Hardening Acceptance (real AppModule, HTTP, MongoDB)', 
         assignedStaffId: assignedStaffUser,
       },
     ]);
+
+    await connection.collection('contracts').deleteMany({});
+    await connection.collection('contracts').insertOne({
+      _id: new Types.ObjectId(),
+      contractNumber: `CTR-AI-SEC-${orgId.toString()}`,
+      organizationId: orgId,
+      status: 'ACTIVE',
+      lifecycleStatus: 'ACTIVE',
+      serviceMode: 'HYBRID',
+      effectiveDate: new Date(Date.now() - 86400_000),
+      endDate: new Date(Date.now() + 86400_000 * 30),
+    });
   });
 
   async function seedBmsArtifacts(targetProjectId: Types.ObjectId, targetJobId: Types.ObjectId) {
@@ -634,12 +679,13 @@ integration('AI Security Hardening Acceptance (real AppModule, HTTP, MongoDB)', 
       provider: 'gemini',
       model: 'gemini-3.5-flash-lite',
       promptVersion: 'semantic-bms-react-v1',
+      requestedBy: ownerUser.toString(),
     });
 
     // Customer revokes policy after run was queued
     await connection.collection('organizations').updateOne(
       { _id: orgId },
-      { $set: { aiPrivacyPolicy: 'RULE_BASED_ONLY', 'limits.aiValidationEnabled': false } },
+      { $set: { aiPrivacyPolicy: 'RULE_BASED_ONLY', 'aiConsent.policy': 'RULE_BASED_ONLY', 'limits.aiValidationEnabled': false } },
     );
 
     await expect(
@@ -649,7 +695,7 @@ integration('AI Security Hardening Acceptance (real AppModule, HTTP, MongoDB)', 
         projectId: projectId.toString(),
         conversionJobId: bmsJobId.toString(),
       }),
-    ).rejects.toMatchObject({ code: 'VALIDATION_ORG_AI_DISABLED' });
+    ).rejects.toMatchObject({ code: 'AI_PLATFORM_ENTITLEMENT_REQUIRED' });
     expect(capturedProviderCalls).toHaveLength(0);
   });
 
@@ -717,6 +763,7 @@ integration('AI Security Hardening Acceptance (real AppModule, HTTP, MongoDB)', 
       provider: 'gemini',
       model: 'gemini-3.5-flash-lite',
       promptVersion: 'semantic-cobol-java-v1',
+      requestedBy: ownerUser.toString(),
     });
 
     await expect(

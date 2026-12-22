@@ -84,6 +84,17 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
     return documents.map((document) => this.map(document));
   }
 
+  async listByProject(
+    projectId: string,
+    organizationId: string,
+  ): Promise<ValidationRunRecord[]> {
+    const documents = await this.model
+      .find({ projectId, organizationId })
+      .sort({ createdAt: -1 })
+      .exec();
+    return documents.map((document) => this.map(document));
+  }
+
   async markProcessing(
     id: string,
     projectId: string,
@@ -223,6 +234,9 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             inputCharacterCount: input.inputCharacterCount,
             ...(input.truncatedFileCount ? { truncatedFileCount: input.truncatedFileCount } : {}),
             resultsPersistedAt: input.resultsPersistedAt,
+            ...(input.coverageRatio !== undefined ? { coverageRatio: input.coverageRatio } : {}),
+            ...(input.analyzedRangesCount !== undefined ? { analyzedRangesCount: input.analyzedRangesCount } : {}),
+            ...(input.skippedRangesCount !== undefined ? { skippedRangesCount: input.skippedRangesCount } : {}),
             executionOutcome: input.executionOutcome,
             resultProvider: input.resultProvider,
             resultModel: input.resultModel,
@@ -341,6 +355,9 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
       selectedFileCount: document.selectedFileCount,
       inputCharacterCount: document.inputCharacterCount,
       truncatedFileCount: document.truncatedFileCount,
+      coverageRatio: document.coverageRatio,
+      analyzedRangesCount: document.analyzedRangesCount,
+      skippedRangesCount: document.skippedRangesCount,
       expectedFindingCount: document.expectedFindingCount,
       resultsPersistedAt: document.resultsPersistedAt,
       failureCode: document.failureCode,

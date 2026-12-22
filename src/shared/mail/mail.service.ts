@@ -35,6 +35,9 @@ export class MailService {
         port,
         secure,
         auth: user ? { user, pass } : undefined,
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
       });
       this.logger.log(`MailService initialized — SMTP host: ${host}:${port} | from: ${this.fromAddress}`);
     } else {
