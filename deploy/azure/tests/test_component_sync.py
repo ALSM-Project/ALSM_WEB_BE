@@ -181,7 +181,7 @@ class SourceBranchTests(unittest.TestCase):
 
     def test_configured_source_branches(self):
         self.assertEqual(sync.SOURCE_BRANCHES, {
-            "ALSM_WEB_BE": "develop", "ALSM_TOOL_BE": "main", "ALSM_TOOL": "main",
+            "ALSM_WEB_BE": "develop", "ALSM_TOOL_BE": "develop", "ALSM_TOOL": "develop",
             "ALSM_WEB_FE_1": "develop", "ALSM_WEB_FE_2": "develop", "ALSM_WEB_FE_3": "develop"})
         self.assertEqual(set(sync.SOURCE_BRANCHES), set(sync.COMPONENT_STEPS) | {"ALSM_WEB_BE"})
         self.assertEqual(sync.BRANCH, sync.SOURCE_BRANCHES["ALSM_WEB_BE"])
@@ -202,7 +202,7 @@ class SourceBranchTests(unittest.TestCase):
         sha = "a" * 40
         for name in sync.COMPONENT_STEPS:
             source = sync.SOURCE_BRANCHES[name]
-            other = "main" if source == "develop" else "develop"
+            other = "main"
             run = {"id": 7, "run_number": 1, "run_attempt": 1, "head_sha": sha, "head_branch": source,
                    "event": "push", "path": sync.CI_PATH, "status": "completed", "conclusion": "success",
                    "head_repository": {"full_name": f"{sync.OWNER}/{name}"}}
