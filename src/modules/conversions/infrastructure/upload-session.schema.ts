@@ -31,6 +31,8 @@ export interface UploadSessionBatchEntry {
   idempotencyKey: string;
   status: 'COMPLETED' | 'FAILED';
   inputReference?: string;
+  /** Original multipart names, which may include ZIP archives. */
+  uploadedFileNames?: string[];
   fileNames: string[];
   receivedAt: Date;
   responseSnapshot?: unknown;

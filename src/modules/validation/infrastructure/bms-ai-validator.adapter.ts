@@ -191,6 +191,7 @@ export class BmsAiValidatorAdapter implements AiValidatorPort {
           provider: 'heuristic-fallback',
           model: 'heuristic-rules-v1',
           providerFailureCode: code,
+          ...(error instanceof AiValidatorError && error.detail ? { providerFailureDetail: error.detail } : {}),
         },
         durationMs: Date.now() - startTime,
       };

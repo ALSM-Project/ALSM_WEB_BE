@@ -119,6 +119,64 @@ public class AccountProcess {
     expect(missingOp?.severity).toBe('HIGH');
   });
 
+  it('matches numbered paragraphs to the engine method names and ignores the last word of a statement', () => {
+    const cobol = [
+      '       IDENTIFICATION DIVISION.',
+      '       PROGRAM-ID. NUMPARA.',
+      '       DATA DIVISION.',
+      '       WORKING-STORAGE SECTION.',
+      '       01  WS-MESSAGE PIC X(10).',
+      '       PROCEDURE DIVISION.',
+      '       0000-MAIN.',
+      '           MOVE "HELLO" TO',
+      '                WS-MESSAGE.',
+      '           PERFORM 9910-DISPLAY-IO-STATUS.',
+      '           GOBACK.',
+      '       9910-DISPLAY-IO-STATUS.',
+      '           DISPLAY WS-MESSAGE.',
+    ].join('\n');
+    const java = `
+public class NumparaTasklet {
+    private String message;
+    private void __0000Main() {}
+    private void __9910DisplayIoStatus() {}
+}
+    `;
+    const result = service.validate(
+      { path: 'NUMPARA.cbl', content: cobol },
+      { path: 'NumparaTasklet.java', content: java },
+    );
+    const missing = result.findings.filter((f) => f.category === ValidationFindingCategory.MISSING_OPERATION);
+    expect(missing.map((f) => f.title)).toEqual([]);
+  });
+
+  it('accepts a REDEFINES item that the engine generates as accessors without a field', () => {
+    const cobol = [
+      '       IDENTIFICATION DIVISION.',
+      '       PROGRAM-ID. REDEF.',
+      '       DATA DIVISION.',
+      '       WORKING-STORAGE SECTION.',
+      '       01 WS-ACCT-DATE.',
+      '          05 WS-YYYY PIC X(04).',
+      '          05 WS-REST PIC X(06).',
+      '       01 WS-DATE REDEFINES WS-ACCT-DATE PIC X(10).',
+      '       PROCEDURE DIVISION.',
+      '       0000-MAIN.',
+      '           MOVE "X" TO WS-DATE.',
+      '           GOBACK.',
+    ].join('\n');
+    const java = `
+public class RedefTasklet {
+    private Object wsAcctDate;
+    public String getWsDate() { return null; }
+    public void setWsDate(String value) { }
+    private void __0000Main() {}
+}
+    `;
+    const result = service.validate({ path: 'REDEF.cbl', content: cobol }, { path: 'RedefTasklet.java', content: java });
+    expect(result.findings.filter((f) => f.title.includes('WS-DATE'))).toEqual([]);
+  });
+
   it('detects DATABASE_MISMATCH when EXEC SQL is used in COBOL but Java lacks DB operations', () => {
     const cobolWithSql = `
        IDENTIFICATION DIVISION.
@@ -253,5 +311,48 @@ public class AccountProcess {
 
     expect(result.findings.find((f) => f.category === ValidationFindingCategory.FILE_IO_MISMATCH)).toBeUndefined();
     expect(result.findings.find((f) => f.category === ValidationFindingCategory.MISSING_OPERATION)).toBeUndefined();
+  });
+
+  it('reads the program, not the AI line-number prefix, so comments are not file I/O', () => {
+    const source = [
+      '       IDENTIFICATION DIVISION.',
+      '       PROGRAM-ID. CICSPGM.',
+      '       PROCEDURE DIVISION.',
+      '       MAIN-PARA.',
+      '      *    Read the account file for update',
+      '      *    Open date',
+      '           EXEC CICS READ FILE(\'ACCTDAT\') INTO(WS-REC) END-EXEC.',
+      '           GOBACK.',
+    ]
+      .map((line, index) => `${index + 1} | ${line}`)
+      .join('\n');
+    const result = service.validateBundle(
+      [{ path: 'CICSPGM.cbl', content: source }],
+      [{ path: 'CicspgmTasklet.java', content: '1 | class CicspgmTasklet { }' }],
+    );
+    expect(result.findings.filter((f) => f.category === ValidationFindingCategory.FILE_IO_MISMATCH)).toHaveLength(0);
+  });
+  describe('SET ADDRESS OF', () => {
+    const cobol = [
+      '       IDENTIFICATION DIVISION.',
+      '       PROGRAM-ID. SETADDR.',
+      '       PROCEDURE DIVISION.',
+      '           SET ADDRESS OF TIOT-ENTRY TO PSAPTR.',
+      '           GOBACK.',
+    ].join('\n');
+    const setAddressFindings = (java: string) =>
+      service
+        .validateBundle([{ path: 'SETADDR.cbl', content: cobol }], [{ path: 'SetaddrTasklet.java', content: java }])
+        .findings.filter((f) => f.title.includes('SET ADDRESS OF'));
+
+    it('accepts a record bound to the empty storage the converter uses for a control block', () => {
+      expect(
+        setAddressFindings('class SetaddrTasklet { void run() { model.getTiotEntry().write(CobolFunction.lowValues()); } }'),
+      ).toHaveLength(0);
+    });
+
+    it('still reports a SET ADDRESS OF whose record is never bound', () => {
+      expect(setAddressFindings('class SetaddrTasklet { void run() { } }')).toHaveLength(1);
+    });
   });
 });

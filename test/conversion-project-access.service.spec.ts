@@ -9,8 +9,13 @@ import { TeamKind, TeamRecord, TeamRepository } from '../src/modules/teams/domai
 describe('Conversion Staff project authorization', () => {
   const permissions = { getUserRoles: jest.fn(), getEffectivePermissions: jest.fn() };
   const teams = { listForMember: jest.fn() };
-  const organizations = { findForMember: jest.fn() };
-  const projects = { findById: jest.fn(), findAll: jest.fn(), findByAssignedStaff: jest.fn() };
+  const organizations = { findForMember: jest.fn(), findById: jest.fn() };
+  const projects = {
+    findById: jest.fn(),
+    findAll: jest.fn(),
+    findByAssignedStaff: jest.fn(),
+    findByAssignedTeamLead: jest.fn(),
+  };
   const context = { resolve: jest.fn() };
   const service = new ConversionProjectAccessService(
     permissions as unknown as EffectivePermissionsService,
@@ -35,11 +40,13 @@ describe('Conversion Staff project authorization', () => {
     permissions.getEffectivePermissions.mockResolvedValue(['conversions.queue.view']);
     teams.listForMember.mockResolvedValue([team]);
     organizations.findForMember.mockResolvedValue({ id: 'org-a' });
+    organizations.findById.mockImplementation((id: string) => Promise.resolve({ id, name: id }));
     projects.findById.mockImplementation((id: string, organizationId: string) =>
       Promise.resolve({ id, organizationId, name: id }),
     );
     projects.findAll.mockResolvedValue([]);
     projects.findByAssignedStaff.mockResolvedValue([]);
+    projects.findByAssignedTeamLead.mockResolvedValue([]);
     context.resolve.mockResolvedValue({ id: 'org-a' });
   });
   it('requires an explicit project assignment even for an organization owner', async () => {
@@ -163,6 +170,24 @@ describe('Conversion Staff project authorization', () => {
         response: { code: 'CONVERSION_PROJECT_ASSIGNMENT_REQUIRED' },
       });
       expect(await service.listQueueProjects('staff')).toEqual([]);
+    });
+  });
+  describe('Team Lead visibility', () => {
+    const mine = { id: 'p-mine', organizationId: 'org-a', name: 'Mine' };
+    beforeEach(() => {
+      projects.findByAssignedTeamLead.mockResolvedValue([mine, { ...mine, id: 'p-del', deletedAt: new Date() }]);
+      projects.findAll.mockResolvedValue([mine, { id: 'p-other', organizationId: 'org-b', name: 'Other' }]);
+    });
+    it('limits a Team Lead to the projects an admin assigned to them', async () => {
+      permissions.getUserRoles.mockResolvedValue(['TEAM_LEAD']);
+      expect(await service.listAssignedProjectsIfStaffScoped('lead')).toEqual([mine]);
+      expect(await service.listQueueProjects('lead')).toEqual([mine]);
+      expect((await service.resolveMonitoringScope('lead')).projects).toEqual([mine]);
+    });
+    it('does not scope a Team Lead who also holds an administrative role', async () => {
+      permissions.getUserRoles.mockResolvedValue(['TEAM_LEAD', 'ADMIN']);
+      expect(await service.listAssignedProjectsIfStaffScoped('lead')).toBeNull();
+      expect((await service.listQueueProjects('lead')).map((p) => p.id)).toEqual(['p-mine', 'p-other']);
     });
   });
   it('propagates persistence failures instead of falling back to membership or sample data', async () => {

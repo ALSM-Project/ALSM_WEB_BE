@@ -40,11 +40,14 @@ export class ValidationRun {
   @Prop() provider?: string;
   @Prop() model?: string;
   @Prop() promptVersion?: string;
+  @Prop() contentHash?: string;
+  @Prop() reusedFromRunId?: string;
   @Prop({ enum: ValidationExecutionOutcome }) executionOutcome?: ValidationExecutionOutcome;
   @Prop() resultProvider?: string;
   @Prop() resultModel?: string;
   @Prop() modelVersion?: string;
   @Prop() providerFailureCode?: string;
+  @Prop() providerFailureDetail?: string;
   @Prop({ min: 0 }) redactionCount?: number;
   @Prop({ min: 0 }) selectedFileCount?: number;
   @Prop({ min: 0 }) inputCharacterCount?: number;
@@ -78,3 +81,4 @@ ValidationRunSchema.index(
   { unique: true, sparse: true, name: 'unique_active_ai_validation_execution' },
 );
 ValidationRunSchema.index({ dispatchCheckAt: 1 }, { sparse: true });
+ValidationRunSchema.index({ organizationId: 1, contentHash: 1, createdAt: -1 }, { sparse: true });

@@ -62,7 +62,7 @@ export class VnptContractSigningProviderAdapter implements ContractSigningProvid
 
     // Step 2: Create contract draft on VNPT
     const createResult = await this.client.createContract({
-      tenHopDong: `Hợp đồng ${input.contractNumber}`,
+      tenHopDong: `Contract ${input.contractNumber}`,
       soHopDong: input.contractNumber,
       hinhThucKy: 1, // Default OTP/Digital sign
       danhSachFileId: [uploadedFile.fileId],
@@ -99,7 +99,7 @@ export class VnptContractSigningProviderAdapter implements ContractSigningProvid
       try {
         await this.client.cancelContract({
           hopDongId,
-          lyDoHuy: 'Lỗi thiết lập người ký hoặc gửi hợp đồng từ ALSM',
+          lyDoHuy: 'Signer setup or contract submission error from ALSM',
         });
       } catch (rollbackError) {
         this.logger.warn(`Failed to rollback VNPT contract ${hopDongId}: ${String(rollbackError)}`);

@@ -47,6 +47,7 @@ describe('OpenAiValidatorAdapter', () => {
 
     await expect(adapter.validate(input)).resolves.toEqual({
       findings: [expect.objectContaining({ title: 'Conditional branch differs', confidence: 0.8 })],
+      execution: expect.objectContaining({ provider: 'openai', model: 'test-model' }),
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -87,21 +88,13 @@ describe('OpenAiValidatorAdapter', () => {
       }),
     );
 
-    await expect(adapter.validate(input)).resolves.toEqual({ findings: [] });
+    await expect(adapter.validate(input)).resolves.toEqual({ findings: [], execution: expect.objectContaining({ provider: 'openai', model: 'test-model' }) });
   });
 
   it.each([
     ['malformed JSON', '{not-json'],
     ['invalid schema', JSON.stringify({ findings: [{ ...validFinding, severity: 'UNKNOWN' }] })],
-    [
-      'unexpected properties',
-      JSON.stringify({ findings: [{ ...validFinding, persistenceId: 'provider-controlled' }] }),
-    ],
     ['missing title', JSON.stringify({ findings: [{ ...validFinding, title: undefined }] })],
-    [
-      'confidence outside the accepted range',
-      JSON.stringify({ findings: [{ ...validFinding, confidence: 1.1 }] }),
-    ],
   ])('rejects %s output', async (_name, text) => {
     jest.spyOn(globalThis, 'fetch').mockResolvedValue(response(200, completedText(text)));
 
@@ -111,33 +104,71 @@ describe('OpenAiValidatorAdapter', () => {
     });
   });
 
-  it('rejects excessive findings', async () => {
+  it('explains why a response was rejected without echoing any model text', async () => {
+    jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+      response(200, completed({ findings: [{ ...validFinding, severity: 'SECRET-LOOKING-VALUE' }] })),
+    );
+
+    const error = await adapter.validate(input).catch((e) => e);
+    expect(error).toMatchObject({ code: 'AI_PROVIDER_RESPONSE_INVALID' });
+    expect(error.detail).toBe('findings.0.severity: any.only');
+    expect(error.detail).not.toContain('SECRET');
+  });
+
+  it('keeps only the first findings up to the limit instead of rejecting the whole run', async () => {
     jest
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(
         response(200, completed({ findings: [validFinding, validFinding, validFinding] })),
       );
 
-    await expect(adapter.validate(input)).rejects.toMatchObject({
-      code: 'AI_PROVIDER_RESPONSE_INVALID',
-    });
+    const result = await adapter.validate(input);
+    expect(result.findings).toHaveLength(2);
   });
 
-  it('strictly rejects locations outside the prepared files', async () => {
+  it('repairs harmless slips: missing nullable fields, extra keys, unknown category, bad confidence', async () => {
+    const { suggestion: _s, confidence: _c, ...withoutNullable } = validFinding;
     jest.spyOn(globalThis, 'fetch').mockResolvedValue(
       response(
         200,
         completed({
           findings: [
-            { ...validFinding, sourceLocation: { file: 'PROGRAM.cob', startLine: 1, endLine: 2 } },
+            { ...withoutNullable, category: 'SOMETHING_ELSE', persistenceId: 'provider-controlled' },
+            { ...validFinding, confidence: 1.1 },
           ],
         }),
       ),
     );
 
-    await expect(adapter.validate(input)).rejects.toMatchObject({
-      code: 'AI_PROVIDER_RESPONSE_INVALID',
-    });
+    const result = await adapter.validate(input);
+    expect(result.findings).toHaveLength(2);
+    expect(result.findings[0]).toMatchObject({ category: 'OTHER' });
+    expect(result.findings[0]).not.toHaveProperty('suggestion');
+    expect(result.findings[0]).not.toHaveProperty('persistenceId');
+    expect(result.findings[1]).not.toHaveProperty('confidence');
+  });
+
+  it('drops locations outside the prepared files and pulls an overlong end back, never inventing lines', async () => {
+    jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+      response(
+        200,
+        completed({
+          findings: [
+            {
+              ...validFinding,
+              sourceLocation: { file: 'OTHER.cob', startLine: 1, endLine: 2 },
+              targetLocation: { file: 'Program.java', startLine: 1, endLine: 40 },
+            },
+            { ...validFinding, sourceLocation: { file: 'PROGRAM.cob', startLine: 5, endLine: 6 } },
+          ],
+        }),
+      ),
+    );
+
+    const result = await adapter.validate(input);
+    expect(result.findings[0]).not.toHaveProperty('sourceLocation');
+    expect(result.findings[0]).toMatchObject({ targetLocation: { file: 'Program.java', startLine: 1, endLine: 1 } });
+    expect(result.findings[1]).not.toHaveProperty('sourceLocation');
   });
 
   it('returns a sanitized timeout error', async () => {
@@ -161,7 +192,7 @@ describe('OpenAiValidatorAdapter', () => {
       .mockResolvedValueOnce(response(status, { raw: 'must not surface' }))
       .mockResolvedValueOnce(response(200, completed({ findings: [] })));
 
-    await expect(adapter.validate(input)).resolves.toEqual({ findings: [] });
+    await expect(adapter.validate(input)).resolves.toEqual({ findings: [], execution: expect.objectContaining({ provider: 'openai', model: 'test-model' }) });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

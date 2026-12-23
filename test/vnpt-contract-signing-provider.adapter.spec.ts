@@ -125,7 +125,7 @@ describe('VnptContractSigningProviderAdapter', () => {
       await expect(adapter.createEnvelope(input)).rejects.toThrow('Signer Config Error');
       expect(client.cancelContract).toHaveBeenCalledWith({
         hopDongId: 999,
-        lyDoHuy: expect.stringContaining('Lỗi thiết lập người ký'),
+        lyDoHuy: expect.stringContaining('Signer setup'),
       });
     });
   });

@@ -22,6 +22,13 @@ export interface AiValidationInput {
   conversionJobId: string;
   sourceFiles: AiValidationCodeFile[];
   targetFiles: AiValidationCodeFile[];
+  /**
+   * The same files, sanitized but whole (no omitted ranges, no line prefixes). The deterministic rule engine
+   * checks for things that are missing (a paragraph, a variable, file I/O), which is only sound on the complete
+   * file; the AI gets the trimmed sourceFiles/targetFiles above.
+   */
+  ruleSourceFiles?: AiValidationCodeFile[];
+  ruleTargetFiles?: AiValidationCodeFile[];
 }
 
 export interface AiValidationFindingDraft {

@@ -315,4 +315,24 @@ export class ConversionsController {
   ) {
     return this.conversions.aiRemediate(user.userId, organizationId, projectId, screenId);
   }
+
+  @Post('projects/:projectId/screens/:screenId/ai-remediate/:runId/apply')
+  @UseGuards(ManagedWorkGuard)
+  @ApiOperation({
+    summary: 'Approve a proposed AI patch, apply it to the stored source and re-run conversion',
+    description:
+      'Only for runs in status AWAITING_APPROVAL (patches touching numeric, currency, COMPUTE, REDEFINES or CICS logic). Fails if the source changed since the proposal.',
+  })
+  @ApiParam({ name: 'projectId', description: 'Project ID' })
+  @ApiParam({ name: 'screenId', description: 'Screen/Program ID' })
+  @ApiParam({ name: 'runId', description: 'AI remediation run ID' })
+  async applyAiRemediation(
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('x-organization-id') organizationId: string | undefined,
+    @Param('projectId') projectId: string,
+    @Param('screenId') screenId: string,
+    @Param('runId') runId: string,
+  ) {
+    return this.conversions.applyAiRemediation(user.userId, organizationId, projectId, screenId, runId);
+  }
 }

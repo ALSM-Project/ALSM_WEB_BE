@@ -26,6 +26,10 @@ export interface ValidationRunRecord extends ValidationExecutionMetadata {
   provider?: string;
   model?: string;
   promptVersion?: string;
+  /** sha256 of the exact content sent to the AI (files + provider + model + prompt version). */
+  contentHash?: string;
+  /** Set when this run's findings were copied from an earlier run with the same contentHash. */
+  reusedFromRunId?: string;
   redactionCount?: number;
   selectedFileCount?: number;
   inputCharacterCount?: number;

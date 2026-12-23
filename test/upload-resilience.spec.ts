@@ -8,6 +8,7 @@ import { ScreenSourceType, ScreenStatus } from '../src/modules/screens/domain/sc
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as JSZip from 'jszip';
 
 describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
   let tmpStorageDir: string;
@@ -270,7 +271,7 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
     expect(screenService.bulkUpsertForUpload).toHaveBeenCalledTimes(1);
   });
 
-  it('defers COBOL copybook analysis across batches and resolves on finalize even if Redis is unavailable', async () => {
+  it.each([false, true])('finalizes COBOL sources and copybooks across batches with ZIP=%s even if Redis is unavailable', async (useZip) => {
     const storage = makeStorage();
     const sessionModel = makeSessionModel();
     const orgId = new Types.ObjectId().toString();
@@ -315,8 +316,13 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
       failingDispatcher,
     );
 
+    const program = Buffer.from('       IDENTIFICATION DIVISION.\n       COPY SHARED.\n');
+    const archive = new JSZip();
+    archive.file('app/PROG1.cbl', program);
+    const firstBuffer = useZip ? await archive.generateAsync({ type: 'nodebuffer' }) : program;
+    const firstName = useZip ? 'sources.zip' : 'PROG1.cbl';
     const session = await sessionService.createSession(userId, undefined, projectId, [
-      { clientFileId: 'c1', fileName: 'PROG1.cbl', sizeBytes: 40 },
+      { clientFileId: 'c1', fileName: firstName, sizeBytes: firstBuffer.length },
       { clientFileId: 'c2', fileName: 'SHARED.cpy', sizeBytes: 25 },
     ]);
 
@@ -337,7 +343,7 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
       userId,
       undefined,
       projectId,
-      [{ originalname: 'PROG1.cbl', buffer: Buffer.from('       IDENTIFICATION DIVISION.\n       COPY SHARED.\n'), size: 55 }],
+      [{ originalname: firstName, buffer: firstBuffer, size: firstBuffer.length }],
       { sessionId: session.sessionId, batchId: 'b1', idempotencyKey: 'idem-1', deferDependencyAnalysis: true },
     );
     expect(screenService.bulkRecordDependencyDiagnostics).not.toHaveBeenCalled();
@@ -354,6 +360,8 @@ describe('Enterprise Resilient Upload Pipeline (Backend)', () => {
     // Finalize runs dependency analysis across both batches even when Redis is down
     const finalized = await sessionService.finalizeSession(userId, undefined, projectId, session.sessionId);
     expect(finalized.status).toBe('FINALIZED');
+    expect(finalized.manifest.map((entry) => entry.status)).toEqual(['COMPLETED', 'COMPLETED']);
+    expect(createdScreens.map((screen) => screen.name)).toEqual(['PROG1.cbl']);
     expect(screenService.bulkRecordDependencyDiagnostics).toHaveBeenCalledTimes(1);
     const calls = (screenService.bulkRecordDependencyDiagnostics as jest.Mock).mock.calls;
     const [updates] = calls[0] as [Array<{ diagnostics: { status: string } }>];

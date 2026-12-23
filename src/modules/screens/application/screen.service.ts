@@ -103,10 +103,19 @@ export class ScreenService {
     userId: string,
     organizationHeader: string | undefined,
     projectId: string,
+    updatedAfter?: Date,
   ): Promise<ScreenRecord[]> {
     const organization = await this.organizationContext.resolve(userId, organizationHeader, projectId);
     await this.projects.getForOrganization(projectId, organization.id);
-    return this.screens.listByProject(projectId, organization.id);
+    // `updatedAfter` lets a page that is following a running conversion fetch only the screens that changed.
+    return updatedAfter
+      ? this.screens.listSummaryByProject(projectId, organization.id, updatedAfter)
+      : this.screens.listSummaryByProject(projectId, organization.id);
+  }
+
+  /** Internal: id and name of the project's screens. The caller has already authorized the project. */
+  async listNames(organizationId: string, projectId: string): Promise<Array<{ id: string; name: string }>> {
+    return this.screens.listNamesByProject(projectId, organizationId);
   }
 
   async getById(

@@ -24,8 +24,11 @@ export class PartnerController {
   @RequirePermissions('partner.view')
   @ApiOperation({ summary: 'List partner profiles (newest first)' })
   @ApiResponse({ status: 200, description: 'Partner profiles retrieved successfully' })
-  async list(@Query() query: ListPartnersQueryDto) {
-    const items = await this.listPartnersService.execute({ status: query.status, search: query.search });
+  async list(@CurrentUser() user: AuthenticatedUser, @Query() query: ListPartnersQueryDto) {
+    const items = await this.listPartnersService.execute(
+      { status: query.status, search: query.search },
+      { userId: user?.userId, isPlatformAdmin: user?.isPlatformAdmin },
+    );
     return hasOffsetPaginationQuery(query) ? paginateArray(items, query) : items;
   }
 

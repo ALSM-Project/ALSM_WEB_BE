@@ -70,6 +70,24 @@ const DEMO_PRICES: Record<string, { input: number; output: number }> = {
  */
 const DEMO_DAILY_MICRO_USD = 20_000_000;
 
+/**
+ * AI_MODEL_PRICES="model:inputUsdPer1M:outputUsdPer1M,..." gives the real price of each model, so the cost
+ * reserved against the daily budget reflects what the gateway bills instead of a costly default.
+ */
+function configuredModelPrice(config: ConfigService, model: string): { input: number; output: number } | undefined {
+  const raw = config.get<string>('AI_MODEL_PRICES');
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  for (const entry of raw.split(',')) {
+    const [name, input, output] = entry.trim().split(':');
+    const inUsd = Number(input);
+    const outUsd = Number(output);
+    if (name === model && Number.isFinite(inUsd) && Number.isFinite(outUsd) && inUsd >= 0 && outUsd >= 0) {
+      return { input: Math.round(inUsd * 1_000_000), output: Math.round(outUsd * 1_000_000) };
+    }
+  }
+  return undefined;
+}
+
 function demoProfile(config: ConfigService, provider: string, model: string): ApprovedProfile | undefined {
   const price = DEMO_PRICES[model];
   if (config.get<boolean>('AI_DEMO_MODE') !== true || provider !== 'gemini' || !price ||
@@ -106,7 +124,7 @@ function defaultPrivacyApprovedProfile(
   if (typeof apiKey !== 'string' || !apiKey.trim()) {
     return undefined;
   }
-  const price = DEMO_PRICES[model] ?? { input: 300_000, output: 2_500_000 };
+  const price = configuredModelPrice(config, model) ?? DEMO_PRICES[model] ?? { input: 300_000, output: 2_500_000 };
   const configuredOrgRpm = Number(config.get<number>('AI_RATE_LIMIT_MAX_PER_MIN'));
   const safeRpm = Number.isSafeInteger(configuredOrgRpm) && configuredOrgRpm >= 1
     ? Math.max(configuredOrgRpm, 60)
@@ -115,6 +133,16 @@ function defaultPrivacyApprovedProfile(
   const safeConcurrency = Number.isSafeInteger(configuredConcurrency) && configuredConcurrency >= 1
     ? Math.min(configuredConcurrency, 32)
     : 8;
+  // The input estimate is a UTF-8 byte bound, so one large COBOL/Java prompt reserves ~140k tokens and the
+  // default 1M/min lets only ~7 requests through per minute. Raise AI_INPUT_TPM to the provider's real limit.
+  const configuredTpm = Number(config.get<number>('AI_INPUT_TPM'));
+  const safeTpm = Number.isSafeInteger(configuredTpm) && configuredTpm >= 1 ? configuredTpm : 1_000_000;
+  // Daily spend guards, in whole USD. Cost is reserved from a byte-based input estimate plus the full
+  // maxOutputTokens, so a large validation reserves ~$0.1 even when the real bill is far lower.
+  const usd = (key: string, fallback: number): number => {
+    const value = Number(config.get<number>(key));
+    return Number.isFinite(value) && value > 0 ? Math.round(value * 1_000_000) : fallback;
+  };
   return {
     provider,
     model,
@@ -124,11 +152,11 @@ function defaultPrivacyApprovedProfile(
     retentionPolicyReference: 'enterprise-zero-retention',
     projectRpm: safeRpm,
     modelRpm: safeRpm,
-    inputTpm: 1_000_000,
+    inputTpm: safeTpm,
     concurrency: safeConcurrency,
     maxOutputTokens: 16_384,
-    globalDailyMicroUsd: 100_000_000,
-    orgDailyMicroUsd: DEMO_DAILY_MICRO_USD,
+    globalDailyMicroUsd: usd('AI_GLOBAL_DAILY_BUDGET_USD', 100_000_000),
+    orgDailyMicroUsd: usd('AI_ORG_DAILY_BUDGET_USD', DEMO_DAILY_MICRO_USD),
     inputMicroUsdPerMillion: price.input,
     outputMicroUsdPerMillion: price.output,
   };
@@ -291,7 +319,7 @@ export class AiOutboundAccountingService implements OnModuleInit, OnModuleDestro
     const context = scope.getStore();
     const fallbackModels =
       provider === 'openai'
-        ? (this.config.get<string>('OPENAI_FALLBACK_MODELS') ?? '')
+        ? `${this.config.get<string>('OPENAI_FALLBACK_MODELS') ?? ''},${this.config.get<string>('OPENAI_MODEL_POOL') ?? ''}`
             .split(',')
             .map((item) => item.trim())
             .filter(Boolean)

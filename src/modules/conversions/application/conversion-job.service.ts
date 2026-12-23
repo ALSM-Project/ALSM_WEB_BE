@@ -97,9 +97,33 @@ export type AiRemediationRunStatus =
   | 'AI_ANALYZING'
   | 'VALIDATING_PATCH'
   | 'RECONVERTING'
+  | 'AWAITING_APPROVAL'
   | 'COMPLETED'
   | 'REQUIRES_REVIEW'
   | 'FAILED';
+
+/**
+ * Failures after which repeating AI Fix on byte-identical source cannot help: the patch was rejected by the
+ * parser, or the original source already converts. Provider/policy errors are not listed: they can be retried.
+ */
+const REMEDIATION_NOT_RETRYABLE_CODES = [
+  'AI_PATCH_FAILED_PARSER_VALIDATION',
+  'AI_REMEDIATION_NOT_REPRODUCIBLE',
+];
+const REMEDIATION_RETRY_BLOCK_WINDOW_MS = 24 * 60 * 60 * 1000;
+const REMEDIATION_DEFAULT_MAX_ATTEMPTS = 2;
+const REMEDIATION_HARD_MAX_ATTEMPTS = 3;
+
+interface RemediationOutcome {
+  fixedSource: string;
+  summary: string;
+  provider: string;
+  model: string;
+  deterministicApplied: boolean;
+  requiresReview: boolean;
+  semanticWarnings: string[];
+  patches: CobolPatchEdit[];
+}
 
 export interface AiRemediationRunRecord {
   runId: string;
@@ -128,6 +152,10 @@ export interface AiRemediationRunRecord {
   conversionJobId?: string;
   errorCode?: string;
   errorMessage?: string;
+  /** Number of AI request/parser-check rounds this run used. */
+  attempts?: number;
+  approvedBy?: string;
+  approvedAt?: string;
   timingsMs?: Record<string, number>;
 }
 
@@ -335,7 +363,15 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       async (job) => {
         const data = job.data;
         const run = await this.loadRunRecord(data.runId);
-        if (!run) return;
+        if (!run || ['COMPLETED', 'REQUIRES_REVIEW', 'FAILED'].includes(run.status)) return;
+        if (run.status !== 'QUEUED') {
+          await this.updateRun(run, {
+            status: 'FAILED',
+            errorCode: 'REMEDIATION_INTERRUPTED_BY_RESTART',
+            errorMessage: 'AI remediation was interrupted before completion; safe to retry.',
+          });
+          return;
+        }
         await this.executeAiRemediationRun(run, data);
       },
       {
@@ -347,21 +383,15 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`AI remediation worker error: ${String(err)}`);
     });
 
-    if (this.remediationRunModel) {
-      // Recover any runs left in-flight from a prior process crash
-      await this.remediationRunModel
-        .updateMany(
-          { status: { $in: ['PREPARING_CONTEXT', 'AI_ANALYZING', 'VALIDATING_PATCH'] } },
-          {
-            $set: {
-              status: 'FAILED',
-              errorCode: 'REMEDIATION_INTERRUPTED_BY_RESTART',
-              errorMessage: 'AI remediation worker restarted before completion; safe to retry.',
-            },
-          },
-        )
-        .catch(() => {});
-    }
+    // A process starting up does not own the jobs being executed by other workers.
+    // Only mark the specific job failed when BullMQ reports an exhausted failure.
+    this.remediationWorker.on('failed', (job, error) => {
+      if (!job || !this.remediationRunModel) return;
+      void this.remediationRunModel.updateOne(
+        { runId: job.data.runId, status: { $in: ['QUEUED', 'PREPARING_CONTEXT', 'AI_ANALYZING', 'VALIDATING_PATCH', 'RECONVERTING'] } },
+        { $set: { status: 'FAILED', errorCode: 'AI_REMEDIATION_WORKER_FAILED', errorMessage: error.message } },
+      ).exec().catch((err) => this.logger.error(`Failed to persist worker failure for ${job.data.runId}: ${String(err)}`));
+    });
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -670,20 +700,19 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
   ): Promise<ConversionJobRecord[]> {
     const deliveryBatchId = 'batch-' + randomUUID();
     const fairnessRank = precomputedFairnessRank ?? (await this.fairnessRank(organization.id));
-    const created = await Promise.allSettled(
+    // Every record is checked first and the batch is stored with one call: a bulk conversion of hundreds of
+    // programs used to spend most of its time on one database round trip per program.
+    const inputs = await Promise.all(
       screens.map((screen) =>
-        this.persistJob(organization, project, userId, { screenId: screen.id, priority }, screen, {
+        this.buildJobInput(organization, project, userId, { screenId: screen.id, priority }, screen, {
           deliveryBatchId,
           sourceSnapshotReference,
         }),
       ),
     );
-    const jobs = created.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
-    const failure = created.find((result) => result.status === 'rejected');
-    if (failure) {
-      await Promise.all(jobs.map((job) => this.markQueueUnavailable(job)));
-      throw failure.reason;
-    }
+    const jobs = this.jobs.createMany
+      ? await this.jobs.createMany(inputs)
+      : await Promise.all(inputs.map((input) => this.jobs.create(input)));
     await this.dispatchJobs(jobs, () =>
       this.queue.enqueueBatch!(
         deliveryBatchId,
@@ -878,6 +907,20 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
     loadedScreen?: ScreenRecord | null,
     execution?: { deliveryBatchId: string; sourceSnapshotReference: string },
   ): Promise<ConversionJobRecord> {
+    return this.jobs.create(
+      await this.buildJobInput(organization, project, userId, input, loadedScreen, execution),
+    );
+  }
+
+  /** Checks the screen and builds the record of a new QUEUED job without storing it. */
+  private async buildJobInput(
+    organization: OrganizationRecord,
+    project: ProjectRecord,
+    userId: string,
+    input: { screenId?: string; priority?: ConversionPriority; inputReference?: string },
+    loadedScreen?: ScreenRecord | null,
+    execution?: { deliveryBatchId: string; sourceSnapshotReference: string },
+  ): Promise<Parameters<ConversionJobRepository['create']>[0]> {
     // The screen (once one exists) is the source of truth for where its real uploaded
     // file lives — resolve inputReference from it server-side rather than trusting
     // whatever (if anything) the caller passed. This is what makes bulk conversion work:
@@ -917,7 +960,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
     }
     const inputReference = screen ? screen.inputReference : input.inputReference;
     if (!screen) await this.requireSourceAccess(organization.id, project.id, inputReference);
-    return this.jobs.create({
+    return {
       organizationId: organization.id,
       projectId: project.id,
       screenId: input.screenId,
@@ -929,7 +972,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       inputReference,
       createdBy: userId,
       ...execution,
-    });
+    };
   }
 
   private async dispatchJobs(
@@ -946,17 +989,15 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
         message: 'Conversion job could not be queued',
       });
     }
-    await Promise.all(
-      jobs.map((job) =>
-        this.audit.append({
-          actorUserId: job.createdBy,
-          organizationId: job.organizationId,
-          action: 'CONVERSION_JOB_CREATED',
-          resourceType: 'CONVERSION_JOB',
-          resourceId: job.id,
-        }),
-      ),
-    );
+    const events = jobs.map((job) => ({
+      actorUserId: job.createdBy,
+      organizationId: job.organizationId,
+      action: 'CONVERSION_JOB_CREATED',
+      resourceType: 'CONVERSION_JOB',
+      resourceId: job.id,
+    }));
+    if (this.audit.appendMany) await this.audit.appendMany(events);
+    else await Promise.all(events.map((event) => this.audit.append(event)));
   }
 
   private markQueueUnavailable(job: ConversionJobRecord): Promise<boolean> {
@@ -1464,12 +1505,14 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async loadRunRecord(runId: string): Promise<AiRemediationRunRecord | null> {
-    const cached = this.aiRemediationRuns.get(runId);
-    if (cached) return cached;
-    if (!this.remediationRunModel) return null;
-    const doc = await this.remediationRunModel.findOne({ runId }).lean().exec().catch(() => null);
+    if (!this.remediationRunModel) return this.aiRemediationRuns.get(runId) ?? null;
+    const doc = await this.remediationRunModel.findOne({ runId }).lean().exec();
     if (!doc) return null;
-    const rec: AiRemediationRunRecord = {
+    return this.toRemediationRunRecord(doc);
+  }
+
+  private toRemediationRunRecord(doc: AiRemediationRun): AiRemediationRunRecord {
+    return {
       runId: doc.runId,
       projectId: doc.projectId,
       screenId: doc.screenId,
@@ -1491,10 +1534,11 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       conversionJobId: doc.conversionJobId,
       errorCode: doc.errorCode,
       errorMessage: doc.errorMessage,
+      attempts: doc.attempts,
+      approvedBy: doc.approvedBy,
+      approvedAt: doc.approvedAt ? new Date(doc.approvedAt).toISOString() : undefined,
       timingsMs: doc.timingsMs,
     };
-    this.aiRemediationRuns.set(runId, rec);
-    return rec;
   }
 
   async getLatestAiRemediation(
@@ -1513,11 +1557,8 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
         .findOne({ organizationId: organization.id, projectId, screenId })
         .sort({ createdAt: -1 })
         .lean()
-        .exec()
-        .catch(() => null);
-      if (doc) {
-        return this.loadRunRecord(doc.runId);
-      }
+        .exec();
+      return doc ? this.toRemediationRunRecord(doc) : null;
     }
     const key = `${organization.id}:${projectId}:${screenId}`;
     const runId = this.latestAiRemediationByScreen.get(key);
@@ -1538,17 +1579,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
 
     const storageRoot = process.env.STORAGE_ROOT || './storage';
     const projectSourcesDir = path.resolve(storageRoot, `sources/${projectId}`);
-    let targetFilePath = '';
-    const scan = (dir: string) => {
-      if (!fs.existsSync(dir)) return;
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (ent.isDirectory()) scan(path.join(dir, ent.name));
-        else if (ent.name.toLowerCase() === screen.name.toLowerCase()) {
-          targetFilePath = path.join(dir, ent.name);
-        }
-      }
-    };
-    scan(projectSourcesDir);
+    const targetFilePath = this.locateScreenSource(projectSourcesDir, screen.name);
 
     if (!targetFilePath || !fs.existsSync(targetFilePath)) {
       throw new NotFoundException(`Source file ${screen.name} not found for AI remediation`);
@@ -1570,13 +1601,18 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
     }
 
     const screenKey = `${organization.id}:${projectId}:${screenId}`;
+    const currentSourceHash = computeSourceHash(await fs.promises.readFile(targetFilePath, 'utf8'));
     const activeStatuses = [
       'QUEUED',
       'PREPARING_CONTEXT',
       'AI_ANALYZING',
       'VALIDATING_PATCH',
       'RECONVERTING',
+      'AWAITING_APPROVAL',
     ];
+    // A proposal waiting for approval belongs to the source it was written for; once the source changed it is stale.
+    const isLiveRun = (run: { status: string; sourceHash?: string }) =>
+      run.status !== 'AWAITING_APPROVAL' || run.sourceHash === currentSourceHash;
     if (this.remediationRunModel) {
       const activeDoc = await this.remediationRunModel
         .findOne({
@@ -1587,17 +1623,29 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
         })
         .sort({ createdAt: -1 })
         .lean()
-        .exec()
-        .catch(() => null);
-      if (activeDoc) {
-        const loaded = await this.loadRunRecord(activeDoc.runId);
-        if (loaded) return loaded;
+        .exec();
+      if (activeDoc && isLiveRun(activeDoc)) {
+        return this.toRemediationRunRecord(activeDoc);
+      }
+    } else {
+      const existingRunId = this.latestAiRemediationByScreen.get(screenKey);
+      const existingRun = existingRunId ? this.aiRemediationRuns.get(existingRunId) : undefined;
+      if (existingRun && activeStatuses.includes(existingRun.status) && isLiveRun(existingRun)) {
+        return existingRun;
       }
     }
-    const existingRunId = this.latestAiRemediationByScreen.get(screenKey);
-    const existingRun = existingRunId ? this.aiRemediationRuns.get(existingRunId) : undefined;
-    if (existingRun && activeStatuses.includes(existingRun.status)) {
-      return existingRun;
+
+    // Re-running on byte-identical source that already failed just spends tokens again.
+    const priorAttempt = await this.findNonRetryablePriorRun(organization.id, projectId, screenId, currentSourceHash);
+    if (priorAttempt) {
+      throw new UnprocessableEntityException({
+        code: 'AI_REMEDIATION_ALREADY_ATTEMPTED',
+        message:
+          `AI Fix already ran on this exact source and failed (${priorAttempt.errorCode}). ` +
+          'Change the source, or re-run the conversion if the converter was updated, instead of repeating AI Fix.',
+        runId: priorAttempt.runId,
+        previousErrorCode: priorAttempt.errorCode,
+      });
     }
 
     const now = new Date().toISOString();
@@ -1614,9 +1662,6 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       diagnosticErrorMessage: latestFailedJob?.errorMessage,
       timingsMs: {},
     };
-    this.aiRemediationRuns.set(runId, run);
-    this.latestAiRemediationByScreen.set(screenKey, runId);
-
     if (this.remediationRunModel) {
       await this.remediationRunModel
         .create({
@@ -1629,8 +1674,10 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
           diagnosticErrorCode: latestFailedJob?.errorCode,
           diagnosticErrorMessage: latestFailedJob?.errorMessage,
           timingsMs: {},
-        })
-        .catch((err) => this.logger.warn(`Failed to persist AI remediation run ${runId}: ${String(err)}`));
+        });
+    } else {
+      this.aiRemediationRuns.set(runId, run);
+      this.latestAiRemediationByScreen.set(screenKey, runId);
     }
 
     const jobPayload = {
@@ -1660,19 +1707,20 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    void this.executeAiRemediationRun(run, jobPayload);
+    void this.executeAiRemediationRun(run, jobPayload).catch((err) => {
+      this.logger.error(`Failed to persist AI remediation run ${runId}: ${String(err)}`);
+    });
 
     return run;
   }
 
-  private updateRun(run: AiRemediationRunRecord, patch: Partial<AiRemediationRunRecord>): void {
-    Object.assign(run, patch, { updatedAt: new Date().toISOString() });
+  private async updateRun(run: AiRemediationRunRecord, patch: Partial<AiRemediationRunRecord>): Promise<void> {
     if (this.remediationRunModel) {
-      void this.remediationRunModel
+      await this.remediationRunModel
         .updateOne({ runId: run.runId }, { $set: patch })
-        .exec()
-        .catch(() => {});
+        .exec();
     }
+    Object.assign(run, patch, { updatedAt: new Date().toISOString() });
   }
 
   private async executeAiRemediationRun(
@@ -1691,10 +1739,10 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
   ): Promise<void> {
     const startedAt = Date.now();
     try {
-      this.updateRun(run, { status: 'PREPARING_CONTEXT' });
+      await this.updateRun(run, { status: 'PREPARING_CONTEXT' });
       const content = await fs.promises.readFile(ctx.targetFilePath, 'utf8');
       const sourceHash = computeSourceHash(content);
-      this.updateRun(run, { sourceHash });
+      await this.updateRun(run, { sourceHash });
 
       const conversionType =
         ctx.latestFailedJob?.conversionType ??
@@ -1702,60 +1750,127 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
           ? ConversionType.BMS_DSPF_TO_REACT
           : ConversionType.COBOL_TO_JAVA);
 
-      const remediated = await this.remediateSourceWithLlm(
-        {
-          organizationId: ctx.organizationId,
-          projectId: ctx.projectId,
-          conversionJobId: ctx.latestFailedJob?.id ?? ctx.screenId,
-          conversionType,
-          fileName: ctx.screenName,
-          sourceContent: content,
-          errorMessage: ctx.latestFailedJob?.errorMessage,
-        },
-        run,
-      );
+      const isCobol = conversionType === ConversionType.COBOL_TO_JAVA;
 
-      this.updateRun(run, {
-        status: 'VALIDATING_PATCH',
-        provider: remediated.provider,
-        model: remediated.model,
-        deterministicApplied: remediated.deterministicApplied,
-        requiresReview: remediated.requiresReview,
-        semanticWarnings: remediated.semanticWarnings,
-        summary: remediated.summary,
-        patches: remediated.patches,
-      });
+      // Before spending tokens: does the failure reproduce on the untouched source? If the converter parses it
+      // fine, the original error did not come from the COBOL text and no edit can fix it.
+      if (isCobol) {
+        const baseline = await this.verifyPatchedCobolWithEngine(
+          ctx.projectSourcesDir,
+          ctx.targetFilePath,
+          ctx.screenName,
+          content,
+        );
+        if (baseline.executed && baseline.passed) {
+          this.logger.warn(
+            `[AI Remediation] Run ${run.runId}: ${ctx.screenName} parses cleanly as-is; skipping AI (failure not reproducible).`,
+          );
+          await this.updateRun(run, {
+            status: 'FAILED',
+            parserVerified: true,
+            attempts: 0,
+            errorCode: 'AI_REMEDIATION_NOT_REPRODUCIBLE',
+            errorMessage:
+              'The converter parses this source successfully on its own, so the earlier failure did not come from the COBOL text. ' +
+              'No AI request was made and the source was not changed. Re-run the conversion.',
+            timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+          });
+          return;
+        }
+      }
 
-      // Closed-loop parser check on a temporary working copy before mutating stored source
+      const maxAttempts = this.remediationMaxAttempts();
+      const allPatches: CobolPatchEdit[] = [];
+      const allWarnings = new Set<string>();
+      let anyRequiresReview = false;
+      let providerMs = 0;
+      let workingSource = content;
+      let errorForAi = ctx.latestFailedJob?.errorMessage;
+      let remediated: RemediationOutcome | undefined;
       let parserVerified = false;
-      const tVerify = Date.now();
-      if (conversionType === ConversionType.COBOL_TO_JAVA) {
+      let lastVerificationError: string | undefined;
+      let attemptsUsed = 0;
+      let accepted = false;
+
+      for (let attempt = 1; attempt <= maxAttempts && !accepted; attempt += 1) {
+        attemptsUsed = attempt;
+        remediated = await this.remediateSourceWithLlm(
+          {
+            organizationId: ctx.organizationId,
+            projectId: ctx.projectId,
+            conversionJobId: ctx.latestFailedJob?.id ?? ctx.screenId,
+            conversionType,
+            fileName: ctx.screenName,
+            sourceContent: workingSource,
+            errorMessage: errorForAi,
+          },
+          run,
+        );
+        providerMs += run.timingsMs?.providerRequest ?? 0;
+        allPatches.push(...remediated.patches);
+        remediated.semanticWarnings.forEach((w) => allWarnings.add(w));
+        anyRequiresReview = anyRequiresReview || remediated.requiresReview;
+
+        await this.updateRun(run, {
+          status: 'VALIDATING_PATCH',
+          attempts: attempt,
+          provider: remediated.provider,
+          model: remediated.model,
+          deterministicApplied: remediated.deterministicApplied,
+          requiresReview: anyRequiresReview,
+          semanticWarnings: [...allWarnings],
+          summary: remediated.summary,
+          patches: allPatches,
+        });
+
+        // Closed-loop parser check on a temporary working copy before mutating stored source
+        if (!isCobol) {
+          accepted = true;
+          break;
+        }
+        const tVerify = Date.now();
         const verification = await this.verifyPatchedCobolWithEngine(
           ctx.projectSourcesDir,
           ctx.targetFilePath,
           ctx.screenName,
           remediated.fixedSource,
         );
-        run.timingsMs = { ...(run.timingsMs ?? {}), parserVerification: Date.now() - tVerify };
-        if (verification.executed && !verification.passed) {
-          this.updateRun(run, {
-            status: 'FAILED',
-            parserVerified: false,
-            errorCode: 'AI_PATCH_FAILED_PARSER_VALIDATION',
-            errorMessage:
-              verification.errorMessage ||
-              'AI patch did not pass COBOL parser verification; original source preserved.',
-            timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
-          });
-          return;
+        run.timingsMs = {
+          ...(run.timingsMs ?? {}),
+          parserVerification: (run.timingsMs?.parserVerification ?? 0) + (Date.now() - tVerify),
+        };
+        if (!verification.executed || verification.passed) {
+          parserVerified = verification.executed && verification.passed;
+          accepted = true;
+          break;
         }
-        parserVerified = verification.executed && verification.passed;
+
+        // Feed the parser's new complaint back into the next round, unless it is the same one (no progress).
+        lastVerificationError = verification.errorMessage;
+        if (!lastVerificationError || lastVerificationError === errorForAi) break;
+        workingSource = remediated.fixedSource;
+        errorForAi = lastVerificationError;
+      }
+
+      run.timingsMs = { ...(run.timingsMs ?? {}), providerRequest: providerMs };
+      if (!accepted || !remediated) {
+        await this.updateRun(run, {
+          status: 'FAILED',
+          parserVerified: false,
+          attempts: attemptsUsed,
+          errorCode: 'AI_PATCH_FAILED_PARSER_VALIDATION',
+          errorMessage:
+            lastVerificationError ||
+            'AI patch did not pass COBOL parser verification; original source preserved.',
+          timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+        });
+        return;
       }
 
       // Ensure source file has not been modified concurrently before applying patch
       const currentDiskContent = await fs.promises.readFile(ctx.targetFilePath, 'utf8');
       if (computeSourceHash(currentDiskContent) !== sourceHash) {
-        this.updateRun(run, {
+        await this.updateRun(run, {
           status: 'FAILED',
           errorCode: 'SOURCE_VERSION_CONFLICT',
           errorMessage: 'Source file changed during AI remediation; original source preserved.',
@@ -1764,74 +1879,262 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
-      // Preserve original source in a durable versioned archive + record audit trail
-      const storageRoot = process.env.STORAGE_ROOT || './storage';
-      const remediationArchiveDir = path.resolve(
-        storageRoot,
-        `remediations/${ctx.projectId}/${run.runId}`,
+      // Preserve original source and the proposed patch in a durable versioned archive
+      const archiveDir = this.remediationArchiveDir(ctx.projectId, run.runId);
+      await fs.promises.mkdir(archiveDir, { recursive: true });
+      await fs.promises.writeFile(path.join(archiveDir, `${ctx.screenName}.original`), currentDiskContent, 'utf8');
+      await fs.promises.writeFile(path.join(archiveDir, `${ctx.screenName}.patched`), remediated.fixedSource, 'utf8');
+
+      // A patch that touches numeric/currency/CICS logic is a proposal until a person approves it: the stored
+      // source is only replaced by POST .../ai-remediate/:runId/apply.
+      if (anyRequiresReview) {
+        await Promise.resolve(
+          this.audit.append({
+            actorUserId: ctx.userId,
+            organizationId: ctx.organizationId,
+            action: 'AI_REMEDIATION_PROPOSED',
+            resourceType: 'SCREEN',
+            resourceId: ctx.screenId,
+            metadata: {
+              runId: run.runId,
+              projectId: ctx.projectId,
+              screenName: ctx.screenName,
+              sourceHash,
+              provider: remediated.provider,
+              model: remediated.model,
+              parserVerified: String(parserVerified),
+              attempts: String(attemptsUsed),
+            },
+          }),
+        ).catch(() => {});
+        this.logger.log(
+          `[AI Remediation] ${ctx.screenName}: patch needs approval before it is applied (provider=${remediated.provider}, parserVerified=${parserVerified}).`,
+        );
+        await this.updateRun(run, {
+          status: 'AWAITING_APPROVAL',
+          parserVerified,
+          attempts: attemptsUsed,
+          timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
+        });
+        return;
+      }
+
+      await this.updateRun(run, { attempts: attemptsUsed });
+      await this.commitRemediationAndReconvert(
+        run,
+        ctx,
+        {
+          fixedSource: remediated.fixedSource,
+          sourceHash,
+          provider: remediated.provider,
+          model: remediated.model,
+          parserVerified,
+          requiresReview: false,
+          summary: remediated.summary,
+        },
+        startedAt,
       );
-      await fs.promises.mkdir(remediationArchiveDir, { recursive: true });
-      await fs.promises.writeFile(
-        path.join(remediationArchiveDir, `${ctx.screenName}.original`),
-        currentDiskContent,
-        'utf8',
-      );
-      const patchedArchivePath = path.join(remediationArchiveDir, `${ctx.screenName}.patched`);
-      await fs.promises.writeFile(patchedArchivePath, remediated.fixedSource, 'utf8');
-      await fs.promises.writeFile(ctx.targetFilePath, remediated.fixedSource, 'utf8');
-
-      await Promise.resolve(
-        this.audit.append({
-          actorUserId: ctx.userId,
-          organizationId: ctx.organizationId,
-          action: 'AI_REMEDIATION_APPLIED',
-          resourceType: 'SCREEN',
-          resourceId: ctx.screenId,
-          metadata: {
-            runId: run.runId,
-            projectId: ctx.projectId,
-            screenName: ctx.screenName,
-            sourceHash,
-            provider: remediated.provider,
-            model: remediated.model,
-            parserVerified: String(parserVerified),
-            requiresReview: String(remediated.requiresReview),
-            remediatedFileReference: `remediations/${ctx.projectId}/${run.runId}/${ctx.screenName}.patched`,
-          },
-        }),
-      ).catch(() => {});
-
-      this.logger.log(
-        `[AI Remediation] Patched ${ctx.screenName} (provider=${remediated.provider}, parserVerified=${parserVerified}, requiresReview=${remediated.requiresReview}): ${remediated.summary}`,
-      );
-
-      this.updateRun(run, {
-        status: 'RECONVERTING',
-        parserVerified,
-      });
-
-      const job = await this.create(ctx.userId, ctx.organizationHeader, ctx.projectId, {
-        screenId: ctx.screenId,
-      });
-
-      this.updateRun(run, {
-        status: remediated.requiresReview ? 'REQUIRES_REVIEW' : 'COMPLETED',
-        conversionJobId: job.id,
-        timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
-      });
     } catch (error) {
       const errObj = error as { code?: string; message?: string; response?: { code?: string; message?: string } };
       const code = errObj?.code || errObj?.response?.code || 'AI_REMEDIATION_FAILED';
       const message =
         errObj?.message || errObj?.response?.message || 'AI remediation failed unexpectedly';
       this.logger.warn(`[AI Remediation] Run ${run.runId} failed (${code}): ${message}`);
-      this.updateRun(run, {
+      await this.updateRun(run, {
         status: 'FAILED',
         errorCode: code,
         errorMessage: message,
         timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt },
       });
     }
+  }
+
+  private remediationMaxAttempts(): number {
+    const raw = Number(this.config?.get('AI_REMEDIATION_MAX_ATTEMPTS') ?? process.env.AI_REMEDIATION_MAX_ATTEMPTS);
+    if (!Number.isFinite(raw) || raw < 1) return REMEDIATION_DEFAULT_MAX_ATTEMPTS;
+    return Math.min(REMEDIATION_HARD_MAX_ATTEMPTS, Math.floor(raw));
+  }
+
+  private remediationArchiveDir(projectId: string, runId: string): string {
+    return path.resolve(process.env.STORAGE_ROOT || './storage', `remediations/${projectId}/${runId}`);
+  }
+
+  private locateScreenSource(projectSourcesDir: string, screenName: string): string {
+    let found = '';
+    const scan = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.isDirectory()) scan(path.join(dir, ent.name));
+        else if (ent.name.toLowerCase() === screenName.toLowerCase()) found = path.join(dir, ent.name);
+      }
+    };
+    scan(projectSourcesDir);
+    return found;
+  }
+
+  /** The most recent recent run on this exact source that failed in a way a repeat cannot change. */
+  private async findNonRetryablePriorRun(
+    organizationId: string,
+    projectId: string,
+    screenId: string,
+    sourceHash: string,
+  ): Promise<{ runId: string; errorCode: string } | null> {
+    const since = Date.now() - REMEDIATION_RETRY_BLOCK_WINDOW_MS;
+    const qualifies = (run: { status?: string; sourceHash?: string; errorCode?: string; createdAt?: Date | string }) =>
+      run.status === 'FAILED' &&
+      run.sourceHash === sourceHash &&
+      REMEDIATION_NOT_RETRYABLE_CODES.includes(run.errorCode ?? '') &&
+      (!run.createdAt || new Date(run.createdAt).getTime() >= since);
+    if (this.remediationRunModel) {
+      const doc = await this.remediationRunModel
+        .findOne({
+          organizationId,
+          projectId,
+          screenId,
+          sourceHash,
+          status: { $in: ['FAILED'] },
+          errorCode: { $in: REMEDIATION_NOT_RETRYABLE_CODES },
+        })
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec();
+      return doc && qualifies(doc) ? { runId: doc.runId, errorCode: doc.errorCode as string } : null;
+    }
+    for (const run of this.aiRemediationRuns.values()) {
+      if (run.organizationId === organizationId && run.projectId === projectId && run.screenId === screenId && qualifies(run)) {
+        return { runId: run.runId, errorCode: run.errorCode as string };
+      }
+    }
+    return null;
+  }
+
+  /** Writes the verified patch over the stored source, audits it and starts the re-conversion. */
+  private async commitRemediationAndReconvert(
+    run: AiRemediationRunRecord,
+    ctx: {
+      userId: string;
+      organizationHeader?: string | undefined;
+      organizationId: string;
+      projectId: string;
+      screenId: string;
+      screenName: string;
+      targetFilePath: string;
+    },
+    patch: {
+      fixedSource: string;
+      sourceHash: string;
+      provider?: string;
+      model?: string;
+      parserVerified: boolean;
+      requiresReview: boolean;
+      summary?: string;
+    },
+    startedAt: number,
+    approvedBy?: string,
+  ): Promise<void> {
+    await fs.promises.writeFile(ctx.targetFilePath, patch.fixedSource, 'utf8');
+    await Promise.resolve(
+      this.audit.append({
+        actorUserId: ctx.userId,
+        organizationId: ctx.organizationId,
+        action: 'AI_REMEDIATION_APPLIED',
+        resourceType: 'SCREEN',
+        resourceId: ctx.screenId,
+        metadata: {
+          runId: run.runId,
+          projectId: ctx.projectId,
+          screenName: ctx.screenName,
+          sourceHash: patch.sourceHash,
+          provider: patch.provider ?? '',
+          model: patch.model ?? '',
+          parserVerified: String(patch.parserVerified),
+          requiresReview: String(patch.requiresReview),
+          approved: String(Boolean(approvedBy)),
+          remediatedFileReference: `remediations/${ctx.projectId}/${run.runId}/${ctx.screenName}.patched`,
+        },
+      }),
+    ).catch(() => {});
+
+    this.logger.log(
+      `[AI Remediation] Patched ${ctx.screenName} (provider=${patch.provider}, parserVerified=${patch.parserVerified}, approved=${Boolean(approvedBy)}): ${patch.summary ?? ''}`,
+    );
+
+    await this.updateRun(run, { status: 'RECONVERTING', parserVerified: patch.parserVerified });
+    const job = await this.create(ctx.userId, ctx.organizationHeader, ctx.projectId, { screenId: ctx.screenId });
+    await this.updateRun(run, {
+      status: 'COMPLETED',
+      conversionJobId: job.id,
+      ...(approvedBy ? { approvedBy, approvedAt: new Date().toISOString() } : {}),
+      ...(approvedBy ? {} : { timingsMs: { ...(run.timingsMs ?? {}), total: Date.now() - startedAt } }),
+    });
+  }
+
+  /** Approves a proposed patch (status AWAITING_APPROVAL), applies it to the stored source and re-converts. */
+  async applyAiRemediation(
+    userId: string,
+    organizationHeader: string | undefined,
+    projectId: string,
+    screenId: string,
+    runId: string,
+  ): Promise<AiRemediationRunRecord> {
+    const { organization } = await this.resolveWritableProject(userId, organizationHeader, projectId);
+    const run = await this.loadRunRecord(runId);
+    if (!run || run.organizationId !== organization.id || run.projectId !== projectId || run.screenId !== screenId) {
+      throw new NotFoundException('AI remediation run not found');
+    }
+    if (run.status !== 'AWAITING_APPROVAL') {
+      throw new ConflictException({
+        code: 'AI_REMEDIATION_NOT_AWAITING_APPROVAL',
+        message: `This AI remediation run is ${run.status}, not waiting for approval.`,
+      });
+    }
+    const screen = await this.screens.findById(screenId, organization.id);
+    if (!screen || screen.projectId !== projectId) throw new NotFoundException('Screen not found');
+    const projectSourcesDir = path.resolve(process.env.STORAGE_ROOT || './storage', `sources/${projectId}`);
+    const targetFilePath = this.locateScreenSource(projectSourcesDir, screen.name);
+    if (!targetFilePath) throw new NotFoundException(`Source file ${screen.name} not found for AI remediation`);
+
+    const current = await fs.promises.readFile(targetFilePath, 'utf8');
+    if (!run.sourceHash || computeSourceHash(current) !== run.sourceHash) {
+      await this.updateRun(run, {
+        status: 'FAILED',
+        errorCode: 'SOURCE_VERSION_CONFLICT',
+        errorMessage: 'The source changed after this patch was proposed; it was not applied. Run AI Fix again.',
+      });
+      throw new ConflictException({
+        code: 'SOURCE_VERSION_CONFLICT',
+        message: 'The source changed after this patch was proposed; it was not applied. Run AI Fix again.',
+      });
+    }
+    const patchedPath = path.join(this.remediationArchiveDir(projectId, runId), `${screen.name}.patched`);
+    if (!fs.existsSync(patchedPath)) {
+      throw new NotFoundException('The proposed patch is no longer available');
+    }
+    const fixedSource = await fs.promises.readFile(patchedPath, 'utf8');
+    await this.commitRemediationAndReconvert(
+      run,
+      {
+        userId,
+        organizationHeader,
+        organizationId: organization.id,
+        projectId,
+        screenId,
+        screenName: screen.name,
+        targetFilePath,
+      },
+      {
+        fixedSource,
+        sourceHash: run.sourceHash,
+        provider: run.provider,
+        model: run.model,
+        parserVerified: run.parserVerified === true,
+        requiresReview: run.requiresReview === true,
+        summary: run.summary,
+      },
+      Date.now(),
+      userId,
+    );
+    return run;
   }
 
   private async verifyPatchedCobolWithEngine(
@@ -1951,16 +2254,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       errorMessage?: string;
     },
     run?: AiRemediationRunRecord,
-  ): Promise<{
-    fixedSource: string;
-    summary: string;
-    provider: string;
-    model: string;
-    deterministicApplied: boolean;
-    requiresReview: boolean;
-    semanticWarnings: string[];
-    patches: CobolPatchEdit[];
-  }> {
+  ): Promise<RemediationOutcome> {
     const {
       organizationId,
       projectId,
@@ -2004,7 +2298,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
     const context = buildCobolRemediationContext(sourceContent, diagnostic);
     if (run) {
       run.timingsMs = { ...(run.timingsMs ?? {}), contextAndRules: Date.now() - tContext };
-      this.updateRun(run, { status: 'AI_ANALYZING' });
+      await this.updateRun(run, { status: 'AI_ANALYZING' });
     }
 
     const normalizedProvider = (
@@ -2016,7 +2310,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       .toLowerCase();
     const isClaudeOrOpenAi = normalizedProvider === 'openai' || normalizedProvider === 'claude';
     const isBms = /\.(bms|dspf|txt)$/i.test(fileName);
-    const operation = isBms ? 'BMS_VALIDATION' : 'COBOL_VALIDATION';
+    const operation = 'AI_SUGGESTED_FIX' as const;
     const instructions = [
       `You are a senior ${isBms ? 'IBM 3270 BMS / IBM i DSPF' : 'IBM Enterprise COBOL'} compiler & modernization engineer.`,
       'Return ONLY minimal, targeted search-and-replace edits to fix the parse/syntax error without rewriting the entire file.',
@@ -2102,7 +2396,7 @@ export class ConversionJobService implements OnModuleInit, OnModuleDestroy {
       projectId,
       conversionJobId,
       conversionType,
-      operation: operation as 'COBOL_VALIDATION' | 'BMS_VALIDATION',
+      operation,
     };
 
     // Policy check once per execution scope (reused by outbound scope authorize)

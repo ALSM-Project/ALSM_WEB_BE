@@ -20,6 +20,7 @@ import {
 } from '../domain/ai-security-policy.types';
 import { ConversionType } from '../../projects/domain/project.types';
 import { AiOutboundAccountingService, approvedAiProfile } from '../infrastructure/ai-outbound-accounting.service';
+import { isAiDevAccessRelaxed } from '../domain/ai-dev-access';
 
 export interface RuntimeGuardOptions {
   operation?: AiGatewayOperation;
@@ -78,7 +79,8 @@ export class AiValidationRuntimeGuard {
         ? 'BMS_VALIDATION'
         : 'COBOL_VALIDATION');
 
-    if (options?.requireOrganizationPolicy || options?.organization !== undefined) {
+    const relaxed = isAiDevAccessRelaxed((key) => this.config.get(key));
+    if (!relaxed && (options?.requireOrganizationPolicy || options?.organization !== undefined)) {
       const policy = evaluateOrganizationAiPolicy(options.organization, operation);
       if (!policy.allowed) {
         throw new ForbiddenException({

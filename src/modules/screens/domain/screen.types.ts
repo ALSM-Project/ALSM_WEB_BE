@@ -71,6 +71,14 @@ export interface ScreenRepository {
     organizationId: string,
   ): Promise<ScreenRecord[]>;
   listByProject(projectId: string, organizationId: string): Promise<ScreenRecord[]>;
+  /** Id and name of every screen of the project (internal use, e.g. upload processing). */
+  listNamesByProject(projectId: string, organizationId: string): Promise<Array<{ id: string; name: string }>>;
+  /** Workspace list view: every screen of the project without the per-screen dependency diagnostics. */
+  listSummaryByProject(
+    projectId: string,
+    organizationId: string,
+    updatedAfter?: Date,
+  ): Promise<ScreenRecord[]>;
   updateStatus(id: string, organizationId: string, status: ScreenStatus): Promise<void>;
   /** Screens left in PROCESSING since before `updatedBefore`, oldest id first, paged by id. */
   listStuckProcessing(updatedBefore: Date, afterId?: string, limit?: number): Promise<ScreenRecord[]>;

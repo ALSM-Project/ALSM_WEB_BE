@@ -281,11 +281,12 @@ export class UploadSessionService {
     fileStatus: UploadSessionFileStatus = 'UPLOADED',
   ): Promise<void> {
     const projectObjId = new Types.ObjectId(projectId);
+    const uploadedFileNames = batch.uploadedFileNames ?? batch.fileNames;
 
     // Fast-path atomic partial update for deferred async batches (no screenId mapping needed yet):
     // avoids downloading or rewriting the full 1,000-entry manifest and eliminates CAS contention
     // across concurrent batches.
-    if (screenIdByName.size === 0 && batch.fileNames.length > 0) {
+    if (screenIdByName.size === 0 && uploadedFileNames.length > 0) {
       const atomicRes = await this.sessionModel
         .updateOne(
           {
@@ -309,7 +310,7 @@ export class UploadSessionService {
           {
             arrayFilters: [
               {
-                'item.fileName': { $in: batch.fileNames },
+                'item.fileName': { $in: uploadedFileNames },
                 'item.status': { $nin: ['COMPLETED', 'PROCESSING'] },
               },
             ],
@@ -346,7 +347,7 @@ export class UploadSessionService {
       }
     }
 
-    const batchNames = new Set(batch.fileNames.map((n) => n.toLowerCase()));
+    const batchNames = new Set(uploadedFileNames.map((n) => n.toLowerCase()));
     await this.updateSessionWithCas(
       { sessionId, projectId: new Types.ObjectId(projectId) },
       (doc) => {
@@ -550,20 +551,31 @@ export class UploadSessionService {
     }
 
     // 1. Upsert screen records in bounded chunks for all uploaded program files
-    const batchInputRefByFile = new Map<string, string>();
+    const sourceFiles = new Map<string, { name: string; inputReference: string; sizeBytes: number }>();
+    const manifestByName = new Map(doc.manifest.map((entry) => [entry.fileName.toLowerCase(), entry]));
     for (const b of doc.batches) {
       if (b.status !== 'COMPLETED' || !b.inputReference) continue;
+      const snapshot = b.responseSnapshot as { files?: Array<{ name: string; sizeBytes: number }> } | undefined;
+      const sizes = new Map(snapshot?.files?.map((file) => [file.name.toLowerCase(), file.sizeBytes]));
       for (const fname of b.fileNames) {
-        batchInputRefByFile.set(fname.toLowerCase(), b.inputReference);
+        const key = fname.toLowerCase();
+        const manifestEntry = manifestByName.get(key);
+        if (manifestEntry?.status === 'UPLOAD_FAILED' || manifestEntry?.status === 'CANCELLED') continue;
+        sourceFiles.set(key, {
+          name: fname,
+          inputReference: b.inputReference,
+          sizeBytes: sizes.get(key) ?? manifestEntry?.sizeBytes ?? 0,
+        });
       }
     }
 
-    let existingScreens: ScreenRecord[] = [];
-    try {
-      existingScreens = await this.screenService.list(userId, organizationId, projectId);
-    } catch {
-      existingScreens = [];
+    // Keep support for older manifests without a persisted source-file receipt.
+    for (const [key, entry] of manifestByName) {
+      if (sourceFiles.has(key) || !['UPLOADED', 'PROCESSING', 'COMPLETED'].includes(entry.status)) continue;
+      sourceFiles.set(key, { name: entry.fileName, inputReference: `sources/${projectId}`, sizeBytes: entry.sizeBytes });
     }
+
+    const existingScreens = await this.listScreenNames(userId, organizationId, projectId);
     const existingByName = new Map(existingScreens.map((s) => [s.name.toLowerCase(), s]));
     const screenIdByName = new Map(existingScreens.map((s) => [s.name.toLowerCase(), s.id]));
 
@@ -584,44 +596,52 @@ export class UploadSessionService {
       uploadSessionId: string;
     }> = [];
 
-    for (const entry of doc.manifest) {
-      if (entry.status === 'UPLOAD_FAILED' || entry.status === 'CANCELLED') continue;
-      const ext = path.extname(entry.fileName).toLowerCase();
+    // Batch receipts describe the source files actually persisted, including files
+    // extracted from archives. The manifest tracks the original client uploads.
+    for (const entry of sourceFiles.values()) {
+      const ext = path.extname(entry.name).toLowerCase();
       const sourceType = SCREEN_EXT_MAP[ext];
       if (!sourceType) continue;
-      if (existingByName.has(entry.fileName.toLowerCase())) continue;
-      const inputRef = batchInputRefByFile.get(entry.fileName.toLowerCase()) || `sources/${projectId}`;
+      if (existingByName.has(entry.name.toLowerCase())) continue;
       toUpsert.push({
         organizationId,
         projectId,
-        name: entry.fileName,
+        name: entry.name,
         sourceType,
-        inputReference: inputRef,
+        inputReference: entry.inputReference,
         sizeBytes: entry.sizeBytes,
         createdBy: userId,
         uploadSessionId: sessionId,
       });
     }
 
+    // Chunks hold distinct file names, so they can be written concurrently; one round trip per
+    // chunk in sequence made large uploads (hundreds of programs) wait several seconds.
     const CHUNK_SIZE = 100;
-    for (let i = 0; i < toUpsert.length; i += CHUNK_SIZE) {
-      const chunk = toUpsert.slice(i, i + CHUNK_SIZE);
-      if (typeof this.screenService.bulkUpsertForUpload === 'function') {
-        const res = await this.screenService.bulkUpsertForUpload(chunk);
-        for (const sc of res.screens) {
-          screenIdByName.set(sc.name.toLowerCase(), sc.id);
-        }
-      } else {
-        for (const item of chunk) {
-          const sc = await this.screenService.create(item.organizationId, item.projectId, item.createdBy, {
-            name: item.name,
-            sourceType: item.sourceType,
-            inputReference: item.inputReference,
-            sizeBytes: item.sizeBytes,
-          });
-          screenIdByName.set(sc.name.toLowerCase(), sc.id);
-        }
-      }
+    const CHUNK_CONCURRENCY = 4;
+    const chunks: (typeof toUpsert)[] = [];
+    for (let i = 0; i < toUpsert.length; i += CHUNK_SIZE) chunks.push(toUpsert.slice(i, i + CHUNK_SIZE));
+    for (let i = 0; i < chunks.length; i += CHUNK_CONCURRENCY) {
+      await Promise.all(
+        chunks.slice(i, i + CHUNK_CONCURRENCY).map(async (chunk) => {
+          if (typeof this.screenService.bulkUpsertForUpload === 'function') {
+            const res = await this.screenService.bulkUpsertForUpload(chunk);
+            for (const sc of res.screens) {
+              screenIdByName.set(sc.name.toLowerCase(), sc.id);
+            }
+          } else {
+            for (const item of chunk) {
+              const sc = await this.screenService.create(item.organizationId, item.projectId, item.createdBy, {
+                name: item.name,
+                sourceType: item.sourceType,
+                inputReference: item.inputReference,
+                sizeBytes: item.sizeBytes,
+              });
+              screenIdByName.set(sc.name.toLowerCase(), sc.id);
+            }
+          }
+        }),
+      );
     }
 
     // 2. For COBOL projects, run project-wide dependency analysis once after all batches arrived
@@ -709,6 +729,23 @@ export class UploadSessionService {
    * Builds the complete COBOL dependency index across all uploaded batches and eligible
    * existing project sources, then updates every project screen in a single bulk write.
    */
+  /** Id and name of the project's screens; only these two fields are needed during upload processing. */
+  private async listScreenNames(
+    userId: string,
+    organizationId: string,
+    projectId: string,
+  ): Promise<Array<{ id: string; name: string }>> {
+    try {
+      if (typeof this.screenService.listNames === 'function') {
+        return await this.screenService.listNames(organizationId, projectId);
+      }
+      const listed = await this.screenService.list(userId, organizationId, projectId);
+      return Array.isArray(listed) ? listed.map((s) => ({ id: s.id, name: s.name })) : [];
+    } catch {
+      return [];
+    }
+  }
+
   async runCobolDependencyAnalysis(
     sessionId: string | undefined,
     projectId: string,
@@ -749,13 +786,7 @@ export class UploadSessionService {
     });
     const allProjectFiles = readResults.filter((r): r is { name: string; content: string } => r !== null);
 
-    let allScreens: ScreenRecord[] = [];
-    try {
-      const listed = await this.screenService.list(userId, organizationId, projectId);
-      allScreens = Array.isArray(listed) ? listed : [];
-    } catch {
-      allScreens = [];
-    }
+    const allScreens = await this.listScreenNames(userId, organizationId, projectId);
 
     if (allProjectFiles.length > 0 && allScreens.length > 0) {
       const analysis = analyzeBundle(allProjectFiles);

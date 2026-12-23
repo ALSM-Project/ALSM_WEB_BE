@@ -69,7 +69,10 @@ export class CobolAiValidatorAdapter implements AiValidatorPort {
     // 1. Chạy Deterministic Rule Engine trước (< 5ms) trên toàn bộ COBOL + Copybook (.cpy) và toàn bộ file Java
     const ruleResult =
       input.sourceFiles.length > 0 && input.targetFiles.length > 0
-        ? this.ruleEngine.validateBundle(input.sourceFiles, input.targetFiles)
+        ? this.ruleEngine.validateBundle(
+            input.ruleSourceFiles ?? input.sourceFiles,
+            input.ruleTargetFiles ?? input.targetFiles,
+          )
         : { findings: [] };
 
     this.logger.log(
@@ -122,7 +125,7 @@ export class CobolAiValidatorAdapter implements AiValidatorPort {
         execution: {
           outcome: ValidationExecutionOutcome.AI_COMPLETED,
           provider: metadata.provider,
-          model: metadata.model,
+          model: aiResult.execution?.model ?? metadata.model,
         },
         durationMs: Date.now() - startTime,
       };
@@ -146,6 +149,7 @@ export class CobolAiValidatorAdapter implements AiValidatorPort {
           provider: 'heuristic-fallback',
           model: 'heuristic-rules-v1',
           providerFailureCode: code,
+          ...(error instanceof AiValidatorError && error.detail ? { providerFailureDetail: error.detail } : {}),
         },
         durationMs: Date.now() - startTime,
       };

@@ -5,8 +5,13 @@ import { IRbacRepository, RBAC_REPOSITORY } from '../domain/rbac.repository.inte
 import { TemporaryRole, TemporaryRoleDocument } from '../infrastructure/schemas/temporary-role.schema';
 import { toValidObjectId } from '../../../shared/utils/object-id.util';
 
+const PERMISSIONS_CACHE_TTL_MS = Number(process.env.GUARD_CACHE_TTL_MS ?? 15_000);
+const PERMISSIONS_CACHE_MAX = 2_000;
+
 @Injectable()
 export class EffectivePermissionsService {
+  private readonly permissionsCache = new Map<string, { expiresAt: number; value: string[] }>();
+
   constructor(
     @Inject(RBAC_REPOSITORY) private readonly rbacRepo: IRbacRepository,
     @Optional()
@@ -51,6 +56,17 @@ export class EffectivePermissionsService {
   }
 
   async getEffectivePermissions(userId: string): Promise<string[]> {
+    const hit = this.permissionsCache.get(userId);
+    if (hit && hit.expiresAt > Date.now()) return hit.value;
+    const value = await this.computeEffectivePermissions(userId);
+    if (PERMISSIONS_CACHE_TTL_MS > 0 && process.env.NODE_ENV !== 'test') {
+      if (this.permissionsCache.size >= PERMISSIONS_CACHE_MAX) this.permissionsCache.clear();
+      this.permissionsCache.set(userId, { expiresAt: Date.now() + PERMISSIONS_CACHE_TTL_MS, value });
+    }
+    return value;
+  }
+
+  private async computeEffectivePermissions(userId: string): Promise<string[]> {
     const user = await this.rbacRepo.findUserById(userId);
     if (user?.isPlatformAdmin) {
       const allPerms = await this.rbacRepo.findPermissions();

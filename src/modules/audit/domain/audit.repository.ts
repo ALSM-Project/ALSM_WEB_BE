@@ -44,6 +44,17 @@ export interface AuditRepository {
     resourceId?: string;
     metadata?: Record<string, string>;
   }): Promise<void>;
+  /** Writes many events with one database call. */
+  appendMany?(
+    inputs: {
+      actorUserId?: string;
+      organizationId?: string;
+      action: string;
+      resourceType: string | AuditResourceType;
+      resourceId?: string;
+      metadata?: Record<string, string>;
+    }[],
+  ): Promise<void>;
   findByResource?(resourceType: string, resourceId: string): Promise<AuditRecord[]>;
 }
 

@@ -30,6 +30,19 @@ const OPERATIONS_MONITOR_ROLES = new Set([
   'TEAM_LEAD',
 ]);
 
+/** Roles that see work beyond their own assignments; a Team Lead who also holds one is not scoped. */
+const BROAD_VISIBILITY_ROLES = new Set([
+  'ADMIN',
+  'PLATFORM_ADMIN',
+  'SYSTEM_ADMIN',
+  'INTERNAL_SUPPORT',
+  'SUPPORT',
+  'SALES_MANAGER',
+  'INTERNAL_SALES',
+  'VP_OF_SALES',
+  'SALES_VP',
+]);
+
 /** Conversion Staff access is the intersection of current organization membership,
  * current Conversion Team membership, and an explicit member/project assignment.
  * Re-read persisted relationships on every request; no permission/assignment cache. */
@@ -119,6 +132,7 @@ export class ConversionProjectAccessService {
     const conversionStaff = roles.some((role) => role.toUpperCase() === 'CONVERSION_STAFF');
     const operationsMonitor = roles.some((role) => OPERATIONS_MONITOR_ROLES.has(role.toUpperCase()));
     if (!conversionStaff) {
+      if (this.isTeamLeadOnlyRoles(roles)) return this.collectTeamLeadProjects(userId, organizationHeader);
       if (operationsMonitor) {
         const cleanOrgHeader = organizationHeader?.trim();
         const allProjects = cleanOrgHeader
@@ -131,6 +145,46 @@ export class ConversionProjectAccessService {
       const organization = await this.context.resolve(userId, organizationHeader);
       return this.projects.findAll(organization.id);
     }
+    return this.collectAssignedProjects(userId, organizationHeader);
+  }
+
+  /**
+   * Pure Conversion Staff are scoped to the projects they are assigned to; returns those
+   * projects, or null when the user is not scoped that way (admins, team leads, customers…).
+   * Reuses the same assignment rules as the conversion queue so every list agrees.
+   */
+  async listAssignedProjectsIfStaffScoped(userId: string): Promise<ProjectRecord[] | null> {
+    const roles = await this.permissions.getUserRoles(userId);
+    if (roles.some((role) => role.toUpperCase() === 'CONVERSION_STAFF')) {
+      return this.collectAssignedProjects(userId);
+    }
+    // A Team Lead only sees the projects an admin assigned to them (and so those projects' companies).
+    if (this.isTeamLeadOnlyRoles(roles)) return this.collectTeamLeadProjects(userId);
+    return null;
+  }
+
+  private isTeamLeadOnlyRoles(roles: string[]): boolean {
+    const upper = roles.map((role) => role.toUpperCase());
+    return upper.includes('TEAM_LEAD') && !upper.some((role) => BROAD_VISIBILITY_ROLES.has(role));
+  }
+
+  private async collectTeamLeadProjects(
+    userId: string,
+    organizationHeader?: string,
+  ): Promise<ProjectRecord[]> {
+    const organizationId = organizationHeader?.trim() || undefined;
+    const assigned = this.projects.findByAssignedTeamLead
+      ? await this.projects.findByAssignedTeamLead(userId, organizationId)
+      : [];
+    return assigned
+      .filter((project) => !project.deletedAt)
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  private async collectAssignedProjects(
+    userId: string,
+    organizationHeader?: string,
+  ): Promise<ProjectRecord[]> {
     // An explicit header still has to pass tenant membership checks.
     const organization = organizationHeader
       ? await this.context.resolve(userId, organizationHeader)
@@ -190,6 +244,14 @@ export class ConversionProjectAccessService {
 
     const conversionStaff = roles.some((role) => role.toUpperCase() === 'CONVERSION_STAFF');
     const operationsMonitor = roles.some((role) => OPERATIONS_MONITOR_ROLES.has(role.toUpperCase()));
+    if (!conversionStaff && this.isTeamLeadOnlyRoles(roles)) {
+      const assignedProjects = await this.collectTeamLeadProjects(userId, organizationHeader);
+      const orgIds = [...new Set(assignedProjects.map((p) => p.organizationId))];
+      const orgs = (
+        await Promise.all(orgIds.map((orgId) => this.organizations.findById(orgId)))
+      ).filter((org): org is OrganizationRecord => Boolean(org));
+      return { scope: 'ASSIGNED', permissions, organizations: orgs, projects: assignedProjects };
+    }
     if (!conversionStaff && operationsMonitor) {
       const cleanOrgHeader = organizationHeader?.trim();
       const [allOrgs, allProjects] = await Promise.all([

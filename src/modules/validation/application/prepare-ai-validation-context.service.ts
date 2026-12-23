@@ -33,6 +33,11 @@ interface ContextLimits {
   maxTotalCharacters: number;
 }
 
+/** Per-file limits for what is sent to the AI (characters). Overridable only here, by design. */
+const LOGIC_FILE_MAX_SNIPPET_CHARS = 120_000;
+const LOGIC_FILE_FULL_THRESHOLD_LINES = 3_000;
+const JAVA_MODEL_MAX_SNIPPET_CHARS = 90_000;
+
 @Injectable()
 export class PrepareAiValidationContextService {
   private readonly effectiveSanitizer: UniversalAiSanitizerService;
@@ -71,6 +76,7 @@ export class PrepareAiValidationContextService {
     let analyzedLines = 0;
     let analyzedRangesCount = 0;
     let skippedRangesCount = 0;
+    const wholeFiles = new Map<string, AiValidationCodeFile>();
     const prepare = (file: ValidationCodeFile): AiValidationCodeFile => {
       if (file.content.length > limits.maxFileCharacters) {
         this.contextTooLarge('A selected file exceeds the configured AI validation size limit');
@@ -90,26 +96,31 @@ export class PrepareAiValidationContextService {
       redactionCount += sanitized.redactionCount;
 
       const isJavaModel = !isBmsOrDspf && /Model\.java$/i.test(file.path);
+      // The program logic (COBOL source, Java tasklet) is sent whole; a file is cut only when it is huge.
+      // A generated Model is mostly repeated setter overloads: those are left out (line numbers are kept) so
+      // the field declarations, PIC formats and getters fit instead of being cut off.
       const maxSnippetCharsPerFile = isBmsOrDspf
         ? limits.maxFileCharacters
         : isJavaModel
-          ? Math.min(limits.maxFileCharacters, 16_000)
-          : Math.min(limits.maxFileCharacters, 28_000);
-      const fullFileThresholdLines = isBmsOrDspf ? 2_000 : isJavaModel ? 250 : 600;
+          ? Math.min(limits.maxFileCharacters, JAVA_MODEL_MAX_SNIPPET_CHARS)
+          : Math.min(limits.maxFileCharacters, LOGIC_FILE_MAX_SNIPPET_CHARS);
+      const fullFileThresholdLines = isBmsOrDspf ? 2_000 : isJavaModel ? 0 : LOGIC_FILE_FULL_THRESHOLD_LINES;
 
       const minimized = this.effectiveMinimizer.minimizeFile(
         { path: file.path, content: sanitized.content },
         {
           maxSnippetCharsPerFile,
           fullFileThresholdLines,
+          ...(isJavaModel ? { omitJavaBoilerplate: true } : {}),
         },
       );
       if (minimized.wasMinimized) truncatedFileCount++;
-      totalLines += minimized.lineCount;
+      totalLines += minimized.relevantLineCount ?? minimized.lineCount;
       analyzedLines += minimized.analyzedLineCount;
       analyzedRangesCount += minimized.analyzedRangesCount;
       skippedRangesCount += minimized.skippedRangesCount;
 
+      wholeFiles.set(file.path, { path: file.path, content: sanitized.content, lineCount: minimized.lineCount });
       return {
         path: file.path,
         content: minimized.numberedSnippet,
@@ -139,6 +150,8 @@ export class PrepareAiValidationContextService {
         conversionJobId: context.conversionJobId,
         sourceFiles: preparedSourceFiles,
         targetFiles: preparedTargetFiles,
+        ruleSourceFiles: preparedSourceFiles.map((file) => wholeFiles.get(file.path) ?? file),
+        ruleTargetFiles: preparedTargetFiles.map((file) => wholeFiles.get(file.path) ?? file),
       },
       redactionCount,
       selectedFileCount,

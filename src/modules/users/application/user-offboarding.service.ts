@@ -39,6 +39,21 @@ function toObjectId(id: string): Types.ObjectId {
   return new Types.ObjectId(id);
 }
 
+/** Roles held by internal ALSM staff who may inherit a departing employee's projects. */
+const INTERNAL_SUCCESSOR_ROLES = new Set([
+  'ADMIN',
+  'PLATFORM_ADMIN',
+  'SYSTEM_ADMIN',
+  'TEAM_LEAD',
+  'STAFF',
+  'CONVERSION_STAFF',
+  'ENGINEER',
+  'INTERNAL_SUPPORT',
+  'INTERNAL_SALES',
+  'SALES_MANAGER',
+  'VP_OF_SALES',
+]);
+
 @Injectable()
 export class UserOffboardingService {
   constructor(
@@ -141,13 +156,20 @@ export class UserOffboardingService {
       candidateRolesMap.set(u.id, u.roles);
     }
 
-    const eligibleStaff: OffboardingEligibleSuccessor[] = allUsers.map((u) => ({
-      id: u.id,
-      fullName: u.fullName || u.email,
-      email: u.email,
-      roles: candidateRolesMap.get(u.id) || (u.isPlatformAdmin ? ['ADMIN'] : ['CONVERSION_STAFF']),
-      activeWorkload: workloadMap.get(u.id) || 0,
-    }));
+    // Only internal (FE_2) staff can inherit projects; customers and role-less accounts are excluded.
+    const eligibleStaff: OffboardingEligibleSuccessor[] = allUsers
+      .map((u) => ({
+        id: u.id,
+        fullName: u.fullName || u.email,
+        email: u.email,
+        roles: candidateRolesMap.get(u.id) ?? (u.isPlatformAdmin ? ['ADMIN'] : []),
+        activeWorkload: workloadMap.get(u.id) || 0,
+      }))
+      .filter((candidate) =>
+        candidate.roles.some((role) =>
+          INTERNAL_SUCCESSOR_ROLES.has(role.trim().toUpperCase().replace(/[\s-]+/g, '_')),
+        ),
+      );
 
     // Map assigned projects with role differentiation
     const mappedProjects: OffboardingAssignedProject[] = assignedProjects.map((p) => {

@@ -108,7 +108,7 @@ describe('ContractPaymentReminderJob', () => {
     expect(countDueDay).toBe(1);
     expect(notifications.createForUsers).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: 'Đến hạn thanh toán hôm nay · Initial payment',
+        title: 'Payment due today · Initial payment',
         eventKey: `contract-payment-reminder:${contractId.toHexString()}:1:0:2026-12-19`,
       }),
     );
@@ -137,7 +137,7 @@ describe('ContractPaymentReminderJob', () => {
     expect(notifications.createForEmails).toHaveBeenCalledWith(
       expect.objectContaining({
         recipientEmails: ['buyer@company.vn'],
-        title: 'Nhắc thanh toán (còn 7 ngày) · Milestone 1',
+        title: 'Payment reminder (7 day(s) left) · Milestone 1',
       }),
     );
 

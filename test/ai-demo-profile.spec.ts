@@ -57,3 +57,26 @@ describe('demo AI mode', () => {
     expect(refusal(() => profile({ ...prodReady, AI_PROVIDER_PRIVACY_APPROVED: false }, 'gemini', MODEL))).toEqual(denied);
   });
 });
+
+describe('configured model prices', () => {
+  const base = { AI_VALIDATION_ENABLED: true, AI_PROVIDER_PRIVACY_APPROVED: true, OPENAI_API_KEY: 'synthetic' };
+  const prices = 'claude-haiku-5-5:0.00672:0.0336, gpt-6.1-sol:0.048:0.24';
+
+  it('uses the configured price of each model for budget reservation', () => {
+    expect(profile({ ...base, AI_MODEL_PRICES: prices }, 'openai', 'gpt-6.1-sol')).toMatchObject({
+      inputMicroUsdPerMillion: 48_000, outputMicroUsdPerMillion: 240_000,
+    });
+    expect(profile({ ...base, AI_MODEL_PRICES: prices }, 'openai', 'claude-haiku-5-5')).toMatchObject({
+      inputMicroUsdPerMillion: 6_720, outputMicroUsdPerMillion: 33_600,
+    });
+  });
+
+  it('keeps the costly default for a model without a configured price or with a malformed entry', () => {
+    expect(profile({ ...base, AI_MODEL_PRICES: prices }, 'openai', 'other-model')).toMatchObject({
+      inputMicroUsdPerMillion: 300_000, outputMicroUsdPerMillion: 2_500_000,
+    });
+    expect(profile({ ...base, AI_MODEL_PRICES: 'other-model:abc:1' }, 'openai', 'other-model')).toMatchObject({
+      inputMicroUsdPerMillion: 300_000,
+    });
+  });
+});

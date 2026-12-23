@@ -24,7 +24,10 @@ export class BmsSanitizerService {
   // Regex nhận diện các mẫu nhạy cảm phổ biến trong dữ liệu ban đầu của màn hình
   private readonly CREDIT_CARD_REGEX = /\b(?:\d{4}[ -]?){3}\d{4}\b/g;
   private readonly EMAIL_REGEX = /[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/g;
-  private readonly PHONE_REGEX = /\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g;
+  // A phone number is written with separators (415-555-0199, (415) 555 0199) or an international plus. A bare run of
+  // ten digits is a numeric literal in code (the digit table 0123456789, a key, a mask) and is left alone.
+  private readonly PHONE_REGEX =
+    /(?<![\w.-])(?:\+\d{1,3}[-.\s]?)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?![\w-])|\+\d{10,14}(?!\d)/g;
   private readonly SSN_OR_ID_REGEX = /\b\d{3}-\d{2}-\d{4}\b/g;
 
   /**

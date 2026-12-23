@@ -33,10 +33,12 @@ describe('ExecuteAiValidationService', () => {
     findById: jest.fn(),
     markResultsPersisted: jest.fn(),
     claimProviderExecution: jest.fn(),
+    findReusableByContentHash: jest.fn(),
   };
   const validationFindings = {
     countByRun: jest.fn(),
     upsertManyForRun: jest.fn(),
+    listByRun: jest.fn(),
   };
   const bmsAiValidator = {
     validate: jest.fn(),
@@ -157,6 +159,7 @@ describe('ExecuteAiValidationService', () => {
     validationFindings.upsertManyForRun.mockResolvedValue(undefined);
     validationRuns.markResultsPersisted.mockResolvedValue(true);
     reconcileRun.execute.mockResolvedValue(1);
+    validationRuns.findReusableByContentHash.mockResolvedValue(null);
   });
 
   it('uses the existing run and persists deterministic application-owned fingerprints', async () => {
@@ -499,5 +502,91 @@ describe('ExecuteAiValidationService', () => {
         true,
       ),
     );
+  });
+
+  describe('content-hash cache', () => {
+    const earlier = {
+      ...run,
+      id: 'run-old',
+      conversionJobId: 'job-old',
+      status: ValidationRunStatus.COMPLETED,
+      resultProvider: 'openai',
+      resultModel: 'test-model',
+    };
+    const storedFinding = {
+      ...finding,
+      id: 'f-1',
+      organizationId: 'org-1',
+      projectId: 'project-1',
+      conversionJobId: 'job-old',
+      validationRunId: 'run-old',
+      status: ValidationFindingStatus.RESOLVED,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    it('stores the content hash and calls the AI when nothing identical was analysed before', async () => {
+      await service.execute(input);
+
+      expect(validator.validate).toHaveBeenCalledTimes(1);
+      expect(validationRuns.findReusableByContentHash).toHaveBeenCalledWith(
+        'org-1',
+        expect.stringMatching(/^[a-f0-9]{64}$/),
+        { provider: 'openai', model: 'test-model', promptVersion: 'semantic-cobol-java-v1' },
+      );
+      const persisted = validationRuns.markResultsPersisted.mock.calls[0][3];
+      expect(persisted.contentHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(persisted.reusedFromRunId).toBeUndefined();
+    });
+
+    it('copies findings from an identical earlier run without calling the AI or the provider quota', async () => {
+      validationRuns.findReusableByContentHash.mockResolvedValue(earlier);
+      validationFindings.listByRun.mockResolvedValue([storedFinding]);
+
+      await expect(service.execute(input)).resolves.toEqual({ validationRunId: 'run-1', findingCount: 1 });
+
+      expect(validator.validate).not.toHaveBeenCalled();
+      expect(validationRuns.claimProviderExecution).not.toHaveBeenCalled();
+      expect(validationFindings.upsertManyForRun).toHaveBeenCalledWith([
+        expect.objectContaining({
+          validationRunId: 'run-1',
+          conversionJobId: 'job-1',
+          title: 'Branch differs',
+          // a copied finding starts unreviewed: the earlier reviewer's decision is not inherited
+          status: ValidationFindingStatus.PENDING,
+        }),
+      ]);
+      expect(validationRuns.markResultsPersisted.mock.calls[0][3]).toEqual(
+        expect.objectContaining({ reusedFromRunId: 'run-old', contentHash: expect.any(String) }),
+      );
+    });
+
+    it('does not depend on the conversion job id, only on the content sent', async () => {
+      await service.execute(input);
+      const first = validationRuns.findReusableByContentHash.mock.calls[0][1];
+
+      prepareContext.execute.mockReturnValue({
+        ...prepared,
+        input: { ...prepared.input, conversionJobId: 'another-job' },
+      });
+      await service.execute(input);
+      expect(validationRuns.findReusableByContentHash.mock.calls[1][1]).toBe(first);
+
+      prepareContext.execute.mockReturnValue({
+        ...prepared,
+        input: {
+          ...prepared.input,
+          targetFiles: [{ path: 'Program.java', content: '1 | class Program { int x; }', lineCount: 1 }],
+        },
+      });
+      await service.execute(input);
+      expect(validationRuns.findReusableByContentHash.mock.calls[2][1]).not.toBe(first);
+    });
+
+    it('falls back to the AI when the cache lookup fails', async () => {
+      validationRuns.findReusableByContentHash.mockRejectedValue(new Error('mongo down'));
+      await expect(service.execute(input)).resolves.toEqual({ validationRunId: 'run-1', findingCount: 1 });
+      expect(validator.validate).toHaveBeenCalledTimes(1);
+    });
   });
 });
