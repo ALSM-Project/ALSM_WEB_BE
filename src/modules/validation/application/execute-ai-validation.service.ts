@@ -12,12 +12,14 @@ import { randomUUID } from 'node:crypto';
 import { AiValidationRuntimeGuard } from './ai-validation-runtime.guard';
 import { BuildValidationContextService } from './build-validation-context.service';
 import { PrepareAiValidationContextService } from './prepare-ai-validation-context.service';
+import { aiPromptRevision } from '../infrastructure/ai-validation-prompt-revision';
 import { ReconcileValidationRunService } from './reconcile-validation-run.service';
 import { AiValidatorError } from '../domain/ai-validator.error';
 import {
   AI_VALIDATOR,
   BMS_AI_VALIDATOR,
   AiValidationFindingDraft,
+  AiValidationInput,
   AiValidationResult,
   AiValidatorPort,
 } from '../domain/ai-validator.port';
@@ -152,26 +154,34 @@ export class ExecuteAiValidationService {
         context.conversionType === ConversionType.BMS_DSPF_TO_REACT
           ? this.bmsAiValidator
           : this.aiValidator;
+      // Content-hash cache: the same files, provider, model and prompt give the same answer, so a program whose
+      // COBOL and Java did not change since a previous conversion reuses that run's findings without an AI call.
+      const contentHash = this.contentHash(prepared.input, context.conversionType, metadata);
+      const reusable = await this.findReusableRun(run, contentHash, metadata);
       let result: AiValidationResult;
-      if (this.gateway) {
-        result = await this.gateway.executeValidation({
-          validator,
-          prepared,
-          organizationId: context.organizationId,
-          organization: liveOrg,
-          projectId: context.projectId,
-          conversionJobId: context.conversionJobId,
-          validationRunId: run.id,
-          actorUserId: run.requestedBy,
-          conversionType: context.conversionType,
-          beforeProviderCall: () => this.claimProviderExecution(run, true),
-          authorizeProviderCall: async () => {
-            await this.aiAccess?.require(run.requestedBy, run.organizationId, run.projectId, false);
-          },
-        });
+      if (reusable) {
+        result = await this.reuseFindings(reusable, metadata);
       } else {
-        await this.claimProviderExecution(run);
-        result = await validator.validate(prepared.input);
+        if (this.gateway) {
+          result = await this.gateway.executeValidation({
+            validator,
+            prepared,
+            organizationId: context.organizationId,
+            organization: liveOrg,
+            projectId: context.projectId,
+            conversionJobId: context.conversionJobId,
+            validationRunId: run.id,
+            actorUserId: run.requestedBy,
+            conversionType: context.conversionType,
+            beforeProviderCall: () => this.claimProviderExecution(run, true),
+            authorizeProviderCall: async () => {
+              await this.aiAccess?.require(run.requestedBy, run.organizationId, run.projectId, false);
+            },
+          });
+        } else {
+          await this.claimProviderExecution(run);
+          result = await validator.validate(prepared.input);
+        }
       }
       const execution = result.execution ?? {
         outcome: ValidationExecutionOutcome.AI_COMPLETED,
@@ -183,6 +193,7 @@ export class ExecuteAiValidationService {
         resultProvider: execution.provider,
         resultModel: execution.model,
         providerFailureCode: execution.providerFailureCode,
+        providerFailureDetail: execution.providerFailureDetail,
         modelVersion: result[AI_RESPONSE_METADATA]?.modelVersion,
       };
 
@@ -208,6 +219,8 @@ export class ExecuteAiValidationService {
           ...(prepared.analyzedRangesCount !== undefined ? { analyzedRangesCount: prepared.analyzedRangesCount } : {}),
           ...(prepared.skippedRangesCount !== undefined ? { skippedRangesCount: prepared.skippedRangesCount } : {}),
           resultsPersistedAt,
+          contentHash,
+          ...(reusable ? { reusedFromRunId: reusable.id } : {}),
           ...resultMetadata,
         },
       );
@@ -265,6 +278,65 @@ export class ExecuteAiValidationService {
       if (error instanceof AiRateLimitExceededError) throw error;
       throw this.toExecutionError(error);
     }
+  }
+
+  private contentHash(
+    input: { sourceFiles: AiValidationInput['sourceFiles']; targetFiles: AiValidationInput['targetFiles'] },
+    conversionType: ConversionType,
+    metadata: { provider: string; model: string; promptVersion: string },
+  ): string {
+    const files = (list: AiValidationInput['sourceFiles']) =>
+      [...list]
+        .sort((x, y) => x.path.localeCompare(y.path))
+        .map((file) => [file.path, file.lineCount, createHash('sha256').update(file.content).digest('hex')]);
+    return createHash('sha256')
+      .update(JSON.stringify([
+        'content-v1', conversionType, metadata.provider, metadata.model, metadata.promptVersion,
+        aiPromptRevision(conversionType),
+        files(input.sourceFiles), files(input.targetFiles),
+      ]))
+      .digest('hex');
+  }
+
+  private async findReusableRun(
+    run: ValidationRunRecord,
+    contentHash: string,
+    metadata: { provider: string; model: string; promptVersion: string },
+  ): Promise<ValidationRunRecord | null> {
+    if (!this.validationRuns.findReusableByContentHash) return null;
+    try {
+      const found = await this.validationRuns.findReusableByContentHash(run.organizationId, contentHash, metadata);
+      return found && found.id !== run.id ? found : null;
+    } catch {
+      return null; // a cache lookup problem must never block validation
+    }
+  }
+
+  private async reuseFindings(
+    source: ValidationRunRecord,
+    metadata: { provider: string; model: string },
+  ): Promise<AiValidationResult> {
+    const stored = await this.validationFindings.listByRun(source.id, source.projectId, source.organizationId);
+    return {
+      findings: stored.map((finding) => ({
+        category: finding.category,
+        severity: finding.severity,
+        title: finding.title,
+        ...(finding.fieldName ? { fieldName: finding.fieldName } : {}),
+        explanation: finding.explanation,
+        ...(finding.expectedBehavior ? { expectedBehavior: finding.expectedBehavior } : {}),
+        ...(finding.actualBehavior ? { actualBehavior: finding.actualBehavior } : {}),
+        ...(finding.suggestion ? { suggestion: finding.suggestion } : {}),
+        ...(finding.sourceLocation ? { sourceLocation: finding.sourceLocation } : {}),
+        ...(finding.targetLocation ? { targetLocation: finding.targetLocation } : {}),
+        ...(finding.confidence !== undefined ? { confidence: finding.confidence } : {}),
+      })),
+      execution: {
+        outcome: ValidationExecutionOutcome.AI_COMPLETED,
+        provider: source.resultProvider ?? metadata.provider,
+        model: source.resultModel ?? metadata.model,
+      },
+    };
   }
 
   private async claimProviderExecution(run: ValidationRunRecord, allowRelease = false): Promise<(() => Promise<boolean>) | undefined> {

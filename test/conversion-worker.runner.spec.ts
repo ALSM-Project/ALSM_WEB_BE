@@ -89,6 +89,26 @@ describe('ConversionWorkerRunner', () => {
     },
   );
 
+  it('accepts a batch of 25 programs but rejects one over the batch limit', async () => {
+    const id = (n: number) => n.toString(16).padStart(24, '0');
+    const batch = (count: number) => ({
+      deliveries: Array.from({ length: count }, (_, n) => ({ conversionJobId: id(n + 1) })),
+    });
+    const worker = runner();
+    worker.start();
+    jobs.markProcessing.mockResolvedValue(null);
+    jobs.findByIdAnyOrganization.mockResolvedValue(null);
+    await expect(capturedProcessor!({ id: 'b', data: batch(51) })).rejects.toThrow(
+      'Invalid conversion queue payload',
+    );
+    // 25 is a valid delivery: it gets as far as looking the jobs up instead of failing validation.
+    await capturedProcessor!({ id: 'b', data: batch(25) }).catch((error: Error) => {
+      expect(error.message).not.toBe('Invalid conversion queue payload');
+    });
+    expect(jobs.markProcessing).toHaveBeenCalled();
+    await worker.onModuleDestroy();
+  });
+
   it('rejects malformed IDs and missing records without executing the engine', async () => {
     const worker = runner();
     worker.start();

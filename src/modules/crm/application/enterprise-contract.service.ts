@@ -401,7 +401,18 @@ export class EnterpriseContractService {
         customer: 1,
         'signingProcess.customerSigningStatus': 1,
         'signingProcess.providerSigningStatus': 1,
-        'signingProcess.customerSigner': 1,
+        // Text fields only: customerSigner also embeds the base64 signature image (~40 KB per signed
+        // contract), which made the 100-row list read several MB from MongoDB.
+        'signingProcess.customerSigner.name': 1,
+        'signingProcess.customerSigner.title': 1,
+        'signingProcess.customerSigner.email': 1,
+        'signingProcess.customerSigner.authenticatedUserId': 1,
+        'signingProcess.customerSigner.authenticatedEmail': 1,
+        'signingProcess.customerSigner.signedAt': 1,
+        'signingProcess.customerSigner.signatureHash': 1,
+        'signingProcess.customerSigner.ipAddress': 1,
+        'signingProcess.customerSigner.certificateReference': 1,
+        'signingProcess.customerSigner.authMethod': 1,
         createdAt: 1,
         updatedAt: 1,
       },
@@ -641,6 +652,11 @@ export class EnterpriseContractService {
             'signingProcess.alsmSigner.signatureImage': 0,
             'signingProcess.alsmSigner.companySealUrl': 0,
             'signingProcess.alsmSigner.officialSealImage': 0,
+            // Customer-side signature images are another ~80 KB per signed contract; they are
+            // only needed for the document preview, which requests includeMedia=true.
+            'signingProcess.customerSignatureImage': 0,
+            'signingProcess.customerSigner.signatureImageUrl': 0,
+            'signingProcess.customerSigner.signatureImage': 0,
           }
         : undefined;
 
@@ -651,7 +667,7 @@ export class EnterpriseContractService {
 
     // Access control check for non-platform admin
     if (user && !(await this.hasContractAccess(doc, user))) {
-      throw new ForbiddenException('Bạn không có quyền truy cập thông tin hợp đồng này.');
+      throw new ForbiddenException('You do not have permission to access this contract.');
     }
 
     let invoice = await this.invoicesCol.findOne({
@@ -1710,7 +1726,7 @@ export class EnterpriseContractService {
     expiresInSeconds: number;
   }> {
     if (!actor?.userId) {
-      throw new ForbiddenException('Yêu cầu xác thực danh tính người ký hợp đồng.');
+      throw new ForbiddenException('Contract signer identity must be authenticated.');
     }
     if (!Types.ObjectId.isValid(contractId)) {
       throw new NotFoundException('Contract not found.');
@@ -1737,17 +1753,17 @@ export class EnterpriseContractService {
 
     const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
     if (!ownsContract) {
-      throw new ForbiddenException('Bạn không có quyền ký hợp đồng này.');
+      throw new ForbiddenException('You do not have permission to sign this contract.');
     }
     if (contract.signingProcess?.customerSigningStatus === 'SIGNED') {
-      throw new BadRequestException('Hợp đồng này đã được khách hàng ký trước đó.');
+      throw new BadRequestException('This contract has already been signed by the customer.');
     }
 
     const validation = EnterpriseContractValidator.validate(contract);
     if (!validation.canIssueOfficialContract) {
       throw new BadRequestException({
         code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
-        message: 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
+        message: 'The contract does not yet contain valid legal information for the customer or its representative to sign officially.',
         errors: validation.errors,
       });
     }
@@ -1818,7 +1834,7 @@ export class EnterpriseContractService {
     if (!targetEmail || !this.mailService) {
       throw new ServiceUnavailableException({
         code: 'CONTRACT_OTP_DELIVERY_UNAVAILABLE',
-        message: 'Hệ thống chưa cấu hình cổng SMS hoặc email để gửi mã OTP xác thực ký.',
+        message: 'No SMS or email gateway is configured to deliver the signing OTP.',
       });
     }
 
@@ -1866,7 +1882,7 @@ export class EnterpriseContractService {
         customerName:
           contract.customer?.representativeName ||
           contract.customer?.companyName ||
-          'Quý khách hàng',
+          'Valued Customer',
         contractNumber: contract.contractNumber,
         code,
         expiresMinutes: 5,
@@ -1881,7 +1897,7 @@ export class EnterpriseContractService {
       );
       throw new ServiceUnavailableException({
         code: 'CONTRACT_OTP_DELIVERY_FAILED',
-        message: mailErr?.message || 'Không thể gửi mã OTP xác nhận ký hợp đồng.',
+        message: mailErr?.message || 'Unable to send the contract signing OTP.',
       });
     }
 
@@ -1908,7 +1924,7 @@ export class EnterpriseContractService {
     },
   ) {
     if (!actor || (!actor.userId && !actor.email)) {
-      throw new ForbiddenException('Yêu cầu xác thực danh tính người ký hợp đồng.');
+      throw new ForbiddenException('Contract signer identity must be authenticated.');
     }
 
     if (!Types.ObjectId.isValid(contractId)) {
@@ -1938,12 +1954,12 @@ export class EnterpriseContractService {
 
     if (isAlsm) {
       if (!this.isInternalProviderActor(actor)) {
-        throw new ForbiddenException('Bạn không có quyền ký hợp đồng với vai trò đại diện ALSM.');
+        throw new ForbiddenException('You do not have permission to sign this contract as an ALSM representative.');
       }
     } else {
       const ownsContract = await this.hasCustomerContractOwnership(contract, actor);
       if (!ownsContract) {
-        throw new ForbiddenException('Bạn không có quyền ký hợp đồng này.');
+        throw new ForbiddenException('You do not have permission to sign this contract.');
       }
       if (!this.isVisibleToCustomer(contract, actor)) {
         throw new BadRequestException('This contract has not been sent to you for signature yet.');
@@ -2018,7 +2034,7 @@ export class EnterpriseContractService {
     // Statutory Legal Data Validation before allowing electronic signature
     this.assertContractLegalReadiness(
       contract,
-      'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện để ký chính thức.',
+      'The contract does not yet contain valid legal information for the customer or its representative to sign officially.',
     );
 
     const now = new Date();
@@ -2039,19 +2055,19 @@ export class EnterpriseContractService {
         if (!/^\d{6}$/.test(otpCode)) {
           throw new BadRequestException({
             code: 'CONTRACT_OTP_REQUIRED',
-            message: 'Vui lòng nhập đủ mã OTP 6 chữ số để xác nhận ký hợp đồng.',
+            message: 'Please enter the full 6-digit OTP to confirm contract signing.',
           });
         }
         if (!activeChallenge) {
           throw new BadRequestException({
             code: 'CONTRACT_OTP_NOT_FOUND',
-            message: 'Mã OTP không tồn tại hoặc đã được sử dụng. Vui lòng yêu cầu gửi lại mã OTP.',
+            message: 'The OTP does not exist or has already been used. Please request a new OTP.',
           });
         }
         if (new Date(activeChallenge.expiresAt).getTime() <= now.getTime()) {
           throw new BadRequestException({
             code: 'CONTRACT_OTP_EXPIRED',
-            message: 'Mã OTP đã hết hạn (quá 5 phút). Vui lòng yêu cầu gửi lại mã OTP mới.',
+            message: 'The OTP has expired (after 5 minutes). Please request a new OTP.',
           });
         }
 
@@ -2059,7 +2075,7 @@ export class EnterpriseContractService {
           if (!this.phoneVerification) {
             throw new ServiceUnavailableException({
               code: 'SMS_PROVIDER_NOT_CONFIGURED',
-              message: 'Dịch vụ xác minh OTP qua SMS hiện chưa sẵn sàng.',
+              message: 'SMS OTP verification is currently unavailable.',
             });
           }
           await this.phoneVerification.verifyOtp(actor.userId, activeChallenge.target, otpCode);
@@ -2072,7 +2088,7 @@ export class EnterpriseContractService {
           if ((activeChallenge.failedAttempts ?? 0) >= 5) {
             throw new BadRequestException({
               code: 'CONTRACT_OTP_LOCKED',
-              message: 'Bạn đã nhập sai OTP quá 5 lần. Vui lòng yêu cầu gửi lại mã OTP mới.',
+              message: 'You entered an incorrect OTP more than 5 times. Please request a new OTP.',
             });
           }
           const matched = await bcrypt.compare(otpCode, activeChallenge.codeHash);
@@ -2083,7 +2099,7 @@ export class EnterpriseContractService {
             );
             throw new BadRequestException({
               code: 'CONTRACT_OTP_INVALID',
-              message: 'Mã OTP không chính xác. Vui lòng kiểm tra lại.',
+              message: 'The OTP is incorrect. Please check and try again.',
             });
           }
           const consumed = await otpsCol.updateOne(
@@ -2093,7 +2109,7 @@ export class EnterpriseContractService {
           if (!consumed.modifiedCount) {
             throw new BadRequestException({
               code: 'CONTRACT_OTP_ALREADY_USED',
-              message: 'Mã OTP đã được sử dụng. Vui lòng yêu cầu mã mới.',
+              message: 'The OTP has already been used. Please request a new one.',
             });
           }
           otpVerifiedChannel = 'EMAIL';
@@ -2333,7 +2349,7 @@ export class EnterpriseContractService {
             this.mailService
               .sendContractSignedNotification({
                 to: signerRecord.email,
-                customerName: signerRecord.name || 'Quý khách hàng',
+                customerName: signerRecord.name || 'Valued Customer',
                 contractNumber: contract.contractNumber,
                 totalValueVnd: total,
                 invoiceNumber,
@@ -2559,7 +2575,7 @@ export class EnterpriseContractService {
       this.mailService
         .sendWeb3ActivationNotification({
           to: customerEmail,
-          companyName: contract.customer?.companyName || contract.organizationName || 'Doanh nghiệp',
+          companyName: contract.customer?.companyName || contract.organizationName || 'Enterprise',
           contractNumber: contract.contractNumber,
           serviceMode: contract.serviceMode,
           screensQuota,
@@ -2710,9 +2726,9 @@ export class EnterpriseContractService {
         interactions: {
           id: randomUUID(),
           type: 'EMAIL',
-          summary: `Hợp đồng ${contract.contractNumber} đã ký trên Web 3 — Pipeline tự động cập nhật Closed Won`,
+          summary: `Contract ${contract.contractNumber} signed on Web 3 — pipeline automatically updated to Closed Won`,
           notes: `Khách hàng hoàn tất ký số điện tử trên Web 3 (${actorNameOrEmail}). Pipeline CRM tự động chuyển sang Closed Won và kích hoạt tài khoản khách hàng.`,
-          performedBy: actorNameOrEmail || 'Hệ thống E-Sign Web 3',
+          performedBy: actorNameOrEmail || 'Web 3 E-Sign System',
           createdAt: now,
           timestamp: now,
         },
@@ -2829,11 +2845,11 @@ export class EnterpriseContractService {
     }
 
     if (!contract && !invoice) {
-      throw new NotFoundException('Hợp đồng hoặc hóa đơn không tồn tại.');
+      throw new NotFoundException('Contract or invoice not found.');
     }
 
     if (!(await this.hasContractAccess(contract, user, invoice))) {
-      throw new ForbiddenException('Bạn không có quyền truy cập hóa đơn của hợp đồng này.');
+      throw new ForbiddenException('You do not have permission to access invoices for this contract.');
     }
 
     if (contract?.billingTerms) {
@@ -3009,7 +3025,7 @@ export class EnterpriseContractService {
   ) {
     const resolvedActor = actorContext ?? (actorUserId || userEmail ? { userId: actorUserId, email: userEmail } : undefined);
     if (!resolvedActor || (!resolvedActor.userId && !resolvedActor.email)) {
-      throw new ForbiddenException('Yêu cầu xác thực người gửi xác nhận thanh toán.');
+      throw new ForbiddenException('The sender of the payment confirmation must be authenticated.');
     }
     const query: any = {};
     if (Types.ObjectId.isValid(contractId)) {
@@ -3074,7 +3090,7 @@ export class EnterpriseContractService {
     }
 
     if (!(await this.hasContractAccess(contract, resolvedActor))) {
-      throw new ForbiddenException('Bạn không có quyền gửi xác nhận thanh toán cho hợp đồng này.');
+      throw new ForbiddenException('You do not have permission to submit a payment confirmation for this contract.');
     }
 
     if (contract.billingTerms) throw new BadRequestException('Scheduled payments are confirmed from reconciled bank transactions.');
@@ -3155,7 +3171,7 @@ export class EnterpriseContractService {
     actor?: { userId?: string; email?: string; isPlatformAdmin?: boolean; roles?: string[] },
   ) {
     if (!this.isInternalProviderActor(actor ?? { userId: adminUserId })) {
-      throw new ForbiddenException('Chỉ quản trị viên hoặc nhân sự nội bộ mới có quyền xác nhận thanh toán hợp đồng.');
+      throw new ForbiddenException('Only administrators or internal staff may confirm contract payments.');
     }
     await this.requirePaymentConfirmationPermission(adminUserId);
     return this.confirmIssuedInvoicePayment(contractId, dto, adminUserId);
@@ -4286,11 +4302,11 @@ export class EnterpriseContractService {
   // ─────────────────────────────────────────────────────────────────────────────
   private assertContractLegalReadiness(
     contract: any,
-    customMessage = 'Hợp đồng chưa đủ thông tin pháp lý hợp lệ của khách hàng hoặc người đại diện.',
+    customMessage = 'The contract does not yet contain valid legal information for the customer or its representative.',
   ): void {
     const validation = EnterpriseContractValidator.validate(contract);
     if (!validation.canIssueOfficialContract) {
-      const firstError = validation.errors[0]?.messageVi;
+      const firstError = validation.errors[0]?.messageEn;
       throw new BadRequestException({
         code: 'CONTRACT_LEGAL_INFO_INCOMPLETE',
         message: firstError ? `${customMessage} (${firstError})` : customMessage,

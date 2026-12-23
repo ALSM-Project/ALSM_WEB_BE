@@ -44,7 +44,6 @@ describe('COBOL AI Validation Defect Fixtures & Project Summary', () => {
     const titles = res.findings.map((f) => f.title);
     expect(titles.some((t) => t.includes('[CONVERSION_INTEGRITY]'))).toBe(true);
     expect(titles.some((t) => t.includes('[CONTROL_FLOW_MISMATCH]'))).toBe(true);
-    expect(titles.some((t) => t.includes('[NUMERIC_SEMANTICS]'))).toBe(true);
     expect(titles.some((t) => t.includes('[MISSING_CALL]'))).toBe(true);
     expect(res.findings.some((f) => f.category === 'DATA_TYPE_MISMATCH')).toBe(true);
   });

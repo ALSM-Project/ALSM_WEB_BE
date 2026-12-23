@@ -3,6 +3,7 @@ import { CobolAiValidatorAdapter } from '../src/modules/validation/infrastructur
 import { CobolRuleValidationService } from '../src/modules/validation/application/cobol-rule-validation.service';
 import { ValidationFindingCategory, ValidationFindingSeverity } from '../src/modules/validation/domain/validation-finding.types';
 import { ValidationExecutionOutcome } from '../src/modules/validation/domain/validation-execution-metadata';
+import { AiValidatorError } from '../src/modules/validation/domain/ai-validator.error';
 import { GeminiAiValidatorAdapter } from '../src/modules/validation/infrastructure/gemini-ai-validator.adapter';
 
 describe('CobolAiValidatorAdapter (COBOL Hybrid Adapter)', () => {
@@ -126,5 +127,29 @@ public class AccountProcess {
     expect(
       result.findings.some((f) => f.category === ValidationFindingCategory.DATA_TYPE_MISMATCH),
     ).toBe(true);
+  });
+  it('keeps the value-free reason on the run when the provider response is unusable', async () => {
+    mockConfig['AI_VALIDATION_ENABLED'] = 'true';
+    mockConfig['AI_PROVIDER'] = 'gemini';
+    mockGeminiAdapter.validate.mockRejectedValue(
+      new AiValidatorError(
+        'AI_PROVIDER_RESPONSE_INVALID',
+        'AI provider returned an invalid validation response',
+        undefined,
+        'findings.0.severity: any.only',
+      ),
+    );
+
+    const result = await adapter.validate({
+      conversionJobId: 'job-cob-124',
+      sourceFiles: [{ path: 'CBACT01C.cbl', content: cobolContent, lineCount: 10 }],
+      targetFiles: [{ path: 'AccountProcess.java', content: javaContent, lineCount: 5 }],
+    });
+
+    expect(result.execution).toMatchObject({
+      outcome: ValidationExecutionOutcome.HEURISTIC_FALLBACK,
+      providerFailureCode: 'AI_PROVIDER_RESPONSE_INVALID',
+      providerFailureDetail: 'findings.0.severity: any.only',
+    });
   });
 });

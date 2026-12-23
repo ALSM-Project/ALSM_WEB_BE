@@ -1,4 +1,4 @@
-import { Controller, Delete, Get, Headers, Param, UseGuards } from '@nestjs/common';
+import { BadRequestException, Controller, Delete, Get, Headers, Param, Query, UseGuards } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiHeader,
@@ -36,8 +36,16 @@ export class ScreensController {
     @CurrentUser() user: AuthenticatedUser,
     @Headers('x-organization-id') organizationId: string | undefined,
     @Param('projectId') projectId: string,
+    @Query('updatedAfter') updatedAfter?: string,
   ) {
-    return this.screens.list(user.userId, organizationId, projectId);
+    const since = updatedAfter ? new Date(updatedAfter) : undefined;
+    if (since && Number.isNaN(since.getTime())) {
+      throw new BadRequestException({
+        code: 'INVALID_UPDATED_AFTER',
+        message: 'updatedAfter must be an ISO 8601 date',
+      });
+    }
+    return this.screens.list(user.userId, organizationId, projectId, since);
   }
 
   @Get('screens/:id')

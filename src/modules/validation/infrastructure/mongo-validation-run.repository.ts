@@ -84,6 +84,29 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
     return documents.map((document) => this.map(document));
   }
 
+  async findReusableByContentHash(
+    organizationId: string,
+    contentHash: string,
+    match: { provider: string; model: string; promptVersion: string },
+  ): Promise<ValidationRunRecord | null> {
+    const document = await this.model
+      .findOne({
+        organizationId,
+        contentHash,
+        status: ValidationRunStatus.COMPLETED,
+        aiValidationEnabled: true,
+        executionOutcome: 'AI_COMPLETED',
+        provider: match.provider,
+        model: match.model,
+        promptVersion: match.promptVersion,
+        resultsPersistedAt: { $exists: true },
+        reusedFromRunId: { $exists: false },
+      })
+      .sort({ createdAt: -1 })
+      .exec();
+    return document ? this.map(document) : null;
+  }
+
   async listByProject(
     projectId: string,
     organizationId: string,
@@ -234,6 +257,8 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             inputCharacterCount: input.inputCharacterCount,
             ...(input.truncatedFileCount ? { truncatedFileCount: input.truncatedFileCount } : {}),
             resultsPersistedAt: input.resultsPersistedAt,
+            ...(input.contentHash ? { contentHash: input.contentHash } : {}),
+            ...(input.reusedFromRunId ? { reusedFromRunId: input.reusedFromRunId } : {}),
             ...(input.coverageRatio !== undefined ? { coverageRatio: input.coverageRatio } : {}),
             ...(input.analyzedRangesCount !== undefined ? { analyzedRangesCount: input.analyzedRangesCount } : {}),
             ...(input.skippedRangesCount !== undefined ? { skippedRangesCount: input.skippedRangesCount } : {}),
@@ -242,6 +267,7 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
             resultModel: input.resultModel,
             modelVersion: input.modelVersion,
             providerFailureCode: input.providerFailureCode,
+            providerFailureDetail: input.providerFailureDetail,
           },
         },
       )
@@ -346,11 +372,14 @@ export class MongoValidationRunRepository implements ValidationRunRepository {
       provider: document.provider,
       model: document.model,
       promptVersion: document.promptVersion,
+      contentHash: document.contentHash,
+      reusedFromRunId: document.reusedFromRunId,
       executionOutcome: document.executionOutcome,
       resultProvider: document.resultProvider,
       resultModel: document.resultModel,
       modelVersion: document.modelVersion,
       providerFailureCode: document.providerFailureCode,
+      providerFailureDetail: document.providerFailureDetail,
       redactionCount: document.redactionCount,
       selectedFileCount: document.selectedFileCount,
       inputCharacterCount: document.inputCharacterCount,

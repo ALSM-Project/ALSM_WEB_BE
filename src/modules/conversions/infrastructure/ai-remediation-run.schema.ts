@@ -73,6 +73,15 @@ export class AiRemediationRun {
   @Prop()
   errorMessage?: string;
 
+  @Prop()
+  attempts?: number;
+
+  @Prop()
+  approvedBy?: string;
+
+  @Prop()
+  approvedAt?: Date;
+
   @Prop({ type: MongooseSchema.Types.Mixed })
   timingsMs?: Record<string, number>;
 

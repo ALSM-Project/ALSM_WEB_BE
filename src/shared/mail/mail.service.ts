@@ -1,10 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 
 @Injectable()
-export class MailService {
+export class MailService implements OnModuleInit {
   private readonly logger = new Logger(MailService.name);
   private transporter: Transporter | null = null;
   private readonly fromAddress: string;
@@ -35,6 +35,11 @@ export class MailService {
         port,
         secure,
         auth: user ? { user, pass } : undefined,
+        // Reuse authenticated SMTP connections: a fresh TCP + TLS + AUTH handshake per message
+        // is what made OTP delivery take several seconds.
+        pool: true,
+        maxConnections: 3,
+        maxMessages: 100,
         connectionTimeout: 10_000,
         greetingTimeout: 10_000,
         socketTimeout: 15_000,
@@ -46,6 +51,16 @@ export class MailService {
   }
 
   /** Notify a staff member when a project ownership / assignment is transferred to them (UC-84). */
+  /** Opens the first pooled connection at startup so the first OTP email does not pay the handshake. */
+  onModuleInit(): void {
+    if (!this.transporter || typeof this.transporter.verify !== 'function') return;
+    void Promise.resolve(this.transporter.verify()).then(
+      () => this.logger.log('SMTP connection pool warmed up'),
+      (err: unknown) =>
+        this.logger.warn(`SMTP warm-up failed: ${err instanceof Error ? err.message : 'unknown error'}`),
+    );
+  }
+
   async sendProjectOwnershipTransferNotification(params: {
     to: string;
     assigneeName: string;
@@ -736,34 +751,34 @@ export class MailService {
 
     const dueLabel =
       params.daysUntilDue === 0
-        ? 'Đến hạn thanh toán hôm nay'
-        : `Còn ${params.daysUntilDue} ngày đến hạn thanh toán`;
+        ? 'Payment due today'
+        : `${params.daysUntilDue} day(s) until payment is due`;
 
-    const subject = `[ALSM] Nhắc thanh toán (${dueLabel}) · ${params.contractNumber}`;
+    const subject = `[ALSM] Payment reminder (${dueLabel}) · ${params.contractNumber}`;
     const formattedAmount = `${Math.round(params.amountVnd).toLocaleString('vi-VN')} VND`;
     const html = `<!DOCTYPE html>
 <html>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;background:#F0F4F8;color:#091E42;">
   <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #D9E2EC;overflow:hidden;">
     <div style="background:#244A70;padding:24px 28px;color:#fff;">
-      <h2 style="margin:0;font-size:18px;font-weight:700;">Thông Báo Nhắc Thanh Toán Hợp Đồng</h2>
-      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Hợp đồng ${esc(params.contractNumber)}</p>
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Contract Payment Reminder</h2>
+      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Contract ${esc(params.contractNumber)}</p>
     </div>
     <div style="padding:28px;">
-      <p style="margin:0 0 14px;font-size:14px;">Kính gửi <strong>${esc(params.customerName)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:14px;">Dear <strong>${esc(params.customerName)}</strong>,</p>
       <p style="margin:0 0 18px;font-size:14px;line-height:1.6;">
-        Hệ thống ALSM xin nhắc lịch thanh toán cho đợt <strong>${esc(params.stageName)}</strong> thuộc hợp đồng <strong>${esc(params.contractNumber)}</strong>:
+        ALSM would like to remind you of the payment schedule for installment <strong>${esc(params.stageName)}</strong> under contract <strong>${esc(params.contractNumber)}</strong>:
       </p>
       <div style="background:#F7F9FC;border:1px solid #E2E8F0;border-radius:8px;padding:16px;margin-bottom:20px;">
         <table width="100%" style="font-size:13px;line-height:1.8;">
-          <tr><td style="color:#6B778C;width:40%;">Đợt thanh toán:</td><td style="font-weight:700;">${esc(params.stageName)}</td></tr>
-          <tr><td style="color:#6B778C;">Số tiền:</td><td style="font-weight:700;color:#00875A;">${formattedAmount}</td></tr>
-          <tr><td style="color:#6B778C;">Ngày đến hạn:</td><td style="font-weight:700;">${esc(params.dueDate)} (${esc(dueLabel)})</td></tr>
+          <tr><td style="color:#6B778C;width:40%;">Installment:</td><td style="font-weight:700;">${esc(params.stageName)}</td></tr>
+          <tr><td style="color:#6B778C;">Amount:</td><td style="font-weight:700;color:#00875A;">${formattedAmount}</td></tr>
+          <tr><td style="color:#6B778C;">Due date:</td><td style="font-weight:700;">${esc(params.dueDate)} (${esc(dueLabel)})</td></tr>
         </table>
       </div>
       <div style="text-align:center;margin:24px 0;">
         <a href="${esc(params.contractUrl)}" style="display:inline-block;background:#244A70;color:#fff;font-size:14px;font-weight:700;text-decoration:none;padding:11px 26px;border-radius:8px;">
-          Xem &amp; Thanh Toán Hợp Đồng
+          View &amp; Pay Contract
         </a>
       </div>
     </div>
@@ -797,23 +812,23 @@ export class MailService {
         .replace(/'/g, '&#39;');
 
     const expires = params.expiresMinutes ?? 5;
-    const subject = `[ALSM] Mã OTP xác nhận ký hợp đồng ${params.contractNumber}`;
+    const subject = `[ALSM] OTP to confirm signing of contract ${params.contractNumber}`;
     const html = `<!DOCTYPE html>
 <html>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;background:#F0F4F8;color:#091E42;">
   <div style="max-width:560px;margin:0 auto;background:#fff;border-radius:12px;border:1px solid #D9E2EC;overflow:hidden;">
     <div style="background:#244A70;padding:22px 28px;color:#fff;">
-      <h2 style="margin:0;font-size:18px;font-weight:700;">Xác Thực Ký Hợp Đồng Điện Tử</h2>
-      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Hợp đồng ${esc(params.contractNumber)}</p>
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Electronic Contract Signing Verification</h2>
+      <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">Contract ${esc(params.contractNumber)}</p>
     </div>
     <div style="padding:28px;">
-      <p style="margin:0 0 14px;font-size:14px;">Kính gửi <strong>${esc(params.customerName)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:14px;">Dear <strong>${esc(params.customerName)}</strong>,</p>
       <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">
-        Vui lòng nhập mã OTP gồm 6 chữ số dưới đây để hoàn tất xác thực ký điện tử cho hợp đồng <strong>${esc(params.contractNumber)}</strong>:
+        Please enter the 6-digit OTP below to complete electronic signing verification for contract <strong>${esc(params.contractNumber)}</strong>:
       </p>
       <div style="background:#F7F9FC;border:1px dashed #94A3B8;border-radius:10px;padding:18px;text-align:center;margin:20px 0;">
         <div style="font-size:30px;font-weight:800;letter-spacing:8px;font-family:monospace;color:#244A70;">${esc(params.code)}</div>
-        <div style="font-size:12px;color:#64748B;margin-top:8px;">Mã có hiệu lực trong ${expires} phút. Không chia sẻ mã này cho bất kỳ ai.</div>
+        <div style="font-size:12px;color:#64748B;margin-top:8px;">This code is valid for ${expires} minutes. Do not share it with anyone.</div>
       </div>
     </div>
   </div>

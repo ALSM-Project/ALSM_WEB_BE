@@ -1,6 +1,29 @@
 import { BadRequestException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import { Types } from 'mongoose';
+import { model, Types } from 'mongoose';
 import { PlatformAdminService } from '../src/modules/admin/application/platform-admin.service';
+import { OrganizationSchema } from '../src/modules/organizations/infrastructure/organization.schema';
+
+describe('Organization AI platform defaults', () => {
+  const OrganizationModel = model('OrganizationAiDefaultsTest', OrganizationSchema);
+
+  it('enables both AI entitlements on new organizations, without granting customer consent', () => {
+    const newOrg = new OrganizationModel({ name: 'New organization', type: 'ENTERPRISE' });
+    expect(newOrg.aiPrivacyPolicy).toBe('EXTERNAL_AI_ALLOWED');
+    expect(newOrg.limits).toMatchObject({ aiValidationEnabled: true, aiSuggestedFixEnabled: true });
+    expect(newOrg.aiConsent).toBeUndefined();
+    const customLimits = new OrganizationModel({ name: 'New organization', type: 'ENTERPRISE', limits: { maxScreens: 50 } });
+    expect(customLimits.limits).toMatchObject({ aiValidationEnabled: true, aiSuggestedFixEnabled: true, maxScreens: 50 });
+  });
+
+  it('does not enable missing or explicitly disabled entitlements on existing organizations', () => {
+    const legacy = OrganizationModel.hydrate({ _id: new Types.ObjectId(), limits: {} });
+    expect(legacy.aiPrivacyPolicy).toBe('RULE_BASED_ONLY');
+    expect(legacy.limits).toMatchObject({ aiValidationEnabled: false, aiSuggestedFixEnabled: false });
+    const optedOut = OrganizationModel.hydrate({ _id: new Types.ObjectId(), aiPrivacyPolicy: 'RULE_BASED_ONLY', limits: { aiValidationEnabled: false, aiSuggestedFixEnabled: false } });
+    expect(optedOut.aiPrivacyPolicy).toBe('RULE_BASED_ONLY');
+    expect(optedOut.limits).toMatchObject({ aiValidationEnabled: false, aiSuggestedFixEnabled: false });
+  });
+});
 
 describe('[UC-75] Update Organisation Engagement Service', () => {
   type OrganizationFixture = {

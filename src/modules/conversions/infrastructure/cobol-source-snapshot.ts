@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { mapFilesConcurrently } from '../../../shared/utils/map-files-concurrently';
 import { STORAGE_PORT, StoragePort } from '../../../shared/storage/storage.port';
 import { CobolBatchSourcePort } from '../domain/conversion-job.types';
-import { normalizeBundle } from './cics-source-normalizer';
+import { MAX_COBOL_BATCH_SIZE } from '../../../config/conversion-limits';
 
 type SourceEntry = [relativePath: string, sha256: string];
 type PreparedFile = { relativePath: string; content: Buffer };
@@ -21,8 +21,9 @@ const CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const CACHE_MAX_ENTRIES = 16;
 const MAX_SOURCE_BYTES = 200 * 1024 * 1024;
 const MAX_SOURCE_FILES = 10_000;
-const MAX_BATCH_SIZE = 10;
-const NORMALIZER_VERSION = 'ts-cics-latin1-v1';
+// v2: sources are passed to the engine untouched. The old TS normalizer rewrote STARTBR, READNEXT, WRITE,
+// REWRITE, RESP and RIDFLD into CONTINUE, which silently removed CICS behaviour from the generated Java.
+const NORMALIZER_VERSION = 'raw-latin1-v2';
 const SOURCE_EXTENSION = /\.(cbl|cob|cobol|pco|sqb|cpy|cpb|inc|copy)$/i;
 const COPYBOOK_EXTENSION = /\.(cpy|cpb|inc|copy)$/i;
 const IGNORE_FOLDERS = new Set(['.git', 'target', 'node_modules']);
@@ -48,7 +49,7 @@ export class CobolSourceSnapshot implements CobolBatchSourcePort, OnModuleDestro
       this.config.get<boolean>('CONVERSION_VERIFY_BUILD')
     )
       return undefined;
-    return Math.min(MAX_BATCH_SIZE, this.config.get<number>('COBOL_CONVERSION_BATCH_SIZE') ?? 5);
+    return Math.min(MAX_COBOL_BATCH_SIZE, this.config.get<number>('COBOL_CONVERSION_BATCH_SIZE') ?? 5);
   }
 
   private scope(organizationId: string, projectId: string): string {
@@ -232,18 +233,8 @@ export class CobolSourceSnapshot implements CobolBatchSourcePort, OnModuleDestro
       }
       return { name, content: bytes.toString('latin1') };
     });
-    const bundle = normalizeBundle(files);
-    const prepared = new Map(
-      files.map(({ name, content }) => [name, bundle.rewritten.get(name) ?? content]),
-    );
-    const programDirs = new Set(
-      files
-        .filter(({ name }) => /\.(cbl|cob)$/i.test(name))
-        .map(({ name }) => path.posix.dirname(name)),
-    );
-    for (const dir of programDirs) {
-      for (const [name, content] of bundle.stubs) prepared.set(path.posix.join(dir, name), content);
-    }
+    // The engine's own CICS normalizer handles commands and the IBM system copybooks; do not rewrite here.
+    const prepared = new Map(files.map(({ name, content }) => [name, content]));
     const output = [...prepared].map(([relativePath, content]) => ({
       relativePath,
       content: Buffer.from(content, 'latin1'),

@@ -13,6 +13,8 @@ export interface ValidationExecutionMetadata {
   /** Safe provider self-report, never inferred from the requested model. */
   modelVersion?: string;
   providerFailureCode?: string;
+  /** Why the provider result was unusable; never contains source code or model output text. */
+  providerFailureDetail?: string;
 }
 
 export interface AiValidationExecution {
@@ -20,4 +22,5 @@ export interface AiValidationExecution {
   provider: string;
   model: string;
   providerFailureCode?: string;
+  providerFailureDetail?: string;
 }

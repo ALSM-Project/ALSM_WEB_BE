@@ -83,10 +83,14 @@ export class CobolRuleValidationService {
    * Chuẩn hóa tên biến/hàm (bỏ tiền tố WS-, OUT-, IN-, dấu gạch ngang sang camelCase)
    */
   normalizeIdentifier(rawName: string): string {
+    // The engine names a paragraph method after the paragraph with its number kept and a leading "__":
+    // 9910-DISPLAY-IO-STATUS becomes __9910DisplayIoStatus. Dropping the underscores and the paragraph
+    // number on both sides lets the two names meet; without it every numbered paragraph looked missing.
     return rawName
       .toUpperCase()
+      .replace(/^_+/, '')
       .replace(/^(WS|OUT|IN|FD|ARR|TEMP|REC)[-_]/, '')
-      .replace(/^\d+[-_]/, '')
+      .replace(/^\d+[-_]?/, '')
       .replace(/[-_]/g, '');
   }
 
@@ -104,7 +108,8 @@ export class CobolRuleValidationService {
     if (cached) {
       return cached;
     }
-    const lines = content.split(/\r?\n/);
+    // The AI input numbers every line ("123 | text"); the rules read the program's own columns.
+    const lines = content.split(/\r?\n/).map((line) => line.replace(/^\s*\d+ \| ?/, ''));
     const variables: CobolRawVariable[] = [];
     const paragraphs: CobolRawParagraph[] = [];
     let hasExecSql = false;
@@ -194,7 +199,12 @@ export class CobolRuleValidationService {
       if (inProcedureDivision) {
         // Một Paragraph thường bắt đầu ở đầu dòng và kết thúc bằng dấu chấm: vd "1000-PROCESS-DATA."
         const paraMatch = line.match(/^([A-Za-z0-9][A-Za-z0-9_-]+)\s*\.\s*$/);
-        if (paraMatch) {
+        // A paragraph name starts in Area A (columns 8-11 of fixed format, or the left margin of free
+        // format). A lone "WS-MESSAGE." further right is the last word of a statement, not a paragraph.
+        const indent = rawLine.search(/\S/);
+        const fixedFormat = /^[\s\d]{6} /.test(rawLine);
+        const inAreaA = fixedFormat ? indent >= 7 && indent <= 10 : indent <= 3;
+        if (paraMatch && inAreaA) {
           const paraName = paraMatch[1];
           if (!/^(IF|ELSE|END-IF|PERFORM|MOVE|EVALUATE|WHEN|COMPUTE|READ|WRITE|DISPLAY|EXIT|GOBACK|STOP|CALL)/i.test(paraName)) {
             paragraphs.push({
@@ -388,7 +398,22 @@ export class CobolRuleValidationService {
         if (/^\s*\d{0,6}\s*\*/.test(line)) continue;
         if (/\bSET\s+ADDRESS\s+OF\b/i.test(line)) {
           const allJava = targetFiles.map((t) => t.content).join('\n');
-          const hasPointerBinding = /setAddressOf|DFHCOMMAREA|commarea|ByteBuffer|MemorySegment/i.test(allJava);
+          // The converter binds a LINKAGE record pointed at storage outside the program (a pointer, an
+          // operating-system control block) to binary zeros: getTiotEntry().write(CobolFunction.lowValues()).
+          const target = /\bSET\s+ADDRESS\s+OF\s+([A-Za-z0-9][A-Za-z0-9-]*)/i.exec(line)?.[1];
+          const getter = target
+            ? 'get' +
+              target
+                .toLowerCase()
+                .split('-')
+                .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+                .join('')
+            : null;
+          const boundToEmptyStorage =
+            getter !== null &&
+            new RegExp(`\\.${getter}\\(\\)\\.write\\(\\s*CobolFunction\\.lowValues\\(\\)\\s*\\)`).test(allJava);
+          const hasPointerBinding =
+            boundToEmptyStorage || /setAddressOf|DFHCOMMAREA|commarea|ByteBuffer|MemorySegment/i.test(allJava);
           if (!hasPointerBinding) {
             extraFindings.push({
               category: ValidationFindingCategory.CONTROL_FLOW_MISMATCH,
@@ -408,29 +433,8 @@ export class CobolRuleValidationService {
       }
     }
 
-    // 7. QUY TẮC: NUMVAL-C / TEST-NUMVAL(-C) & CR/DB SIGN SEMANTICS
-    for (const sf of sourceFiles) {
-      const match = sf.content.match(/\bFUNCTION\s+(TEST-NUMVAL-C|TEST-NUMVAL|NUMVAL-C)\b/i);
-      if (match) {
-        const allJava = targetFiles.map((t) => t.content).join('\n');
-        const usesLibNumval = /\bnumValC\s*\(|\bparseNumber\s*\(|\btestNumval/i.test(allJava);
-        const hasCrDb = /(?:CR|DB)\b/i.test(sf.content);
-        if (usesLibNumval && hasCrDb) {
-          extraFindings.push({
-            category: ValidationFindingCategory.LOGIC_MISMATCH,
-            severity: ValidationFindingSeverity.HIGH,
-            title: `[NUMERIC_SEMANTICS] NUMVAL-C CR/DB credit/debit sign handling requires verification`,
-            explanation: `COBOL invokes FUNCTION ${match[1]} in a program containing CR/DB indicators. Standard FieldFormat.normalizeNumberString strips 'CR'/'DB' without negating the value, unlike IBM Enterprise COBOL NUMVAL-C.`,
-            suggestion: `Verify negative sign preservation for CR/DB inputs and empty-string handling in CobolFunction.numValC / FieldFormat.parseNumber.`,
-            sourceLocation: { file: sf.path, startLine: 1, endLine: 1 },
-            targetLocation: { file: primaryJavaFile.path, startLine: 1, endLine: 1 },
-            expectedBehavior: `Values ending in CR or DB must be parsed as negative numbers per IBM COBOL NUMVAL-C semantics.`,
-            actualBehavior: `Generated Java delegates to runtime helper that may strip CR/DB without negation.`,
-            confidence: 0.88,
-          });
-        }
-      }
-    }
+    // The NUMVAL-C / CR-DB sign rule was removed: the runtime's CobolFunction.numValC negates values ending
+    // in CR or DB, so the warning described a defect that does not exist and flagged every program using it.
 
     // 8. QUY TẮC: MISSING CALL TARGET IN JAVA
     for (const sf of sourceFiles) {
@@ -525,7 +529,13 @@ export class CobolRuleValidationService {
         (jf) => jf.normalizedName === cobVar.normalizedName || jf.name.toLowerCase() === cobVar.name.toLowerCase().replace(/[-_]/g, ''),
       );
 
-      if (!matchingField) {
+      // An item that REDEFINES a group is generated as get/set accessors over the shared storage, with no
+      // field of its own (WS-REISSUE-DATE REDEFINES WS-ACCT-REISSUE-DATE becomes getWsReissueDate()).
+      const flatName = cobVar.name.toLowerCase().replace(/[-_]/g, '');
+      const hasAccessor =
+        !matchingField && java.methods.some((jm) => ['get' + flatName, 'set' + flatName].includes(jm.name.toLowerCase()));
+
+      if (!matchingField && !hasAccessor) {
         // Chỉ báo lỗi thiếu biến nếu là biến chính level 01 hoặc 77 có nghiệp vụ rõ ràng
         if (cobVar.level === 1 || cobVar.level === 77) {
           findings.push({
@@ -551,6 +561,7 @@ export class CobolRuleValidationService {
         }
         continue;
       }
+      if (!matchingField) continue; // mapped by accessors only: nothing to compare the type with
 
       // Kiểm tra DATA_TYPE_MISMATCH
       const javaType = matchingField.type.toLowerCase();

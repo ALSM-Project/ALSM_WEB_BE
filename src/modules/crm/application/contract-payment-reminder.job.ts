@@ -141,7 +141,7 @@ export class ContractPaymentReminderJob {
     const customerName =
       contract.customer?.representativeName ||
       contract.customer?.companyName ||
-      'Quý khách hàng';
+      'Valued Customer';
 
     let sentCount = 0;
 
@@ -169,10 +169,10 @@ export class ContractPaymentReminderJob {
 
       const title =
         daysUntilDue === 0
-          ? `Đến hạn thanh toán hôm nay · ${stageName}`
-          : `Nhắc thanh toán (còn ${daysUntilDue} ngày) · ${stageName}`;
+          ? `Payment due today · ${stageName}`
+          : `Payment reminder (${daysUntilDue} day(s) left) · ${stageName}`;
       const amountText = amountVnd > 0 ? ` (${amountVnd.toLocaleString('vi-VN')} VND)` : '';
-      const message = `Hợp đồng ${contract.contractNumber} - đợt "${stageName}"${amountText} đến hạn vào ${dueDate}.`;
+      const message = `Contract ${contract.contractNumber} - installment "${stageName}"${amountText} is due on ${dueDate}.`;
       const link = `/contracts/${String(contract._id)}`;
 
       let notified = 0;

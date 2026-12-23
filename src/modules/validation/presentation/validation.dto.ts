@@ -57,6 +57,7 @@ export class ValidationRunResponseDto {
   @ApiPropertyOptional() resultModel?: string;
   @ApiPropertyOptional() modelVersion?: string;
   @ApiPropertyOptional() providerFailureCode?: string;
+  @ApiPropertyOptional() providerFailureDetail?: string;
   @ApiPropertyOptional() redactionCount?: number;
   @ApiPropertyOptional() selectedFileCount?: number;
   @ApiPropertyOptional() inputCharacterCount?: number;

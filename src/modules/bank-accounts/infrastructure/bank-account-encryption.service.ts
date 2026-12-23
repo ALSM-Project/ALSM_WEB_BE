@@ -1,6 +1,6 @@
 import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'crypto';
 
 const AES_256_GCM_ALGORITHM = 'aes-256-gcm';
 const ENCRYPTION_VERSION = 'v1';
@@ -10,6 +10,7 @@ const GCM_IV_LENGTH = 12;
 export class BankAccountEncryptionService {
   private readonly logger = new Logger(BankAccountEncryptionService.name);
   private readonly encryptionKey: Buffer;
+  private readonly reportedDecryptFailures = new Set<string>();
 
   constructor(private readonly config: ConfigService) {
     this.encryptionKey = this.resolveKey();
@@ -74,7 +75,19 @@ export class BankAccountEncryptionService {
       decipher.setAuthTag(authTag);
       return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
     } catch (err) {
-      this.logger.error('Failed to decrypt bank account number', err);
+      // The Casso poller resolves the receiving account every few seconds, so report each
+      // distinct undecryptable payload once instead of flooding the log with stack traces.
+      const fingerprint = createHash('sha256').update(payload).digest('hex').slice(0, 16);
+      if (!this.reportedDecryptFailures.has(fingerprint)) {
+        this.reportedDecryptFailures.add(fingerprint);
+        this.logger.error(
+          `Failed to decrypt bank account number (payload ${fingerprint}): ${(err as Error)?.message || err}. ` +
+            'The stored value was most likely encrypted with a different BANK_ACCOUNT_ENCRYPTION_KEY / MFA_ENCRYPTION_KEY. ' +
+            'Use the original key or re-save the bank account in the admin UI. Further occurrences are suppressed.',
+        );
+      } else {
+        this.logger.debug(`Bank account payload ${fingerprint} is still undecryptable`);
+      }
       throw new InternalServerErrorException({
         code: 'DECRYPTION_FAILED',
         message: 'Failed to securely decrypt account number',

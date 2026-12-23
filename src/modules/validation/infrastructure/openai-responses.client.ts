@@ -16,7 +16,15 @@ export interface OpenAiResponsesJsonRequest {
   signal?: AbortSignal;
   waitForRetry?: (milliseconds: number) => Promise<void>;
   maxRetriesOverride?: number;
+  /** Spread the call over OPENAI_MODEL_POOL (least busy model first) instead of always using `model` first. */
+  usePool?: boolean;
 }
+
+/** In-flight calls and recent failures per model, shared by every client instance in this process. */
+const modelInFlight = new Map<string, number>();
+const modelUnhealthyUntil = new Map<string, number>();
+const MODEL_COOLDOWN_MS = 60_000;
+let poolRotation = 0;
 
 interface RetryableFailure {
   error: AiValidatorError;
@@ -36,10 +44,10 @@ export class OpenAiResponsesClient {
   async generateJson<T = unknown>(
     request: OpenAiResponsesJsonRequest,
     validate?: (output: unknown) => T,
-  ): Promise<{ output: T; modelVersion?: unknown }> {
+  ): Promise<{ output: T; modelVersion?: unknown; model: string }> {
     const endpoint = this.resolveEndpoint();
     const useChatCompletions = endpoint.endsWith('/chat/completions');
-    const models = this.resolveModelCandidates(request.model);
+    const models = this.resolveModelCandidates(request.model, request.usePool === true);
 
     for (let index = 0; index < models.length; index += 1) {
       const model = models[index];
@@ -50,9 +58,13 @@ export class OpenAiResponsesClient {
         maxRetriesOverride:
           isFallback && request.maxRetriesOverride === undefined ? 1 : request.maxRetriesOverride,
       };
+      modelInFlight.set(model, (modelInFlight.get(model) ?? 0) + 1);
       try {
-        return await this.executeForModel(modelRequest, endpoint, useChatCompletions, validate);
+        const done = await this.executeForModel(modelRequest, endpoint, useChatCompletions, validate);
+        modelUnhealthyUntil.delete(model);
+        return { ...done, model };
       } catch (error) {
+        if (index < models.length - 1) modelUnhealthyUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
         const hasNext = index < models.length - 1;
         const authFailed =
           error instanceof AiValidatorError && error.code === 'AI_PROVIDER_AUTHENTICATION_FAILED';
@@ -68,19 +80,36 @@ export class OpenAiResponsesClient {
         this.logger.warn(
           `Model "${model}" failed (${reason}); falling back to backup model "${models[index + 1]}".`,
         );
+      } finally {
+        modelInFlight.set(model, Math.max(0, (modelInFlight.get(model) ?? 1) - 1));
       }
     }
 
     throw new AiValidatorError('AI_PROVIDER_UNAVAILABLE', 'AI provider is unavailable');
   }
 
-  private resolveModelCandidates(primaryModel: string): string[] {
-    const rawFallbacks = this.readOptionalConfig<string>('OPENAI_FALLBACK_MODELS') ?? '';
-    const fallbacks = rawFallbacks
-      .split(',')
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-    return Array.from(new Set([primaryModel, ...fallbacks].filter((item) => item.length > 0)));
+  private resolveModelCandidates(primaryModel: string, usePool = false): string[] {
+    const list = (key: string): string[] =>
+      (this.readOptionalConfig<string>(key) ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+    const fallbacks = list('OPENAI_FALLBACK_MODELS');
+    let head = [primaryModel];
+    if (usePool) {
+      const pool = Array.from(new Set([primaryModel, ...list('OPENAI_MODEL_POOL')]));
+      if (pool.length > 1) {
+        const now = Date.now();
+        const start = poolRotation++ % pool.length;
+        const rotated = [...pool.slice(start), ...pool.slice(0, start)];
+        const healthy = rotated.filter((model) => (modelUnhealthyUntil.get(model) ?? 0) <= now);
+        const sick = rotated.filter((model) => !healthy.includes(model));
+        // Stable sort keeps the rotation order between models that are equally busy.
+        healthy.sort((a, b) => (modelInFlight.get(a) ?? 0) - (modelInFlight.get(b) ?? 0));
+        head = [...healthy, ...sick];
+      }
+    }
+    return Array.from(new Set([...head, ...fallbacks].filter((item) => item.length > 0)));
   }
 
   private async executeForModel<T = unknown>(
@@ -88,7 +117,7 @@ export class OpenAiResponsesClient {
     endpoint: string,
     useChatCompletions: boolean,
     validate?: (output: unknown) => T,
-  ): Promise<{ output: T; modelVersion?: unknown }> {
+  ): Promise<{ output: T; modelVersion?: unknown; model: string }> {
     const bodyPayload: Record<string, unknown> = useChatCompletions
       ? this.buildChatCompletionsPayload(request)
       : {
@@ -141,6 +170,7 @@ export class OpenAiResponsesClient {
           retriesExhausted: false,
           totalLatencyMs: latencyMs,
         },
+        `output cut off by the token limit (finish_reason=${String(finishReason ?? 'incomplete').slice(0, 20)}); raise OPENAI_MAX_TOKENS or send less context`,
       );
     }
 
@@ -179,12 +209,13 @@ export class OpenAiResponsesClient {
           retriesExhausted: false,
           totalLatencyMs: latencyMs,
         },
+        `response is not valid JSON (${outputText.length} characters)`,
         );
       }
     }
 
     const output = validate ? validate(parsed) : (parsed as T);
-    return { output, modelVersion: rawData?.model ?? request.model };
+    return { output, modelVersion: rawData?.model ?? request.model, model: request.model };
   }
 
   private resolveEndpoint(): string {
@@ -206,6 +237,13 @@ export class OpenAiResponsesClient {
     const systemContent = `${request.instructions ?? ''}${schemaInstruction}`.trim();
     const userContent =
       typeof request.input === 'string' ? request.input : JSON.stringify(request.input);
+    // Some OpenAI-compatible gateways and newer models reject any explicit temperature with HTTP 400, which
+    // made every validation fall back to rules only. It is sent only when OPENAI_TEMPERATURE is configured.
+    const rawTemperature = this.readOptionalConfig<string | number>('OPENAI_TEMPERATURE');
+    const temperature =
+      rawTemperature === undefined || rawTemperature === null || String(rawTemperature).trim() === ''
+        ? undefined
+        : Number(rawTemperature);
     return {
       model: request.model,
       messages: [
@@ -213,7 +251,7 @@ export class OpenAiResponsesClient {
         { role: 'user', content: userContent },
       ],
       response_format: { type: 'json_object' },
-      temperature: 0,
+      ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
       max_tokens: Number(this.readOptionalConfig<number>('OPENAI_MAX_TOKENS') ?? 8192),
     };
   }

@@ -4,6 +4,10 @@ import { OrganizationRole, OrganizationType } from '../domain/organization.types
 
 export type OrganizationDocument = HydratedDocument<Organization>;
 
+function newOrganizationAiEnabled(this: { parent?: () => OrganizationDocument }): boolean {
+  return this?.parent?.()?.isNew === true;
+}
+
 @Schema({ _id: false })
 export class OrganizationLegalProfile {
   @Prop({ trim: true, index: true })
@@ -104,7 +108,9 @@ export class Organization {
   @Prop({
     type: String,
     enum: ['RULE_BASED_ONLY', 'EXTERNAL_AI_ALLOWED'],
-    default: 'RULE_BASED_ONLY',
+    default: function (this: OrganizationDocument) {
+      return this?.isNew ? 'EXTERNAL_AI_ALLOWED' : 'RULE_BASED_ONLY';
+    },
   })
   aiPrivacyPolicy?: 'RULE_BASED_ONLY' | 'EXTERNAL_AI_ALLOWED';
   @Prop() aiPolicyUpdatedAt?: Date;
@@ -118,8 +124,8 @@ export class Organization {
       maxStorageGb: { type: Number, default: 5 },
       maxProjects: { type: Number, default: 10 },
       maxConversionsPerMonth: { type: Number, default: 100 },
-      aiValidationEnabled: { type: Boolean, default: false },
-      aiSuggestedFixEnabled: { type: Boolean, default: false },
+      aiValidationEnabled: { type: Boolean, default: newOrganizationAiEnabled },
+      aiSuggestedFixEnabled: { type: Boolean, default: newOrganizationAiEnabled },
       trialScreens: { type: Number, default: 15 },
       trialPrograms: { type: Number, default: 8 },
       trialStorageGb: { type: Number, default: 5 },
@@ -128,8 +134,6 @@ export class Organization {
       maxScreens: 20,
       maxPrograms: 10,
       maxStorageGb: 5,
-      aiValidationEnabled: false,
-      aiSuggestedFixEnabled: false,
     }),
   })
   limits!: {

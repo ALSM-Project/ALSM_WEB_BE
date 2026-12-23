@@ -7,6 +7,8 @@ export class AiValidatorError extends Error {
     public readonly code: string,
     message: string,
     diagnostics?: AiProviderDiagnostics,
+    /** Short, value-free reason (field paths and rule names only) kept on the run for troubleshooting. */
+    public readonly detail?: string,
   ) {
     super(message);
     this.name = 'AiValidatorError';

@@ -22,6 +22,14 @@ export interface CompleteValidationRunInput {
 export interface PersistValidationResultsInput
   extends CompleteValidationRunInput, ValidationExecutionMetadata {
   resultsPersistedAt: Date;
+  contentHash?: string;
+  reusedFromRunId?: string;
+}
+
+export interface ReusableRunMatch {
+  provider: string;
+  model: string;
+  promptVersion: string;
 }
 
 export interface FailValidationRunInput {
@@ -68,6 +76,12 @@ export interface ValidationRunRepository {
   /** Claim the entire adapter execution once; never replay an uncertain provider outcome. */
   claimProviderExecution(id: string, projectId: string, organizationId: string, claimId?: string): Promise<boolean>;
   releaseUnsentProviderExecution?(id: string, projectId: string, organizationId: string, claimId: string): Promise<boolean>;
+  /** Latest clean AI_COMPLETED run of the organization that analysed exactly this content. */
+  findReusableByContentHash?(
+    organizationId: string,
+    contentHash: string,
+    match: ReusableRunMatch,
+  ): Promise<ValidationRunRecord | null>;
   markResultsPersisted(
     id: string,
     projectId: string,

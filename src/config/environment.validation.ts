@@ -2,6 +2,7 @@ import * as Joi from 'joi';
 import { parseCorsOrigins } from './cors-policy';
 import {
   DEFAULT_MAX_BULK_CONVERSION_ITEMS,
+  MAX_COBOL_BATCH_SIZE,
   DEFAULT_MAX_UPLOAD_FILES_PER_REQUEST,
   DEFAULT_MAX_UPLOAD_FILES_PER_SESSION,
   DEFAULT_MAX_UPLOAD_FILE_SIZE_MB,
@@ -62,7 +63,7 @@ export const environmentValidationSchema = Joi.object({
   ARTIFACT_RETENTION_DAYS: Joi.number().integer().min(1).max(365).default(30),
   MAX_ARTIFACTS_PER_ORG: Joi.number().integer().min(1).max(500).default(50),
   COBOL_BATCH_EXECUTION_ENABLED: Joi.boolean().default(false),
-  COBOL_CONVERSION_BATCH_SIZE: Joi.number().integer().min(1).max(10).default(5),
+  COBOL_CONVERSION_BATCH_SIZE: Joi.number().integer().min(1).max(MAX_COBOL_BATCH_SIZE).default(5),
   MAX_BULK_CONVERSION_ITEMS: Joi.number().integer().positive().default(DEFAULT_MAX_BULK_CONVERSION_ITEMS),
   COBOL_BATCH_PROGRAM_TIMEOUT_MS: Joi.number().integer().positive().max(120000).default(5000),
   DATA_MIGRATION_WORKER_ENABLED: Joi.boolean().optional(),
@@ -146,6 +147,7 @@ export const environmentValidationSchema = Joi.object({
     otherwise: Joi.string().allow('').default(''),
   }),
   OPENAI_FALLBACK_MODELS: Joi.string().allow('').default(''),
+  OPENAI_MODEL_POOL: Joi.string().allow('').default(''),
   GEMINI_API_KEY: Joi.when('AI_VALIDATION_ENABLED', {
     is: true,
     then: Joi.when('AI_PROVIDER', {
@@ -168,6 +170,12 @@ export const environmentValidationSchema = Joi.object({
     .pattern(/^[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\s*,\s*[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/)
     .default('gemini-3.5-flash'),
   AI_PROVIDER_PRIVACY_APPROVED: Joi.boolean().default(false),
+  /** Test only: lets every organization use external AI (see ai-dev-access.ts). Must stay off in production. */
+  AI_DEV_RELAXED_ACCESS: Joi.when('NODE_ENV', {
+    is: 'production',
+    then: Joi.boolean().valid(false).default(false),
+    otherwise: Joi.boolean().default(false),
+  }),
   AI_APPROVED_PROVIDER_PROFILE: Joi.string().allow('').default(''),
   AI_DEMO_MODE: Joi.boolean().default(false),
   AI_USAGE_RETENTION_DAYS: Joi.number().integer().min(2).max(365).default(90),
@@ -191,6 +199,10 @@ export const environmentValidationSchema = Joi.object({
   VALIDATION_GLOBAL_CONCURRENCY: Joi.number().integer().min(1).max(100).default(16),
   VALIDATION_ORG_ACTIVE_LIMIT: Joi.number().integer().min(1).max(100).default(8),
   AI_OUTBOUND_CONCURRENCY: Joi.number().integer().min(1).max(32).default(8),
+  AI_INPUT_TPM: Joi.number().integer().min(10_000).max(100_000_000).default(1_000_000),
+  AI_MODEL_PRICES: Joi.string().allow('').default(''),
+  AI_ORG_DAILY_BUDGET_USD: Joi.number().min(0.01).max(100_000).default(20),
+  AI_GLOBAL_DAILY_BUDGET_USD: Joi.number().min(0.01).max(1_000_000).default(100),
   VALIDATION_AUTO_PIPELINE_ENABLED: Joi.boolean().default(false),
   VALIDATION_DISPATCH_RECOVERY_ENABLED: Joi.boolean().default(true),
   VALIDATION_GLOBAL_PENDING_LIMIT: Joi.number().integer().min(1).max(100_000).default(10_000),

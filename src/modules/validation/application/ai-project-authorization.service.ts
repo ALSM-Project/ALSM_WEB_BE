@@ -1,4 +1,6 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { isAiDevAccessRelaxed } from '../domain/ai-dev-access';
 import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
 import { ContractBillingService } from '../../crm/application/contract-billing.service';
 import { OrganizationContextService } from '../../organizations/application/organization-context.service';
@@ -9,12 +11,15 @@ import { isManagedWork } from '../../crm/domain/contract-entitlement';
 
 @Injectable()
 export class AiProjectAuthorizationService {
+  private readonly logger = new Logger(AiProjectAuthorizationService.name);
+
   constructor(
     private readonly organizations: OrganizationContextService,
     private readonly projects: ProjectService,
     private readonly assignments: ConversionProjectAccessService,
     private readonly permissions: EffectivePermissionsService,
     private readonly contracts: ContractBillingService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   async require(userId: string | undefined, organizationId: string, projectId: string, correction: boolean): Promise<void> {
@@ -24,6 +29,10 @@ export class AiProjectAuthorizationService {
     const managed = isManagedWork(organization, project);
     if (organization.id !== organizationId) {
       throw this.denied();
+    }
+    if (this.config && isAiDevAccessRelaxed((key) => this.config?.get(key))) {
+      this.logger.warn('AI_DEV_RELAXED_ACCESS is on: role, entitlement and consent checks are skipped (test only)');
+      return;
     }
     if (organization.status !== 'ACTIVE') {
       const code = organization.status === 'TRIAL' ? 'AI_ORGANIZATION_TRIAL' :

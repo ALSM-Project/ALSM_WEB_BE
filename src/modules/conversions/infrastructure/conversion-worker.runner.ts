@@ -14,6 +14,7 @@ import {
   ConversionJobStatus,
   ConversionQueuePort,
 } from '../domain/conversion-job.types';
+import { MAX_COBOL_BATCH_SIZE } from '../../../config/conversion-limits';
 import { CONVERSION_QUEUE_NAME, ConversionQueuePayload } from './bullmq-conversion.queue';
 import {
   SCREEN_REPOSITORY,
@@ -164,7 +165,7 @@ export class ConversionWorkerRunner implements OnModuleDestroy {
   private deliveries(payload: ConversionQueuePayload): ConversionDelivery[] | undefined {
     if (!payload || typeof payload !== 'object') return;
     const deliveries = 'deliveries' in payload ? payload.deliveries : [payload];
-    if (!Array.isArray(deliveries) || deliveries.length < 1 || deliveries.length > 10) return;
+    if (!Array.isArray(deliveries) || deliveries.length < 1 || deliveries.length > MAX_COBOL_BATCH_SIZE) return;
     if (
       !deliveries.every(
         (delivery) =>

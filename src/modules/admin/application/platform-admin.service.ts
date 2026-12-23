@@ -235,13 +235,13 @@ export class PlatformAdminService {
       engagementType: org.engagementType || 'Trial',
       trialExpiresAt: org.trialExpiresAt,
       aiPrivacyPolicy:
-        org.aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED' ? 'EXTERNAL_AI_ALLOWED' : 'RULE_BASED_ONLY',
+        org.aiPrivacyPolicy === 'RULE_BASED_ONLY' ? 'RULE_BASED_ONLY' : 'EXTERNAL_AI_ALLOWED',
       aiPolicyUpdatedAt: org.aiPolicyUpdatedAt,
       aiPolicyUpdatedBy: org.aiPolicyUpdatedBy,
       limits: {
         ...org.limits,
-        aiValidationEnabled: org.limits?.aiValidationEnabled === true,
-        aiSuggestedFixEnabled: org.limits?.aiSuggestedFixEnabled === true,
+        aiValidationEnabled: org.limits?.aiValidationEnabled !== false,
+        aiSuggestedFixEnabled: org.limits?.aiSuggestedFixEnabled !== false,
       },
       projectCount,
       conversionJobCount: jobCount,

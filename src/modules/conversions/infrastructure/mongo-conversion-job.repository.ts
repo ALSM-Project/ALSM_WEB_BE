@@ -30,6 +30,21 @@ export class MongoConversionJobRepository implements ConversionJobRepository {
     );
   }
 
+  async createMany(
+    inputs: Omit<ConversionExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>[],
+  ): Promise<ConversionJobRecord[]> {
+    if (!inputs.length) return [];
+    const docs = await this.model.insertMany(
+      inputs.map((input) => ({
+        ...input,
+        organizationId: toValidObjectId(input.organizationId),
+        projectId: toValidObjectId(input.projectId),
+        createdBy: toValidObjectId(input.createdBy),
+      })),
+    );
+    return docs.map((doc) => this.map(doc as unknown as Parameters<typeof this.map>[0]));
+  }
+
   async findById(id: string, organizationId: string): Promise<ConversionJobRecord | null> {
     const jobObjId = toValidObjectId(id);
     const orgObjId = toValidObjectId(organizationId);

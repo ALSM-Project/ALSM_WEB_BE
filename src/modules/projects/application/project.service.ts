@@ -7,6 +7,7 @@ import { ORGANIZATION_REPOSITORY, OrganizationRepository } from '../../organizat
 import { OrganizationRole, OrganizationType } from '../../organizations/domain/organization.types';
 import { RbacService } from '../../rbac/application/rbac.service';
 import { WorkforceService } from '../../workforce/application/workforce.service';
+import { ConversionProjectAccessService } from '../../conversions/application/conversion-project-access.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import {
   ConversionType,
@@ -18,6 +19,23 @@ import {
   ProjectStatus,
 } from '../domain/project.types';
 import { workspaceServiceMode } from '../../crm/domain/contract-entitlement';
+
+interface ResolvedUser {
+  id: string;
+  email?: string;
+  fullName?: string;
+  isActive?: boolean;
+  isLocked?: boolean;
+}
+
+export type TeamLeadResolution = 'ACTIVE' | 'INACTIVE' | 'UNAVAILABLE';
+
+export type EnrichedProject = ProjectRecord & {
+  organizationName?: string;
+  partnerContactEmail?: string;
+  /** Resolved from the live user record: ACTIVE, INACTIVE (deactivated/locked) or UNAVAILABLE (record missing). */
+  assignedTeamLeadStatus?: TeamLeadResolution;
+};
 
 @Injectable()
 export class ProjectService {
@@ -31,6 +49,7 @@ export class ProjectService {
     @Optional() @Inject(ORGANIZATION_REPOSITORY) private readonly organizations?: OrganizationRepository,
     @Optional() private readonly notifications?: NotificationsService,
     @Optional() private readonly contractBilling?: ContractBillingService,
+    @Optional() private readonly staffScope?: ConversionProjectAccessService,
   ) {}
 
   async create(
@@ -471,7 +490,7 @@ export class ProjectService {
   private async enrichPartnerMetadata(
     items: ProjectRecord[],
     preloadedOrg?: { id: string; name?: string; members?: Array<{ userId: string; role: OrganizationRole }> } | null,
-  ): Promise<Array<ProjectRecord & { organizationName?: string; partnerContactEmail?: string }>> {
+  ): Promise<EnrichedProject[]> {
     if ((!this.organizations && !this.rbac) || items.length === 0) {
       return items;
     }
@@ -498,12 +517,13 @@ export class ProjectService {
     const userIds = new Set<string>();
     for (const p of items) {
       if (p.createdBy) userIds.add(p.createdBy);
+      if (p.assignedTeamLeadId) userIds.add(p.assignedTeamLeadId);
       const org = orgById.get(p.organizationId);
       const ownerMember = org?.members?.find((m) => m.role === OrganizationRole.OWNER) ?? org?.members?.[0];
       if (ownerMember?.userId) userIds.add(ownerMember.userId);
     }
 
-    let allUsers: Array<{ id: string; email?: string }> = [];
+    let allUsers: ResolvedUser[] = [];
     if (userIds.size > 0 && this.rbac) {
       if (userIds.size <= 15 && typeof this.rbac.getUserById === 'function') {
         const users = await Promise.all(
@@ -511,7 +531,13 @@ export class ProjectService {
         );
         allUsers = users
           .filter((u): u is NonNullable<typeof u> => Boolean(u))
-          .map((u) => ({ id: String((u as any).id ?? (u as any)._id), email: (u as any).email }));
+          .map((u) => ({
+            id: String((u as any).id ?? (u as any)._id),
+            email: (u as any).email,
+            fullName: (u as any).fullName,
+            isActive: (u as any).isActive,
+            isLocked: (u as any).isLocked,
+          }));
       } else {
         allUsers = await this.rbac.getAllUsers().catch(() => []);
       }
@@ -522,13 +548,15 @@ export class ProjectService {
 
   private async attachPartnerMetadata(
     items: ProjectRecord[],
-    allUsers: Array<{ id: string; email?: string }>,
+    allUsers: ResolvedUser[],
     orgsList: Array<{ id: string; name?: string; members?: Array<{ userId: string; role: OrganizationRole }> }>,
-  ): Promise<Array<ProjectRecord & { organizationName?: string; partnerContactEmail?: string }>> {
+  ): Promise<EnrichedProject[]> {
 
     const userEmailById = new Map<string, string>();
+    const userById = new Map<string, ResolvedUser>();
     for (const u of allUsers) {
       if (u.id && u.email) userEmailById.set(u.id, u.email);
+      if (u.id) userById.set(u.id, u);
     }
 
     const orgById = new Map(orgsList.map((o) => [o.id, o]));
@@ -551,10 +579,26 @@ export class ProjectService {
         (project.createdBy ? userEmailById.get(project.createdBy) : undefined) ||
         (ownerMember ? userEmailById.get(ownerMember.userId) : undefined);
 
+      // The Team Lead's name comes from the live user record, not the copy stored on the project,
+      // so legacy projects and ownership transfers never show a missing or stale name.
+      const lead = project.assignedTeamLeadId ? userById.get(project.assignedTeamLeadId) : undefined;
+      const leadName = lead ? lead.fullName?.trim() || lead.email : undefined;
+      const leadFields = project.assignedTeamLeadId
+        ? {
+            ...(leadName ? { assignedTeamLeadName: leadName } : {}),
+            assignedTeamLeadStatus: (!lead
+              ? 'UNAVAILABLE'
+              : lead.isActive === false || lead.isLocked
+                ? 'INACTIVE'
+                : 'ACTIVE') as TeamLeadResolution,
+          }
+        : {};
+
       return {
         ...project,
         ...(org?.name ? { organizationName: org.name } : {}),
         ...(email ? { partnerContactEmail: email } : {}),
+        ...leadFields,
       };
     });
   }
@@ -577,6 +621,9 @@ export class ProjectService {
         ? await this.organizationContext.isInternalOrAdmin(userId).catch(() => false)
         : false;
     if (isInternal && !organizationHeader?.trim()) {
+      // Conversion Staff only see the projects they are assigned to, not every project on the platform.
+      const assigned = await this.staffScope?.listAssignedProjectsIfStaffScoped(userId).catch(() => null);
+      if (assigned) return this.enrichPartnerMetadata(assigned);
       return this.enrichPartnerMetadata(await this.projects.findAll());
     }
     const [organization, createdByMe, staffAllocated, leadAllocated] = await Promise.all([

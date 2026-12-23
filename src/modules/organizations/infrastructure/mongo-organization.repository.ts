@@ -109,7 +109,15 @@ export class MongoOrganizationRepository implements OrganizationRepository {
 
   private map(doc: OrganizationDocument): OrganizationRecord {
     const aiPrivacyPolicy: OrganizationAiProcessingPolicy =
-      doc.aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED' ? 'EXTERNAL_AI_ALLOWED' : 'RULE_BASED_ONLY';
+      doc.aiPrivacyPolicy === 'RULE_BASED_ONLY' ? 'RULE_BASED_ONLY' : 'EXTERNAL_AI_ALLOWED';
+    // Platform default: AI is enabled for every organization unless an admin explicitly turns it off.
+    const aiConsent = doc.aiConsent ?? {
+      policy: aiPrivacyPolicy,
+      validation: aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED',
+      suggestedFix: aiPrivacyPolicy === 'EXTERNAL_AI_ALLOWED',
+      updatedAt: doc.updatedAt ?? new Date(),
+      updatedBy: 'platform-default',
+    };
     return {
       id: doc.id,
       name: doc.name,
@@ -118,7 +126,7 @@ export class MongoOrganizationRepository implements OrganizationRepository {
       status: doc.status,
       activeContractNumber: doc.activeContractNumber,
       aiPrivacyPolicy,
-      aiConsent: doc.aiConsent,
+      aiConsent,
       aiPolicyUpdatedAt: doc.aiPolicyUpdatedAt,
       aiPolicyUpdatedBy: doc.aiPolicyUpdatedBy,
       limits: {
@@ -127,8 +135,8 @@ export class MongoOrganizationRepository implements OrganizationRepository {
         maxStorageGb: doc.limits?.maxStorageGb,
         maxProjects: doc.limits?.maxProjects,
         maxConversionsPerMonth: doc.limits?.maxConversionsPerMonth,
-        aiValidationEnabled: doc.limits?.aiValidationEnabled === true,
-        aiSuggestedFixEnabled: doc.limits?.aiSuggestedFixEnabled === true,
+        aiValidationEnabled: doc.limits?.aiValidationEnabled !== false,
+        aiSuggestedFixEnabled: doc.limits?.aiSuggestedFixEnabled !== false,
         trialScreens: doc.limits?.trialScreens,
         trialPrograms: doc.limits?.trialPrograms,
         trialStorageGb: doc.limits?.trialStorageGb,

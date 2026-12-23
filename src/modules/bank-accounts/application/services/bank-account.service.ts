@@ -76,6 +76,7 @@ export interface ApprovedReceivingBankConfig {
 @Injectable()
 export class BankAccountService {
   private readonly logger = new Logger(BankAccountService.name);
+  private readonly reportedDecryptFailures = new Set<string>();
 
   constructor(
     @InjectModel(BankAccount.name)
@@ -735,9 +736,13 @@ export class BankAccountService {
         approvedAt,
       };
     } catch (err) {
-      this.logger.warn(
-        `Failed to decrypt active bank account ${doc._id.toString()}: ${(err as Error)?.message || err}`,
-      );
+      const id = doc._id.toString();
+      if (!this.reportedDecryptFailures.has(id)) {
+        this.reportedDecryptFailures.add(id);
+        this.logger.warn(
+          `Failed to decrypt active bank account ${id}: ${(err as Error)?.message || err}`,
+        );
+      }
       return null;
     }
   }

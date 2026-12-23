@@ -181,7 +181,7 @@ export class UploadConversionSourceService {
         projectId,
         dataCandidateUploads,
       );
-      return {
+      const responsePayload: UploadConversionSourceResult = {
         inputReference: `data-migration/${project.id}/raw`,
         files: [],
         screens: [],
@@ -189,6 +189,24 @@ export class UploadConversionSourceService {
         dataDatasets: dataResult.datasets,
         detectedDataEntries: dataResult.datasets.map((d) => d.fileName),
       };
+      if (options?.sessionId && options.idempotencyKey && this.uploadSessions) {
+        await this.uploadSessions.recordBatchSuccess(
+          options.sessionId,
+          project.id,
+          {
+            batchId: options.batchId || options.idempotencyKey,
+            idempotencyKey: options.idempotencyKey,
+            status: 'COMPLETED',
+            uploadedFileNames: uploads.map((f) => path.basename(f.originalname)),
+            fileNames: [],
+            receivedAt: new Date(),
+            responseSnapshot: responsePayload,
+          },
+          new Map(),
+          'COMPLETED',
+        );
+      }
+      return responsePayload;
     }
 
     // A .zip is replaced by the supported source files inside it before any other check, so
@@ -278,6 +296,7 @@ export class UploadConversionSourceService {
           idempotencyKey: options.idempotencyKey,
           status: 'COMPLETED',
           inputReference,
+          uploadedFileNames: uploads.map((f) => path.basename(f.originalname)),
           fileNames: finalFiles.map((f) => f.originalname),
           receivedAt: new Date(),
           responseSnapshot: deferredPayload,
@@ -479,6 +498,7 @@ export class UploadConversionSourceService {
           idempotencyKey: options.idempotencyKey,
           status: 'COMPLETED',
           inputReference,
+          uploadedFileNames: uploads.map((f) => path.basename(f.originalname)),
           fileNames: finalFiles.map((f) => f.originalname),
           receivedAt: new Date(),
           responseSnapshot: responsePayload,

@@ -272,6 +272,58 @@ describe('ConversionJobService', () => {
     });
     expect(jobs.retry).not.toHaveBeenCalled();
   });
+  it('reads a failed worker run from Mongo and allows a new remediation attempt', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alsm-remediation-state-'));
+    const previousRoot = process.env.STORAGE_ROOT;
+    process.env.STORAGE_ROOT = tmpRoot;
+    try {
+      const sourceDir = path.join(tmpRoot, 'sources', 'p1');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(path.join(sourceDir, 'TEST.cbl'), '       STOP RUN.');
+      screens.findById.mockResolvedValue({ id: 's1', projectId: 'p1', name: 'TEST.cbl' });
+      jobs.listByScreen.mockResolvedValue([{ id: 'failed-job', status: ConversionJobStatus.FAILED, errorCode: 'COBOL_SYNTAX_ERROR' }]);
+
+      const records: Array<Record<string, any>> = [];
+      const model = {
+        create: jest.fn(async (record: Record<string, any>) => {
+          records.unshift({ ...record, createdAt: new Date(), updatedAt: new Date() });
+        }),
+        findOne: jest.fn((filter: Record<string, any>) => {
+          const query = {
+            sort: () => query,
+            lean: () => query,
+            exec: async () => records.find((record) =>
+              (!filter.runId || record.runId === filter.runId) &&
+              (!filter.status || filter.status.$in.includes(record.status)),
+            ) ?? null,
+          };
+          return query;
+        }),
+      };
+      const remediate = new ConversionJobService(
+        jobs as any, queue as any, projects as any, context as any, authorization as any,
+        audit as any, screens as any, { requireAssignment: jest.fn() } as any,
+        undefined, undefined, undefined, undefined, undefined, undefined, model as any,
+      );
+      const remediationQueue = { add: jest.fn(async () => undefined) };
+      Object.assign(remediate, { remediationQueue });
+
+      const first = await remediate.aiRemediate('u1', 'org-a', 'p1', 's1');
+      records[0].status = 'FAILED';
+      records[0].errorCode = 'VALIDATION_ORG_AI_DISABLED';
+      const latest = await remediate.getLatestAiRemediation('u1', 'org-a', 'p1', 's1');
+      expect(latest).toMatchObject({ runId: first.runId, status: 'FAILED', errorCode: 'VALIDATION_ORG_AI_DISABLED' });
+
+      const retry = await remediate.aiRemediate('u1', 'org-a', 'p1', 's1');
+      expect(retry.runId).not.toBe(first.runId);
+      expect(remediationQueue.add).toHaveBeenCalledTimes(2);
+    } finally {
+      if (previousRoot === undefined) delete process.env.STORAGE_ROOT;
+      else process.env.STORAGE_ROOT = previousRoot;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('executes aiRemediate inside an AI outbound scope so accounting does not reject with AI_OUTBOUND_POLICY_REQUIRED', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alsm-remediate-'));
     const prevStorageRoot = process.env.STORAGE_ROOT;

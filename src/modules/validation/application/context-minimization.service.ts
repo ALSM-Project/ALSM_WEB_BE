@@ -19,6 +19,10 @@ export interface MinimizedCodeFile {
   originalCharCount: number;
   minimizedCharCount: number;
   wasMinimized: boolean;
+  /** Lines that carry meaning: the file's lines minus omitted generated boilerplate. Coverage is measured on these. */
+  relevantLineCount?: number;
+  /** Generated boilerplate lines left out on purpose (setter overloads); their line numbers are skipped. */
+  omittedBoilerplateLineCount?: number;
 }
 
 export interface ContextMinimizationOptions {
@@ -28,6 +32,50 @@ export interface ContextMinimizationOptions {
   focusSymbols?: string[];
   maxSnippetCharsPerFile?: number;
   fullFileThresholdLines?: number;
+  /**
+   * For a generated Java model: leave out the repeated `public void setX(...) {...}` overloads and blank
+   * lines. The fields, their PIC formats, offsets, initial values and getters (the facts that matter for a
+   * COBOL comparison) stay, with their original line numbers.
+   */
+  omitJavaBoilerplate?: boolean;
+}
+
+/**
+ * Second, stricter pass for a very large generated Model: also leave out getter bodies (`return x.toInt();`) and
+ * lone closing braces. The declarations, PIC formats and getter signatures (which show each field's Java type)
+ * are what a COBOL comparison needs.
+ */
+export function javaGetterBodyIndices(lines: string[], already: Set<number>): Set<number> {
+  const omitted = new Set(already);
+  lines.forEach((line, i) => {
+    if (omitted.has(i)) return;
+    if (/^\s*return\b.*;\s*$/.test(line) || /^\s*}\s*$/.test(line)) omitted.add(i);
+  });
+  return omitted;
+}
+
+/** Indexes of generated setter-overload blocks and blank lines in a Java file. */
+export function javaBoilerplateIndices(lines: string[]): Set<number> {
+  const omitted = new Set<number>();
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim() === '') {
+      omitted.add(i);
+      continue;
+    }
+    // Setter overloads and the getXxxRaw() accessors (the stored text of a numeric item) are generated
+    // for every field and say nothing the field declaration and its getter do not.
+    const header = /^(\s*)public (?:void set\w+\(|String get\w+Raw\(\))/.exec(lines[i]);
+    if (!header) continue;
+    const indent = header[1];
+    for (let j = i; j < lines.length; j += 1) {
+      omitted.add(j);
+      if (lines[j] === `${indent}}`) {
+        i = j;
+        break;
+      }
+    }
+  }
+  return omitted;
 }
 
 const DEFAULT_THRESHOLD_LINES = 60;
@@ -45,12 +93,20 @@ export class ContextMinimizationService {
     const threshold = options?.fullFileThresholdLines ?? DEFAULT_THRESHOLD_LINES;
     const maxChars = options?.maxSnippetCharsPerFile ?? DEFAULT_MAX_SNIPPET_CHARS;
 
+    let omitted = options?.omitJavaBoilerplate ? javaBoilerplateIndices(lines) : new Set<number>();
+    if (omitted.size > 0) {
+      let kept = 0;
+      for (let i = 0; i < lineCount; i += 1) if (!omitted.has(i)) kept += lines[i].length + 1;
+      if (kept > maxChars) omitted = javaGetterBodyIndices(lines, omitted);
+    }
+    const relevantLineCount = lineCount - omitted.size;
+
     const isFocusedFile =
       !options?.focusPath ||
       file.path === options.focusPath ||
       file.path.endsWith(`/${options.focusPath}`);
 
-    if (lineCount <= threshold && normalized.length <= maxChars) {
+    if (omitted.size === 0 && lineCount <= threshold && normalized.length <= maxChars) {
       const numbered = lines.map((line, i) => `${i + 1} | ${line}`).join('\n');
       return {
         path: file.path,
@@ -68,13 +124,17 @@ export class ContextMinimizationService {
     }
 
     const selectedIndices = new Set<number>();
+    if (omitted.size > 0) {
+      // Every meaningful line goes in, in file order; the character budget below cuts only what still does not fit.
+      for (let i = 0; i < lineCount; i += 1) if (!omitted.has(i)) selectedIndices.add(i);
+    }
     const lowerSymbols = (options?.focusSymbols ?? [])
       .map((s) => s.trim().toLowerCase())
       .filter((s) => s.length >= 2);
 
     // 1. Always preserve structural headers (first 15 lines) without full file body.
     for (let i = 0; i < Math.min(15, lineCount); i++) {
-      selectedIndices.add(i);
+      if (!omitted.has(i)) selectedIndices.add(i);
     }
 
     // 2. Include targeted finding line range (+/- 15 lines) when this is the focused file.
@@ -99,7 +159,7 @@ export class ContextMinimizationService {
     }
 
     // 4. Fallback for large validation files without a specific line target: key declarations & division headers.
-    if (selectedIndices.size <= 20) {
+    if (selectedIndices.size <= 20 && omitted.size === 0) {
       const structuralPattern =
         /\b(IDENTIFICATION DIVISION|DATA DIVISION|PROCEDURE DIVISION|DFHMSD|DFHMDI|DFHMDF|EXEC SQL|PERFORM |EVALUATE |COMPUTE |public class |@Entity|@Service|export function |export const |interface |return \()\b|<(?:div|form|span|input|button|label|GridItem|select|textarea)\b|onKeyDown|onClick/i;
       lines.forEach((line, idx) => {
@@ -111,7 +171,7 @@ export class ContextMinimizationService {
       });
     }
 
-    const sorted = [...selectedIndices].sort((a, b) => a - b);
+    const sorted = [...selectedIndices].filter((i) => !omitted.has(i)).sort((a, b) => a - b);
     const outNumbered: string[] = [];
     const outRaw: string[] = [];
     let currentChars = 0;
@@ -130,20 +190,30 @@ export class ContextMinimizationService {
 
     let analyzedRangesCount = 0;
     let skippedRangesCount = 0;
+    // A gap made only of omitted boilerplate does not break a range: nothing meaningful is missing there.
+    const onlyOmitted = (from: number, to: number): boolean => {
+      for (let k = from; k <= to; k += 1) if (!omitted.has(k)) return false;
+      return true;
+    };
     let prevIdx = -2;
     for (const idx of includedIndices) {
-      if (idx !== prevIdx + 1) {
+      if (idx !== prevIdx + 1 && !(prevIdx >= 0 && onlyOmitted(prevIdx + 1, idx - 1))) {
         analyzedRangesCount += 1;
         if (prevIdx >= 0 || idx > 0) skippedRangesCount += 1;
       }
       prevIdx = idx;
     }
-    if (includedIndices.length > 0 && includedIndices[includedIndices.length - 1] < lineCount - 1) {
+    if (
+      includedIndices.length > 0 &&
+      includedIndices[includedIndices.length - 1] < lineCount - 1 &&
+      !onlyOmitted(includedIndices[includedIndices.length - 1] + 1, lineCount - 1)
+    ) {
       skippedRangesCount += 1;
     }
 
     const rawSnippet = outRaw.join('\n');
-    const coverageRatio = lineCount > 0 ? Number((includedIndices.length / lineCount).toFixed(4)) : 1;
+    const coverageRatio =
+      relevantLineCount > 0 ? Number((includedIndices.length / relevantLineCount).toFixed(4)) : 1;
     return {
       path: file.path,
       numberedSnippet: outNumbered.join('\n'),
@@ -155,7 +225,9 @@ export class ContextMinimizationService {
       coverageRatio,
       originalCharCount: normalized.length,
       minimizedCharCount: rawSnippet.length,
-      wasMinimized: includedIndices.length < lineCount || rawSnippet.length < normalized.length,
+      wasMinimized: includedIndices.length < relevantLineCount,
+      relevantLineCount,
+      omittedBoilerplateLineCount: omitted.size,
     };
   }
 

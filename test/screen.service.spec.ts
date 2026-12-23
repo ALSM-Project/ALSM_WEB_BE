@@ -12,7 +12,7 @@ describe('ScreenService', () => {
   const screens = {
     create: jest.fn(),
     findById: jest.fn(),
-    listByProject: jest.fn(),
+    listSummaryByProject: jest.fn(),
     updateStatus: jest.fn(),
     updateDependencyDiagnostics: jest.fn(),
   };
@@ -50,13 +50,23 @@ describe('ScreenService', () => {
 
   it('scopes list() to the resolved organization and verified project', async () => {
     projects.getForOrganization.mockResolvedValue({ id: 'p1' });
-    screens.listByProject.mockResolvedValue([{ id: 'scr-1' }]);
+    screens.listSummaryByProject.mockResolvedValue([{ id: 'scr-1' }]);
 
     const result = await service.list('u1', 'org-1', 'p1');
 
     expect(result).toEqual([{ id: 'scr-1' }]);
     expect(projects.getForOrganization).toHaveBeenCalledWith('p1', 'org-1');
-    expect(screens.listByProject).toHaveBeenCalledWith('p1', 'org-1');
+    expect(screens.listSummaryByProject).toHaveBeenCalledWith('p1', 'org-1');
+  });
+
+  it('passes updatedAfter on so a page following a conversion gets only the changed screens', async () => {
+    projects.getForOrganization.mockResolvedValue({ id: 'p1' });
+    screens.listSummaryByProject.mockResolvedValue([{ id: 'scr-9' }]);
+    const since = new Date('2026-12-23T03:00:00.000Z');
+
+    await service.list('u1', 'org-1', 'p1', since);
+
+    expect(screens.listSummaryByProject).toHaveBeenCalledWith('p1', 'org-1', since);
   });
 
   it('throws NotFoundException when the screen does not exist in the resolved organization', async () => {

@@ -89,6 +89,10 @@ export interface ConversionJobRepository {
   create(
     input: Omit<ConversionExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<ConversionJobRecord>;
+  /** Stores many jobs with one database call; a bulk conversion of hundreds of programs depends on it. */
+  createMany?(
+    inputs: Omit<ConversionExecutionRecord, 'id' | 'createdAt' | 'updatedAt'>[],
+  ): Promise<ConversionJobRecord[]>;
   findById(id: string, organizationId: string): Promise<ConversionJobRecord | null>;
   findByIdAnyOrganization(id: string): Promise<ConversionJobRecord | null>;
   listByProject(projectId: string, organizationId: string): Promise<ConversionJobRecord[]>;

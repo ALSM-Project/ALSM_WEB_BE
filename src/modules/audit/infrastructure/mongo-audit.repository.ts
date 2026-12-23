@@ -58,6 +58,22 @@ export class MongoAuditRepository implements IdempotentAuditRepository, OnApplic
     );
   }
 
+  async appendMany(inputs: Parameters<AuditRepository['append']>[0][]): Promise<void> {
+    if (!inputs.length) return;
+    this.assertSession();
+    if (this.session) requireActiveTransaction(this.session);
+    const ipAddress = requestIpStorage.getStore() || '127.0.0.1';
+    await this.model.insertMany(
+      inputs.map((input) => ({
+        ...input,
+        actorUserId: input.actorUserId ? new Types.ObjectId(input.actorUserId) : undefined,
+        organizationId: input.organizationId ? new Types.ObjectId(input.organizationId) : undefined,
+        ipAddress,
+      })),
+      { session: this.session },
+    );
+  }
+
   async appendOnce(
     eventKey: string,
     input: Parameters<AuditRepository['append']>[0],

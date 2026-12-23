@@ -125,6 +125,40 @@ export class MongoScreenRepository implements ScreenRepository {
     ).map((doc) => this.map(doc));
   }
 
+  async listNamesByProject(projectId: string, organizationId: string): Promise<Array<{ id: string; name: string }>> {
+    const docs = await this.model.find({ projectId, organizationId }).select('name').lean().exec();
+    return docs.map((doc) => ({ id: String(doc._id), name: doc.name }));
+  }
+
+  async listSummaryByProject(
+    projectId: string,
+    organizationId: string,
+    updatedAfter?: Date,
+  ): Promise<ScreenRecord[]> {
+    // The list view needs only the identifying fields. Dependency diagnostics are read per
+    // screen (copybook-dependencies); sending them for every program made large projects slow.
+    const docs = await this.model
+      .find({ projectId, organizationId, ...(updatedAfter ? { updatedAt: { $gt: updatedAfter } } : {}) })
+      .select('organizationId projectId name sourceType status inputReference sizeBytes createdBy createdAt updatedAt dependencyStatus')
+      .sort({ createdAt: -1 })
+      .lean()
+      .exec();
+    return docs.map((doc) => ({
+      id: String(doc._id),
+      organizationId: doc.organizationId?.toString() ?? '',
+      projectId: doc.projectId?.toString() ?? '',
+      name: doc.name,
+      sourceType: doc.sourceType,
+      status: doc.status,
+      inputReference: doc.inputReference,
+      sizeBytes: doc.sizeBytes,
+      createdBy: doc.createdBy?.toString() ?? '',
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt,
+      dependencyStatus: doc.dependencyStatus,
+    }) as ScreenRecord);
+  }
+
   async updateStatus(id: string, organizationId: string, status: ScreenStatus): Promise<void> {
     await this.model.updateOne({ _id: id, organizationId }, { $set: { status } }).exec();
   }
