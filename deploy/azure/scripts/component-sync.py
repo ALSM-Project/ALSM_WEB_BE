@@ -18,12 +18,11 @@ from urllib.request import Request, urlopen
 OWNER = "ALSM-Project"
 BACKEND = f"{OWNER}/ALSM_WEB_BE"
 BRANCH = "develop"  # backend (ALSM_WEB_BE) integration branch: the lock PR base and the trusted workflow ref
-# Verified source branch of every component. The repositories do not share one branch:
-# the two tool repositories integrate on main, the backend and frontends on develop.
+# Verified source branch of every component. All six repositories integrate on develop.
 SOURCE_BRANCHES = {
     "ALSM_WEB_BE": "develop",
-    "ALSM_TOOL_BE": "main",
-    "ALSM_TOOL": "main",
+    "ALSM_TOOL_BE": "develop",
+    "ALSM_TOOL": "develop",
     "ALSM_WEB_FE_1": "develop",
     "ALSM_WEB_FE_2": "develop",
     "ALSM_WEB_FE_3": "develop",
@@ -271,7 +270,7 @@ def open_pr(writer: GitHub, bot: str) -> dict | None:
 
 
 def pr_body(lock: Lock, updates: dict[str, Proof]) -> str:
-    lines = ["Verified component commits from each repository's source branch (tool repositories: main; others: develop). Review and merge through the normal required CI checks.",
+    lines = ["Verified component commits from each repository's source branch (develop). Review and merge through the normal required CI checks.",
              "", "| Component | Previous SHA | Verified SHA | CI run |", "|---|---|---|---|"]
     for name, proof in updates.items():
         link = f"https://github.com/{OWNER}/{name}/actions/runs/{proof.run_id}/attempts/{proof.attempt}"
